@@ -16,7 +16,6 @@ bool ShadowMap3D::Resize(const std::array<std::uint32_t, ShadowMapCount>& newSiz
     if (clamped == sizes_ && shadowTextures_[0]) {
         return false;
     }
-    gpu_.WaitIdle();
     DestroyTargets();
     CreateTargets(clamped);
     return true;
@@ -24,13 +23,13 @@ bool ShadowMap3D::Resize(const std::array<std::uint32_t, ShadowMapCount>& newSiz
 
 void ShadowMap3D::DestroyTargets() noexcept {
     for (auto& srv : sliceSrvs_) {
-        srv.Reset();
+        if (srv) gpu_.DeferRelease(std::move(srv));
     }
     for (auto& dsv : sliceDsvs_) {
-        dsv.Reset();
+        if (dsv) gpu_.DeferRelease(std::move(dsv));
     }
     for (auto& tex : shadowTextures_) {
-        tex.Reset();
+        if (tex) gpu_.DeferRelease(std::move(tex));
     }
     sliceInShaderRead_.fill(false);
 }

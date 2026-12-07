@@ -31,11 +31,6 @@ std::filesystem::path ComputeExecutableDirectory() {
     }
 }
 
-const std::filesystem::path& ExecutableDirectory() {
-    static const std::filesystem::path kExeDir = ComputeExecutableDirectory();
-    return kExeDir;
-}
-
 bool Utf8ToWide(std::string_view utf8, std::wstring& outWide) noexcept {
     outWide.clear();
     if (utf8.empty()) {
@@ -60,7 +55,7 @@ bool Utf8ToWide(std::string_view utf8, std::wstring& outWide) noexcept {
 }
 
 bool BuildValidatedRelativePath(std::string_view resourceName, std::filesystem::path& outRelative) {
-    if (resourceName.empty()) {
+    if (resourceName.empty() || resourceName.find('\0') != std::string_view::npos) {
         return false;
     }
     std::wstring wide;
@@ -93,10 +88,20 @@ std::filesystem::path RequireValidatedRelativePath(std::string_view resourceName
     return relative;
 }
 
+bool HasLooseAssetsDir(const std::filesystem::path& dir) noexcept {
+    try {
+        std::error_code ec;
+        return !dir.empty() && std::filesystem::is_directory(dir, ec);
+    } catch (...) {
+        return false;
+    }
+}
+
 std::optional<std::filesystem::path> FindLooseFile(const std::filesystem::path& relative) noexcept {
     try {
         const std::filesystem::path& exeDir = ExecutableDirectory();
-        if (!exeDir.empty()) {
+        static const bool kHasExeAssets = !exeDir.empty() && HasLooseAssetsDir(exeDir / L"assets");
+        if (kHasExeAssets) {
             const std::filesystem::path nextToExe = exeDir / L"assets" / relative;
             std::error_code error;
             if (std::filesystem::is_regular_file(nextToExe, error)) {
@@ -104,10 +109,13 @@ std::optional<std::filesystem::path> FindLooseFile(const std::filesystem::path& 
             }
         }
 
-        const std::filesystem::path fromWorkingDir = std::filesystem::path(L"assets") / relative;
-        std::error_code error;
-        if (std::filesystem::is_regular_file(fromWorkingDir, error)) {
-            return fromWorkingDir;
+        static const bool kHasCwdAssets = HasLooseAssetsDir(std::filesystem::path(L"assets"));
+        if (kHasCwdAssets) {
+            const std::filesystem::path fromWorkingDir = std::filesystem::path(L"assets") / relative;
+            std::error_code error;
+            if (std::filesystem::is_regular_file(fromWorkingDir, error)) {
+                return fromWorkingDir;
+            }
         }
     } catch (...) {
     }
@@ -172,6 +180,11 @@ MountedPackState& PackState() {
 }
 
 } // namespace
+
+const std::filesystem::path& ExecutableDirectory() {
+    static const std::filesystem::path kExeDir = ComputeExecutableDirectory();
+    return kExeDir;
+}
 
 std::filesystem::path ResolveAssetPath(std::string_view resourceName) {
     const std::filesystem::path relative = RequireValidatedRelativePath(resourceName);

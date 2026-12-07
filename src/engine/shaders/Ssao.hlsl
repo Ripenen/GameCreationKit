@@ -1,9 +1,7 @@
-static const float PI = 3.14159265359;
-static const float GOLDEN_ANGLE = 2.39996323;
+#include "CommonMath.hlsli"
 
 cbuffer SsaoConstants : register(b0, space0) {
     float4x4 proj;
-    float4x4 invProj;
     float4 screenParams; // x = fullWidth, y = fullHeight, z = halfWidth, w = halfHeight
     float4 ssaoParams;   // x = radius, y = bias, z = intensity, w = enabled (1 or 0)
 };
@@ -15,7 +13,7 @@ cbuffer BlurConstants : register(b0, space1) {
 #ifdef GCK_SINGLE_SAMPLE
 Texture2D<float> depthTex : register(t0, space0);
 #else
-Texture2DMSArray<float> depthMsaa : register(t0, space0);
+Texture2DMS<float> depthMsaa : register(t0, space0);
 #endif
 Texture2D<float> ssaoInput : register(t1, space0);
 SamplerState linearClampSampler : register(s0, space1);
@@ -25,16 +23,12 @@ struct FullscreenVertexOutput {
     float2 uv : TEXCOORD0;
 };
 
-float InterleavedGradientNoise(float2 pixelPos) {
-    return frac(52.9829189 * frac(dot(pixelPos, float2(0.06711056, 0.00583715))));
-}
-
 float LoadFullDepth(int2 fullCoord, int2 maxCoord) {
     int2 c = clamp(fullCoord, int2(0, 0), maxCoord);
 #ifdef GCK_SINGLE_SAMPLE
     return depthTex.Load(int3(c, 0));
 #else
-    return depthMsaa.Load(int3(c, 0), 0);
+    return depthMsaa.Load(c, 0);
 #endif
 }
 
@@ -127,21 +121,37 @@ float SsaoPixelMain(FullscreenVertexOutput input) : SV_Target0 {
     float bias = ssaoParams.y * (1.0 + 1.5 * grazing);
     float intensity = ssaoParams.z;
 
+    static const float3 kSsaoKernel[16] = {
+        float3(0.031887, 0.000000, 0.177967),
+        float3(-0.041972, 0.038450, 0.178344),
+        float3(0.006833, -0.077855, 0.184119),
+        float3(0.061390, 0.080072, 0.194641),
+        float3(-0.125258, -0.022156, 0.209231),
+        float3(0.133578, -0.084971, 0.227173),
+        float3(-0.050656, 0.188438, 0.247708),
+        float3(-0.109861, -0.211530, 0.270022),
+        float3(0.271085, 0.099000, 0.293228),
+        float3(-0.320154, 0.132155, 0.316346),
+        float3(0.174663, -0.373244, 0.338268),
+        float3(0.145512, 0.463914, 0.357714),
+        float3(-0.492351, -0.285327, 0.373153),
+        float3(0.645568, -0.141926, 0.382678),
+        float3(-0.438424, 0.623613, 0.383772),
+        float3(-0.112228, -0.866056, 0.372825),
+    };
+
     float noiseAngle = InterleavedGradientNoise(input.position.xy) * (2.0 * PI);
+    float rotSin, rotCos;
+    sincos(noiseAngle, rotSin, rotCos);
+
     float occlusion = 0.0;
     const int SampleCount = 16;
 
     [unroll]
     for (int i = 0; i < SampleCount; ++i) {
-        float t = (float(i) + 0.5) / float(SampleCount);
-        float r = sqrt(t);
-        float theta = float(i) * GOLDEN_ANGLE + noiseAngle;
-
-        // Hemisphere sample distributed with quadratic falloff toward the center.
-        float zLocal = sqrt(max(1.0 - r * r * 0.85, 0.08));
-        float3 hemiDir = normalize(float3(cos(theta) * r, sin(theta) * r, zLocal));
-        float scale = lerp(0.18, 1.0, t * t);
-        float3 samplePos = P + (T * hemiDir.x + B * hemiDir.y + N * hemiDir.z) * (radius * scale);
+        float3 k = kSsaoKernel[i];
+        float3 hemiScaled = float3(k.x * rotCos - k.y * rotSin, k.x * rotSin + k.y * rotCos, k.z);
+        float3 samplePos = P + (T * hemiScaled.x + B * hemiScaled.y + N * hemiScaled.z) * radius;
 
         float negZ = -samplePos.z;
         if (negZ <= 1e-5) {

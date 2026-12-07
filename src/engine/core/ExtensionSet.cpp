@@ -17,13 +17,17 @@ std::size_t ResolveExtensionTypeId(const char* rawTypeName) noexcept {
         return 0;
     }
 
-    const std::scoped_lock lock(mutex);
-    if (const auto it = ids.find(std::string_view(rawTypeName)); it != ids.end()) {
-        return it->second;
+    try {
+        const std::scoped_lock lock(mutex);
+        if (const auto it = ids.find(std::string_view(rawTypeName)); it != ids.end()) {
+            return it->second;
+        }
+        const std::size_t assigned = nextId++;
+        ids.emplace(rawTypeName, assigned);
+        return assigned;
+    } catch (...) {
+        return 0;
     }
-    const std::size_t assigned = nextId++;
-    ids.emplace(rawTypeName, assigned);
-    return assigned;
 }
 
 } // namespace gck::detail

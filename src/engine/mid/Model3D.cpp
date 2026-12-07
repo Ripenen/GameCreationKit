@@ -200,12 +200,8 @@ void Model3D::Unload() noexcept {
     if (!renderer_) {
         return;
     }
-    for (MeshHandle mesh : ownedMeshes_) {
-        renderer_->UnregisterMesh(mesh);
-    }
-    for (TextureHandle tex : ownedTextures_) {
-        renderer_->UnloadTexture(tex);
-    }
+    renderer_->UnregisterMeshes(ownedMeshes_);
+    renderer_->UnloadTextures(ownedTextures_);
     ownedMeshes_.clear();
     ownedTextures_.clear();
     materials_.clear();
@@ -512,17 +508,21 @@ Model3D Model3D::CommitGpu(SceneRenderer3D& renderer, PreparedModel3D&& prepared
         model.materials_.push_back(std::move(mat));
     }
 
-    // 2. Register pre-decoded LOD meshes on GPU.
-    model.ownedMeshes_.reserve(data->meshes.size());
-    for (const PreparedModelMesh& src : data->meshes) {
-        MeshHandle handle{};
-        if (src.hasSkinning) {
-            handle = renderer.RegisterSkinnedMeshWithLods(
-                src.baseMesh, src.skinWeights, src.extraLods, src.baseMinScreenSize);
-        } else {
-            handle = renderer.RegisterMeshWithLods(src.baseMesh, src.extraLods, src.baseMinScreenSize);
+    // 2. Batch-register pre-decoded LOD meshes on GPU in a single upload submit.
+    if (!data->meshes.empty()) {
+        std::vector<MeshUploadRequest3D> meshReqs;
+        meshReqs.reserve(data->meshes.size());
+        for (const PreparedModelMesh& src : data->meshes) {
+            meshReqs.push_back({
+                .baseMesh = &src.baseMesh,
+                .weights = src.hasSkinning
+                    ? std::span<const SkinVertexWeights>(src.skinWeights)
+                    : std::span<const SkinVertexWeights>{},
+                .extraLods = src.extraLods,
+                .baseMinScreenSize = src.baseMinScreenSize,
+            });
         }
-        model.ownedMeshes_.push_back(handle);
+        model.ownedMeshes_ = renderer.RegisterMeshesWithLods(meshReqs);
     }
 
     // 3. Build model part table.

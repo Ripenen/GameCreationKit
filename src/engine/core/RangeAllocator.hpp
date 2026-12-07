@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
+#include <stdexcept>
 #include <vector>
 
 namespace gck {
@@ -25,6 +27,9 @@ public:
                 return offset;
             }
         }
+        if (count > std::numeric_limits<std::uint32_t>::max() - used_) {
+            throw std::overflow_error("RangeAllocator capacity overflow");
+        }
         const std::uint32_t offset = used_;
         used_ += count;
         return offset;
@@ -34,8 +39,20 @@ public:
         if (count == 0) {
             return;
         }
+        if (count > used_ || offset > used_ - count) {
+            return;
+        }
         auto it = std::lower_bound(free_.begin(), free_.end(), offset,
             [](const FreeRange& range, std::uint32_t value) { return range.offset < value; });
+        if (it != free_.begin()) {
+            const auto prev = it - 1;
+            if (prev->offset + prev->count > offset) {
+                return;
+            }
+        }
+        if (it != free_.end() && offset + count > it->offset) {
+            return;
+        }
         it = free_.insert(it, {offset, count});
 
         if (it != free_.begin()) {

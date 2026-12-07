@@ -1,7 +1,9 @@
-// Shared 3D scene structures, resources, D16_UNORM CSM (PCSS near + soft Tent PCF mid/far) +
+// Shared 3D scene structures, resources, lightweight 4-tap CSM fallback PCF,
 // cached Far Shadow Map sampling, procedural sky/clouds, and surface evaluation.
 
-static const float PI = 3.14159265359;
+#include "CommonMath.hlsli"
+#include "FogCommon.hlsli"
+
 static const uint CASCADE_COUNT = 3u;
 static const uint FAR_SHADOW_SLOT = 3u;
 
@@ -13,22 +15,18 @@ cbuffer SceneConstants : register(b0, space0) {
     float4 cascadeSplits;            // x = split0, y = split1, z = split2 (maxDistance), w = bypassTemporalShadow (1.0 for viewmodel)
     float4 cameraPos;                // xyz = camera world position, w = localLightCount (as float)
     float4 lightDir;                 // xyz = normalized vector from surface toward light, w = light intensity
-    float4 lightColor;               // rgb = sRGB directional light color, w = sunDiscIntensity
-    float4 iblParams;                // x = iblIntensity, y = prefilterMaxMip, z = sunDiscRadius, w = fogStart
-    float4 skyZenithColor;           // rgb = sRGB sky zenith, w = fogDensity
-    float4 skyHorizonColor;          // rgb = sRGB sky horizon, w = invViewportWidth
-    float4 groundHorizonColor;       // rgb = sRGB lower sky / ground reflection, w = invViewportHeight
-    float4 featureFlags;             // x = ssaoEnabled, y = celEnabled, z = cloudCoverage, w = cloudScale
+    float4 lightColor;               // rgb = linear directional light color, w = sunDiscIntensity
+    float4 iblParams;                // x = iblIntensity, y = prefilterMaxMip, z = sunDiscCosOuter, w = fogStart
+    float4 skyZenithColor;           // rgb = linear sky zenith, w = fogDensity
+    float4 skyHorizonColor;          // rgb = linear sky horizon, w = invViewportWidth
+    float4 groundHorizonColor;       // rgb = linear lower sky / ground reflection, w = invViewportHeight
+    float4 featureFlags;             // x = ssaoEnabled, y = sunDiscCosInner, z = cloudCoverage, w = cloudScale
     float4 cascadeTexelSizes;        // xyz = world-space texel size for cascades 0..2, w = reserved
     float4 cascadeInvSizes;          // xyz = 1/size for cascades 0..2, w = cascade0ZSpan (world meters for PCSS)
     float4 farShadowParams;          // x = farTexelWorld, y = 1/farSize, z = farMaxDistance, w = farEnabled
-    float4 celBands;                 // x = shadowThreshold, y = midThreshold, z = bandSoftness, w = shadowTintStrength
-    float4 celShadowTintAndSpec;     // rgb = shadowTint, w = specularThreshold
-    float4 celSpecRimHatch;          // x = specularIntensity, y = rimIntensity, z = rimPower, w = hatchingIntensity
-    float4 celRimColorAndHatchScale; // rgb = rimColor, w = hatchingScale
-    float4 cloudColorAndPad;         // rgb = cloudColor, w = debugViewMode (0=Final, 1=Shadow, 2=SSAO, 3=Normals, 4=Depth)
-    float4 cloudShadowColorAndPad;   // rgb = cloudShadowColor, w = 0
-    float4 fogColorAndWeight;        // rgb = sRGB fogColor, w = fogColorWeight
+    float4 cloudColorAndPad;         // rgb = linear cloudColor, w = debugViewMode (0=Final, 1=Shadow, 2=SSAO, 3=Normals, 4=Depth)
+    float4 cloudShadowColorAndPad;   // rgb = linear cloudShadowColor, w = 0
+    float4 fogColorAndWeight;        // rgb = linear fogColor, w = fogColorWeight
     float4 fogRangeAndHeight;        // x = fogEnd, y = fogMaxOpacity, z = fogHeightBase, w = fogHeightFalloff
     float4 fogExtraParams;           // x = fogHeightDensity, y = fogSunScatter, z = fogHorizonHeight, w = 0
 };
@@ -36,7 +34,7 @@ cbuffer SceneConstants : register(b0, space0) {
 struct ObjectData {
     float4x4 world;
     float4x4 normalMatrix;
-    float4 baseColorAndLit;    // rgb = sRGB base color * tint, a = illumination enabled (1.0 or 0.0)
+    float4 baseColorAndLit;    // rgb = linear base color * tint, a = illumination enabled (1.0 or 0.0)
     float4 pbrParams;          // x = metallic, y = roughness, z = ao, w = normalStrength
     float4 shadowParams;       // x = receiveShadow (1.0 or 0.0), y = depthBias, z = normalBias, w = strength
     float4 materialExtra;      // x = emissive, y = uvScale, z = slopeNormalStrength, w = reserved
@@ -47,7 +45,7 @@ struct ObjectData {
 
 struct GpuLocalLight {
     float4 positionAndRange; // xyz = world position, w = range
-    float4 colorAndPower;    // rgb = sRGB color, w = intensity
+    float4 colorAndPower;    // rgb = linear color, w = intensity
     float4 dirAndType;       // xyz = normalized spot direction, w = type (0 = Point, 1 = Spot)
     float4 coneParams;       // x = cosInner, y = cosOuter, zw = reserved
 };
@@ -91,28 +89,12 @@ struct VertexOutput {
     float4 worldTangent : TEXCOORD2;
     float2 uv : TEXCOORD3;
     nointerpolation uint objectIdx : TEXCOORD4;
-    float3 hatchPos : TEXCOORD5;
-    float3 localNormal : TEXCOORD6;
-};
-
-struct DepthNormalVertexOutput {
-    precise float4 position : SV_Position;
-    float3 viewNormal : TEXCOORD0;
-    float viewDist : TEXCOORD1;
-    nointerpolation float outlineMask : TEXCOORD2;
 };
 
 struct SkyboxVertexOutput {
     float4 position : SV_Position;
     float2 ndc : TEXCOORD0;
 };
-
-float3 SrgbToLinear(float3 srgb) {
-    float3 c = max(srgb, 0.0);
-    float3 lo = c / 12.92;
-    float3 hi = pow((c + 0.055) / 1.055, 2.4);
-    return lerp(hi, lo, step(c, 0.04045));
-}
 
 float3 Mod289_3(float3 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
 float2 Mod289_2(float2 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
@@ -160,22 +142,22 @@ float CloudFbm3(float2 p) {
 }
 
 float3 EvaluateSandFogColor(float3 rayDir) {
-    float3 dir = normalize(rayDir);
-    float3 sandBase = SrgbToLinear(fogColorAndWeight.rgb);
-    float3 sunColor = SrgbToLinear(lightColor.rgb);
-    float3 sunDir = normalize(lightDir.xyz);
+    float3 dir = SafeNormalize(rayDir, float3(0.0, 1.0, 0.0));
+    float3 sandBase = fogColorAndWeight.rgb;
+    float3 sunColor = lightColor.rgb;
+    float3 sunDir = SafeNormalize(lightDir.xyz, float3(0.0, 1.0, 0.0));
     float sunCos = saturate(dot(dir, sunDir));
     float sunScatter = (pow(sunCos, 5.0) * 0.45 + pow(sunCos, 24.0) * 0.35) * fogExtraParams.y;
     return sandBase + sunColor * sunScatter;
 }
 
 float3 EvaluateAtmosphere(float3 rayDir, bool includeSkyDetails) {
-    float3 dir = normalize(rayDir);
-    float3 zenith = SrgbToLinear(skyZenithColor.rgb);
-    float3 horizon = SrgbToLinear(skyHorizonColor.rgb);
-    float3 ground = SrgbToLinear(groundHorizonColor.rgb);
-    float3 sunColor = SrgbToLinear(lightColor.rgb);
-    float3 sunDir = normalize(lightDir.xyz);
+    float3 dir = SafeNormalize(rayDir, float3(0.0, 1.0, 0.0));
+    float3 zenith = skyZenithColor.rgb;
+    float3 horizon = skyHorizonColor.rgb;
+    float3 ground = groundHorizonColor.rgb;
+    float3 sunColor = lightColor.rgb;
+    float3 sunDir = SafeNormalize(lightDir.xyz, float3(0.0, 1.0, 0.0));
 
     float up = dir.y;
     float3 sky;
@@ -198,10 +180,8 @@ float3 EvaluateAtmosphere(float3 rayDir, bool includeSkyDetails) {
     }
 
     if (includeSkyDetails) {
-        float sunRadius = max(iblParams.z, 0.004);
-        float outerScale = featureFlags.y > 0.5 ? 1.08 : 1.45;
-        float cosOuter = cos(sunRadius * outerScale);
-        float cosInner = cos(sunRadius);
+        float cosOuter = iblParams.z;
+        float cosInner = featureFlags.y;
         float disc = smoothstep(cosOuter, cosInner, sunCos);
         sky += sunColor * (disc * lightColor.w);
 
@@ -219,8 +199,8 @@ float3 EvaluateAtmosphere(float3 rayDir, bool includeSkyDetails) {
             if (cloudMask > 0.001) {
                 float shadowSample = CloudFbm2(warpedUv + sunDir.xz * 0.14);
                 float litStep = smoothstep(-0.05, 0.06, density - shadowSample + 0.025);
-                float3 cloudLit = SrgbToLinear(cloudColorAndPad.rgb);
-                float3 cloudShade = SrgbToLinear(cloudShadowColorAndPad.rgb);
+                float3 cloudLit = cloudColorAndPad.rgb;
+                float3 cloudShade = cloudShadowColorAndPad.rgb;
                 float3 cloudCol = lerp(cloudShade, cloudLit, litStep);
                 sky = lerp(sky, cloudCol, cloudMask * 0.90);
             }
@@ -252,61 +232,20 @@ precise float4 ComputeInvariantClipPos(precise float4 worldPos) {
     return cp;
 }
 
-// Cascade 0 PCSS: 4x GatherRed (exact 16-texel 4x4 blocker search with full lit/shadowed early-outs)
-// driving a variable-radius C2-smooth 4x4 Cubic/Tent hardware PCF — crisp at contact, soft further away.
-float SampleCascade0Pcss(float2 shadowUv, float compareDepth) {
-    float texel = cascadeInvSizes.x;
-
-    float4 g0 = shadowMap0.GatherRed(iblSampler, shadowUv + float2(-texel, -texel));
-    float4 g1 = shadowMap0.GatherRed(iblSampler, shadowUv + float2( texel, -texel));
-    float4 g2 = shadowMap0.GatherRed(iblSampler, shadowUv + float2(-texel,  texel));
-    float4 g3 = shadowMap0.GatherRed(iblSampler, shadowUv + float2( texel,  texel));
-
-    float4 m0 = float4(g0 < compareDepth);
-    float4 m1 = float4(g1 < compareDepth);
-    float4 m2 = float4(g2 < compareDepth);
-    float4 m3 = float4(g3 < compareDepth);
-
-    float blockerCount = dot(m0 + m1 + m2 + m3, float4(1.0, 1.0, 1.0, 1.0));
-    if (blockerCount < 0.5) {
-        return 1.0;
-    }
-    if (blockerCount > 15.5) {
-        return 0.0;
-    }
-
-    float blockerSum = dot(g0, m0) + dot(g1, m1) + dot(g2, m2) + dot(g3, m3);
-    float avgBlockerDepth = blockerSum / blockerCount;
-    float worldDist = max(compareDepth - avgBlockerDepth, 0.0) * cascadeInvSizes.w;
-    float penumbraTexels = (worldDist * 0.032) / max(cascadeTexelSizes.x, 1e-4);
-    // Keep 4x4 PCF footprint (1.5 * step <= 1.875 texels) strictly inside the 4x4 GatherRed window
-    // (+/-2 texels) so early-outs never pop, and keep contact step >= 0.55 to prevent 1-texel jitter.
-    float filterStep = clamp(penumbraTexels, 0.55, 1.25) * texel;
-
-    static const float kOffsets4[4] = {-1.5, -0.5, 0.5, 1.5};
-    static const float kWeights4[4] = {1.0, 3.0, 3.0, 1.0};
-    float sum = 0.0;
-    [unroll]
-    for (uint py = 0u; py < 4u; ++py) {
-        [unroll]
-        for (uint px = 0u; px < 4u; ++px) {
-            float w = kWeights4[px] * kWeights4[py];
-            sum += shadowMap0.SampleCmpLevelZero(
-                shadowSampler, shadowUv + float2(kOffsets4[px], kOffsets4[py]) * filterStep, compareDepth) * w;
-        }
-    }
-    return sum * (1.0 / 64.0);
+// Lightweight 4-tap PCF helper used ONLY when TemporalShadow history misses (MSAA silhouettes).
+// Full PCSS/Vogel filtering executes in Pass 3b (TemporalShadow.hlsl).
+float SampleShadow4Tap(Texture2D<float> map, float2 shadowUv, float invSize, float compareDepth) {
+    float step = invSize * 0.90;
+    float sum = map.SampleCmpLevelZero(shadowSampler, shadowUv + float2(-step, -step), compareDepth);
+    sum += map.SampleCmpLevelZero(shadowSampler, shadowUv + float2( step, -step), compareDepth);
+    sum += map.SampleCmpLevelZero(shadowSampler, shadowUv + float2(-step,  step), compareDepth);
+    sum += map.SampleCmpLevelZero(shadowSampler, shadowUv + float2( step,  step), compareDepth);
+    return sum * 0.25;
 }
 
-// Per-cascade hardware comparison shadow evaluation:
-// - Cascade 0: variable-penumbra PCSS (crisp contact shadows, softer detached shadows)
-// - Cascade 1: soft 3x3 Gaussian Tent PCF
-// - Cascade 2: soft 2x2 Centered Tent PCF
-float SampleCascadePcf(uint cascade, float3 worldPos, float3 geomNormal, float nDotL,
-    float4 shadowParams) {
+float SampleCascadeFast(uint cascade, float3 worldPos, float3 geomNormal, float nDotL, float4 shadowParams) {
     float texelWorld = (cascade == 0u) ? cascadeTexelSizes.x
         : ((cascade == 1u) ? cascadeTexelSizes.y : cascadeTexelSizes.z);
-
     float sinTheta = sqrt(saturate(1.0 - nDotL * nDotL));
     float normalOffset = texelWorld * (0.40 + 0.95 * sinTheta) + shadowParams.z * 0.20;
     float3 biasedPos = worldPos + geomNormal * normalOffset;
@@ -321,43 +260,15 @@ float SampleCascadePcf(uint cascade, float3 worldPos, float3 geomNormal, float n
     }
 
     float compareDepth = saturate(lightNdc.z - shadowParams.y * 0.25);
-
     if (cascade == 0u) {
-        return SampleCascade0Pcss(shadowUv, compareDepth);
+        return SampleShadow4Tap(shadowMap0, shadowUv, cascadeInvSizes.x, compareDepth);
     }
-
     if (cascade == 1u) {
-        // Soft 9-tap 3x3 Gaussian Tent (1,2,1 / 2,4,2 / 1,2,1).
-        static const float2 kOffsets[9] = {
-            float2(-1.0, -1.0), float2( 0.0, -1.0), float2( 1.0, -1.0),
-            float2(-1.0,  0.0), float2( 0.0,  0.0), float2( 1.0,  0.0),
-            float2(-1.0,  1.0), float2( 0.0,  1.0), float2( 1.0,  1.0),
-        };
-        static const float kWeights[9] = {
-            1.0, 2.0, 1.0,
-            2.0, 4.0, 2.0,
-            1.0, 2.0, 1.0,
-        };
-        float step = cascadeInvSizes.y * 1.25;
-        float sum = 0.0;
-        [unroll]
-        for (uint i = 0u; i < 9u; ++i) {
-            sum += shadowMap1.SampleCmpLevelZero(
-                shadowSampler, shadowUv + kOffsets[i] * step, compareDepth) * kWeights[i];
-        }
-        return sum * (1.0 / 16.0);
+        return SampleShadow4Tap(shadowMap1, shadowUv, cascadeInvSizes.y, compareDepth);
     }
-
-    // Cascade 2: soft 4-tap Centered 2x2 Tent.
-    float step = cascadeInvSizes.z * 0.90;
-    float sum = shadowMap2.SampleCmpLevelZero(shadowSampler, shadowUv + float2(-step, -step), compareDepth);
-    sum += shadowMap2.SampleCmpLevelZero(shadowSampler, shadowUv + float2( step, -step), compareDepth);
-    sum += shadowMap2.SampleCmpLevelZero(shadowSampler, shadowUv + float2(-step,  step), compareDepth);
-    sum += shadowMap2.SampleCmpLevelZero(shadowSampler, shadowUv + float2( step,  step), compareDepth);
-    return sum * 0.25;
+    return SampleShadow4Tap(shadowMap2, shadowUv, cascadeInvSizes.z, compareDepth);
 }
 
-// Cached horizon-range Far Shadow Map evaluation beyond CSM range.
 float SampleFarShadow(float3 worldPos, float3 geomNormal, float nDotL, float4 shadowParams) {
     float sinTheta = sqrt(saturate(1.0 - nDotL * nDotL));
     float normalOffset = farShadowParams.x * (0.45 + 0.95 * sinTheta) + shadowParams.z * 0.25;
@@ -373,15 +284,10 @@ float SampleFarShadow(float3 worldPos, float3 geomNormal, float nDotL, float4 sh
     }
 
     float compareDepth = saturate(lightNdc.z - shadowParams.y * 0.25);
-    float step = farShadowParams.y * 0.90;
-    float sum = farShadowMap.SampleCmpLevelZero(shadowSampler, shadowUv + float2(-step, -step), compareDepth);
-    sum += farShadowMap.SampleCmpLevelZero(shadowSampler, shadowUv + float2( step, -step), compareDepth);
-    sum += farShadowMap.SampleCmpLevelZero(shadowSampler, shadowUv + float2(-step,  step), compareDepth);
-    sum += farShadowMap.SampleCmpLevelZero(shadowSampler, shadowUv + float2( step,  step), compareDepth);
-    return sum * 0.25;
+    return SampleShadow4Tap(farShadowMap, shadowUv, farShadowParams.y, compareDepth);
 }
 
-float SampleCascadedShadow(float3 worldPos, float3 geomNormal, float nDotL, float4 shadowParams) {
+float SampleCascadedShadowFast(float3 worldPos, float3 geomNormal, float nDotL, float4 shadowParams) {
     if (shadowParams.x < 0.5) {
         return 1.0;
     }
@@ -404,38 +310,13 @@ float SampleCascadedShadow(float3 worldPos, float3 geomNormal, float nDotL, floa
     }
 
     uint cascade = 2u;
-    float splitNear = cascadeSplits.y;
-    float splitFar = cascadeSplits.z;
     if (viewDepth < cascadeSplits.x) {
         cascade = 0u;
-        splitNear = 0.0;
-        splitFar = cascadeSplits.x;
     } else if (viewDepth < cascadeSplits.y) {
         cascade = 1u;
-        splitNear = cascadeSplits.x;
-        splitFar = cascadeSplits.y;
     }
 
-    float visibility = SampleCascadePcf(cascade, worldPos, geomNormal, nDotL, shadowParams);
-
-    if (cascade + 1u < CASCADE_COUNT) {
-        float blendZone = max((splitFar - splitNear) * 0.20, 0.40);
-        float blendStart = splitFar - blendZone;
-        if (viewDepth > blendStart) {
-            float nextVis = SampleCascadePcf(cascade + 1u, worldPos, geomNormal, nDotL, shadowParams);
-            float t = saturate((viewDepth - blendStart) / blendZone);
-            visibility = lerp(visibility, nextVis, t);
-        }
-    } else if (hasFarShadow) {
-        // Seamlessly blend Cascade 2 into the cached Far Shadow Map before CSM maxDist.
-        float farBlendStart = maxDist * 0.82;
-        if (viewDepth > farBlendStart) {
-            float farVis = SampleFarShadow(worldPos, geomNormal, nDotL, shadowParams);
-            float t = saturate((viewDepth - farBlendStart) / max(maxDist - farBlendStart, 1e-4));
-            visibility = lerp(visibility, farVis, t);
-        }
-    }
-
+    float visibility = SampleCascadeFast(cascade, worldPos, geomNormal, nDotL, shadowParams);
     float fade = hasFarShadow ? 1.0 : (1.0 - smoothstep(maxDist * 0.88, maxDist, viewDepth));
     float shadowed = lerp(1.0, visibility, saturate(shadowParams.w) * fade);
     return shadowed * smoothstep(0.0, 0.04, nDotL);
@@ -463,7 +344,7 @@ struct SurfaceData {
 
 float4 EvaluateUnlit(VertexOutput input, ObjectData obj) {
     float2 baseUv = input.uv * obj.materialExtra.y;
-    float3 baseTint = SrgbToLinear(obj.baseColorAndLit.rgb);
+    float3 baseTint = obj.baseColorAndLit.rgb;
     float3 texAlbedo = materialTextures[NonUniformResourceIndex(obj.textureIndices.x)].Sample(materialSampler, baseUv).rgb;
     float emissive = max(obj.materialExtra.x, 0.0);
     float scale = emissive > 0.0 ? emissive : 1.0;
@@ -486,7 +367,9 @@ float3 DecodeTangentNormal(float2 encodedRg) {
 
 float3 ComputePerturbedWorldNormal(float3 geomNormal, float4 worldTangent, float2 uv, ObjectData obj,
     float slopeMask, float dist, float2 uvWarp) {
-    float3 T = normalize(worldTangent.xyz - geomNormal * dot(geomNormal, worldTangent.xyz));
+    float3 fallbackUp = abs(geomNormal.y) < 0.999 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+    float3 fallbackT = normalize(cross(fallbackUp, geomNormal));
+    float3 T = SafeNormalize(worldTangent.xyz - geomNormal * dot(geomNormal, worldTangent.xyz), fallbackT);
     float3 B = cross(geomNormal, T) * worldTangent.w;
 
     float2 baseUv = uv * obj.materialExtra.y;
@@ -498,20 +381,22 @@ float3 ComputePerturbedWorldNormal(float3 geomNormal, float4 worldTangent, float
             materialTextures[NonUniformResourceIndex(obj.textureIndices.y)].Sample(materialSampler, warpedBaseUv).rg);
         normalSample.xy *= obj.pbrParams.w * baseDistFade;
 
-        float2 slopeUv = uv * obj.slopeBlendParams.y + uvWarp * 0.6;
-        float slopeDistFade = lerp(1.0, 0.42, smoothstep(30.0, 125.0, dist));
-        float3 slopeNormalSample = DecodeTangentNormal(
-            materialTextures[NonUniformResourceIndex(obj.slopeTextureIndices.y)].Sample(materialSampler, slopeUv).rg);
-        slopeNormalSample.xy *= obj.materialExtra.z * slopeDistFade;
-        normalSample = lerp(normalSample, slopeNormalSample, slopeMask);
+        if (slopeMask > 0.001) {
+            float2 slopeUv = uv * obj.slopeBlendParams.y + uvWarp * 0.6;
+            float slopeDistFade = lerp(1.0, 0.42, smoothstep(30.0, 125.0, dist));
+            float3 slopeNormalSample = DecodeTangentNormal(
+                materialTextures[NonUniformResourceIndex(obj.slopeTextureIndices.y)].Sample(materialSampler, slopeUv).rg);
+            slopeNormalSample.xy *= obj.materialExtra.z * slopeDistFade;
+            normalSample = lerp(normalSample, slopeNormalSample, slopeMask);
+        }
     } else {
         normalSample = DecodeTangentNormal(
             materialTextures[NonUniformResourceIndex(obj.textureIndices.y)].Sample(materialSampler, baseUv).rg);
         normalSample.xy *= obj.pbrParams.w;
     }
 
-    normalSample = normalize(normalSample);
-    return normalize(T * normalSample.x + B * normalSample.y + geomNormal * normalSample.z);
+    normalSample = SafeNormalize(normalSample, float3(0.0, 0.0, 1.0));
+    return SafeNormalize(T * normalSample.x + B * normalSample.y + geomNormal * normalSample.z, geomNormal);
 }
 
 SurfaceData EvaluateSurface(VertexOutput input, ObjectData obj) {
@@ -519,11 +404,11 @@ SurfaceData EvaluateSurface(VertexOutput input, ObjectData obj) {
     float3 toCamera = cameraPos.xyz - input.worldPos;
     s.dist = length(toCamera);
     s.V = s.dist > 1e-5 ? (toCamera / s.dist) : float3(0.0, 0.0, 1.0);
-    s.L = normalize(lightDir.xyz);
+    s.L = SafeNormalize(lightDir.xyz, float3(0.0, 1.0, 0.0));
 
     float2 baseUv = input.uv * obj.materialExtra.y;
-    float3 baseTint = SrgbToLinear(obj.baseColorAndLit.rgb);
-    s.Ngeom = normalize(input.worldNormal);
+    float3 baseTint = obj.baseColorAndLit.rgb;
+    s.Ngeom = SafeNormalize(input.worldNormal, float3(0.0, 1.0, 0.0));
 
     float3 texAlbedo;
     float2 uvWarp = float2(0.0, 0.0);
@@ -543,9 +428,11 @@ SurfaceData EvaluateSurface(VertexOutput input, ObjectData obj) {
         texAlbedo = lerp(detailAlbedo, macroAlbedo, lerp(0.32, 0.65, distBlend));
         texAlbedo = lerp(texAlbedo, avgAlbedo, lerp(0.24, 0.62, distBlend));
 
-        float2 slopeUv = input.uv * obj.slopeBlendParams.y + uvWarp * 0.6;
-        float3 slopeAlbedo = materialTextures[NonUniformResourceIndex(obj.slopeTextureIndices.x)].Sample(materialSampler, slopeUv).rgb;
-        texAlbedo = lerp(texAlbedo, slopeAlbedo, s.slopeMask);
+        if (s.slopeMask > 0.001) {
+            float2 slopeUv = input.uv * obj.slopeBlendParams.y + uvWarp * 0.6;
+            float3 slopeAlbedo = materialTextures[NonUniformResourceIndex(obj.slopeTextureIndices.x)].Sample(materialSampler, slopeUv).rgb;
+            texAlbedo = lerp(texAlbedo, slopeAlbedo, s.slopeMask);
+        }
 
         // Low-frequency world-space tonal break-up so expansive dunes never look tiled.
         float macro = sin(input.worldPos.x * 0.045 + cos(input.worldPos.z * 0.037)) *
@@ -583,11 +470,11 @@ SurfaceData EvaluateSurface(VertexOutput input, ObjectData obj) {
             float shadowed = lerp(1.0, mask.r, saturate(obj.shadowParams.w) * fade);
             s.shadowVisibility = shadowed * smoothstep(0.0, 0.04, geomNdotL);
         } else {
-            // Exact per-sample fallback for MSAA silhouette sub-samples whose depth differs from sample 0.
-            s.shadowVisibility = SampleCascadedShadow(input.worldPos, s.Ngeom, geomNdotL, obj.shadowParams);
+            // Lightweight 4-tap PCF fallback for MSAA silhouette sub-samples whose depth differs from sample 0.
+            s.shadowVisibility = SampleCascadedShadowFast(input.worldPos, s.Ngeom, geomNdotL, obj.shadowParams);
         }
     }
-    s.directRadiance = SrgbToLinear(lightColor.rgb) * lightDir.w;
+    s.directRadiance = lightColor.rgb * lightDir.w;
 
     float ssao = 1.0;
     if (featureFlags.x > 0.5) {
@@ -601,6 +488,7 @@ SurfaceData EvaluateSurface(VertexOutput input, ObjectData obj) {
     return s;
 }
 
+#if defined(GCK_DEBUG_VIEW) && GCK_DEBUG_VIEW
 float3 EvaluateDebugView(SurfaceData s) {
     uint mode = (uint)round(cloudColorAndPad.w);
     float3 vis = float3(1.0, 0.0, 1.0);
@@ -615,43 +503,13 @@ float3 EvaluateDebugView(SurfaceData s) {
     }
     return pow(saturate(vis), 2.2);
 }
+#endif
 
 float3 ApplyAtmosphericFog(float3 linearColor, float3 worldPos, float3 V, float dist) {
-    float fogStart = iblParams.w;
-    float fogDensity = skyZenithColor.w;
-    float fogEnd = fogRangeAndHeight.x;
-    float fogMaxOpacity = saturate(fogRangeAndHeight.y);
-    if (fogMaxOpacity <= 0.0001) {
-        return linearColor;
-    }
-
-    float d = max(dist - fogStart, 0.0);
-    float expFactor = (fogDensity > 0.0) ? (1.0 - exp(-(d * fogDensity) * (d * fogDensity))) : 0.0;
-    float distFactor = expFactor;
-    if (fogEnd > fogStart) {
-        float rangeT = saturate(d / (fogEnd - fogStart));
-        float rangeFactor = rangeT * rangeT * (3.0 - 2.0 * rangeT);
-        distFactor = 1.0 - (1.0 - expFactor) * (1.0 - rangeFactor);
-    }
-
-    float groundFog = 0.0;
-    float heightFalloff = fogRangeAndHeight.w;
-    float heightDensity = fogExtraParams.x;
-    if (heightDensity > 0.0 && heightFalloff > 0.0) {
-        float h0 = max(cameraPos.y - fogRangeAndHeight.z, 0.0);
-        float h1 = max(worldPos.y - fogRangeAndHeight.z, 0.0);
-        float dh = h1 - h0;
-        float heightInt;
-        if (abs(dh) < 0.01) {
-            heightInt = exp(-heightFalloff * 0.5 * (h0 + h1));
-        } else {
-            heightInt = (exp(-heightFalloff * h0) - exp(-heightFalloff * h1)) / (heightFalloff * dh);
-        }
-        float effectiveDist = max(dist - fogStart * 0.45, 0.0);
-        groundFog = 1.0 - exp(-effectiveDist * heightDensity * max(heightInt, 0.0));
-    }
-
-    float fogFactor = saturate(1.0 - (1.0 - distFactor) * (1.0 - groundFog)) * fogMaxOpacity;
+    float fogFactor = ComputeAtmosphericFogFactor(
+        cameraPos.xyz, worldPos, dist,
+        iblParams.w, fogRangeAndHeight.x, skyZenithColor.w, fogRangeAndHeight.y,
+        fogRangeAndHeight.z, fogRangeAndHeight.w, fogExtraParams.x);
     if (fogFactor > 0.0001) {
         float3 atmoColor = EvaluateAtmosphere(-V, false);
         float3 fogColor = (fogColorAndWeight.w > 0.001)

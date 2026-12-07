@@ -22,11 +22,11 @@ Vec4 MakeRtMetrics(WindowSize size) noexcept {
 
 } // namespace
 
-SmaaPass::SmaaPass(GpuContext& gpu) : gpu_(gpu) {
-    CreateStaticResources();
+SmaaPass::SmaaPass(GpuContext& gpu, nri::DescriptorPool* sharedPool) : gpu_(gpu) {
+    CreateStaticResources(sharedPool);
 }
 
-void SmaaPass::CreateStaticResources() {
+void SmaaPass::CreateStaticResources(nri::DescriptorPool* sharedPool) {
     const auto& core = gpu_.Core();
 
     nri::RootSamplerDesc samplers[2]{};
@@ -69,17 +69,12 @@ void SmaaPass::CreateStaticResources() {
     CheckNri(core.CreatePipelineLayout(gpu_.Device(), layoutDesc, smaaLayout_.Out(core)),
         "Create SMAA pipeline layout");
 
-    const nri::DescriptorPoolDesc poolDesc{
-        .descriptorSetMaxNum = 3,
-        .textureMaxNum = 9,
-    };
-    CheckNri(core.CreateDescriptorPool(gpu_.Device(), poolDesc, pool_.Out(core)), "Create SMAA descriptor pool");
-    CheckNri(core.AllocateDescriptorSets(*pool_, *smaaLayout_, 0, &edgeSet_, 1, 0),
-        "Allocate SMAA edge descriptor set");
-    CheckNri(core.AllocateDescriptorSets(*pool_, *smaaLayout_, 0, &blendWeightSet_, 1, 0),
-        "Allocate SMAA blend weight descriptor set");
-    CheckNri(core.AllocateDescriptorSets(*pool_, *smaaLayout_, 0, &neighborhoodSet_, 1, 0),
-        "Allocate SMAA neighborhood descriptor set");
+    CheckNri(core.AllocateDescriptorSets(*sharedPool, *smaaLayout_, 0, edgeSets_.data(),
+        GpuContext::FramesInFlight, 0), "Allocate SMAA edge descriptor sets");
+    CheckNri(core.AllocateDescriptorSets(*sharedPool, *smaaLayout_, 0, blendWeightSets_.data(),
+        GpuContext::FramesInFlight, 0), "Allocate SMAA blend weight descriptor sets");
+    CheckNri(core.AllocateDescriptorSets(*sharedPool, *smaaLayout_, 0, neighborhoodSets_.data(),
+        GpuContext::FramesInFlight, 0), "Allocate SMAA neighborhood descriptor sets");
 
     // Precomputed AreaTex (160x560 RG8_UNORM) and SearchTex (64x16 R8_UNORM) from iryoku/smaa.
     nri::TextureDesc areaDesc{};
@@ -163,19 +158,15 @@ void SmaaPass::CreateStaticResources() {
         BlendFormat, "Create SMAA blending weight pipeline", blendWeightPipeline_);
 }
 
-void SmaaPass::EnsureViewportTargets(WindowSize size, nri::Descriptor* ldrSrv) {
+void SmaaPass::EnsureViewportTargets(std::uint32_t frameSlot, WindowSize size, nri::Descriptor* ldrSrv) {
     const bool sizeChanged = (size != targetSize_) || !edgesTexture_ || !blendTexture_;
     const bool srvChanged = (ldrSrv != boundLdrSrv_);
-    if (!sizeChanged && !srvChanged) {
-        return;
-    }
-
-    if (edgesTexture_ || boundLdrSrv_) {
-        gpu_.WaitIdle();
+    if (sizeChanged || srvChanged) {
+        setsDirty_.fill(true);
     }
 
     if (sizeChanged) {
-        DestroyViewportTargets();
+        DeferDestroyViewportTargets();
 
         const auto& core = gpu_.Core();
         const auto w = static_cast<nri::Dim_t>(size.width);
@@ -218,27 +209,33 @@ void SmaaPass::EnsureViewportTargets(WindowSize size, nri::Descriptor* ldrSrv) {
         blendReady_ = false;
     }
 
+    boundLdrSrv_ = ldrSrv;
+    if (!setsDirty_[frameSlot] || !ldrSrv || !edgesSrv_ || !blendSrv_) {
+        return;
+    }
+
     const nri::Descriptor* edgeTextures[3] = {ldrSrv, areaSrv_.Get(), searchSrv_.Get()};
     const nri::Descriptor* weightTextures[3] = {edgesSrv_.Get(), areaSrv_.Get(), searchSrv_.Get()};
     const nri::Descriptor* neighborTextures[3] = {ldrSrv, blendSrv_.Get(), searchSrv_.Get()};
     const nri::UpdateDescriptorRangeDesc updates[] = {
-        {.descriptorSet = edgeSet_, .rangeIndex = 0, .descriptors = edgeTextures, .descriptorNum = 3},
-        {.descriptorSet = blendWeightSet_, .rangeIndex = 0, .descriptors = weightTextures, .descriptorNum = 3},
-        {.descriptorSet = neighborhoodSet_, .rangeIndex = 0, .descriptors = neighborTextures, .descriptorNum = 3},
+        {.descriptorSet = edgeSets_[frameSlot], .rangeIndex = 0, .descriptors = edgeTextures, .descriptorNum = 3},
+        {.descriptorSet = blendWeightSets_[frameSlot], .rangeIndex = 0, .descriptors = weightTextures, .descriptorNum = 3},
+        {.descriptorSet = neighborhoodSets_[frameSlot], .rangeIndex = 0, .descriptors = neighborTextures, .descriptorNum = 3},
     };
     gpu_.Core().UpdateDescriptorRanges(updates, 3);
-    boundLdrSrv_ = ldrSrv;
+    setsDirty_[frameSlot] = false;
 }
 
-void SmaaPass::DestroyViewportTargets() noexcept {
-    blendSrv_.Reset();
-    blendRtv_.Reset();
-    blendTexture_.Reset();
-    edgesSrv_.Reset();
-    edgesRtv_.Reset();
-    edgesTexture_.Reset();
+void SmaaPass::DeferDestroyViewportTargets() noexcept {
+    if (blendSrv_) gpu_.DeferRelease(std::move(blendSrv_));
+    if (blendRtv_) gpu_.DeferRelease(std::move(blendRtv_));
+    if (blendTexture_) gpu_.DeferRelease(std::move(blendTexture_));
+    if (edgesSrv_) gpu_.DeferRelease(std::move(edgesSrv_));
+    if (edgesRtv_) gpu_.DeferRelease(std::move(edgesRtv_));
+    if (edgesTexture_) gpu_.DeferRelease(std::move(edgesTexture_));
     targetSize_ = {};
     boundLdrSrv_ = nullptr;
+    setsDirty_.fill(true);
     edgesReady_ = false;
     blendReady_ = false;
 }
@@ -267,7 +264,7 @@ void SmaaPass::CreateNeighborhoodPipeline(nri::Format colorFormat) {
     CheckNri(core.CreateGraphicsPipeline(gpu_.Device(), desc, replacement.Out(core)),
         "Create SMAA neighborhood blending pipeline");
     if (neighborhoodPipeline_) {
-        gpu_.WaitIdle();
+        gpu_.DeferRelease(std::move(neighborhoodPipeline_));
     }
     neighborhoodPipeline_ = std::move(replacement);
     neighborhoodFormat_ = colorFormat;
@@ -275,15 +272,16 @@ void SmaaPass::CreateNeighborhoodPipeline(nri::Format colorFormat) {
 
 void SmaaPass::Warmup(WindowSize size, nri::Descriptor* ldrSrv, nri::Format colorFormat) {
     if (size.width > 0 && size.height > 0 && ldrSrv) {
-        EnsureViewportTargets(size, ldrSrv);
+        EnsureViewportTargets(gpu_.FrameSlot(), size, ldrSrv);
     }
     if (colorFormat != nri::Format::UNKNOWN && colorFormat != neighborhoodFormat_) {
         CreateNeighborhoodPipeline(colorFormat);
     }
 }
 
-void SmaaPass::ExecuteOffscreen(nri::CommandBuffer& commands, WindowSize size, nri::Descriptor* ldrSrv) {
-    EnsureViewportTargets(size, ldrSrv);
+void SmaaPass::ExecuteOffscreen(nri::CommandBuffer& commands, std::uint32_t frameSlot, WindowSize size,
+    nri::Descriptor* ldrSrv) {
+    EnsureViewportTargets(frameSlot, size, ldrSrv);
 
     const auto& core = gpu_.Core();
     const Vec4 rtMetrics = MakeRtMetrics(size);
@@ -322,10 +320,9 @@ void SmaaPass::ExecuteOffscreen(nri::CommandBuffer& commands, WindowSize size, n
 
         core.CmdSetViewports(commands, &vp, 1);
         core.CmdSetScissors(commands, &scissor, 1);
-        core.CmdSetDescriptorPool(commands, *pool_);
         core.CmdSetPipelineLayout(commands, nri::BindPoint::GRAPHICS, *smaaLayout_);
         core.CmdSetPipeline(commands, *edgePipeline_);
-        core.CmdSetDescriptorSet(commands, {.setIndex = 0, .descriptorSet = edgeSet_});
+        core.CmdSetDescriptorSet(commands, {.setIndex = 0, .descriptorSet = edgeSets_[frameSlot]});
         core.CmdSetRootConstants(commands, {.rootConstantIndex = 0, .data = &rtMetrics, .size = sizeof(rtMetrics)});
         core.CmdDraw(commands, {.vertexNum = 3, .instanceNum = 1});
         core.CmdEndRendering(commands);
@@ -370,7 +367,7 @@ void SmaaPass::ExecuteOffscreen(nri::CommandBuffer& commands, WindowSize size, n
         core.CmdSetViewports(commands, &vp, 1);
         core.CmdSetScissors(commands, &scissor, 1);
         core.CmdSetPipeline(commands, *blendWeightPipeline_);
-        core.CmdSetDescriptorSet(commands, {.setIndex = 0, .descriptorSet = blendWeightSet_});
+        core.CmdSetDescriptorSet(commands, {.setIndex = 0, .descriptorSet = blendWeightSets_[frameSlot]});
         core.CmdSetRootConstants(commands, {.rootConstantIndex = 0, .data = &rtMetrics, .size = sizeof(rtMetrics)});
         core.CmdDraw(commands, {.vertexNum = 3, .instanceNum = 1});
         core.CmdEndRendering(commands);
@@ -389,8 +386,8 @@ void SmaaPass::ExecuteOffscreen(nri::CommandBuffer& commands, WindowSize size, n
     }
 }
 
-void SmaaPass::DrawNeighborhood(nri::CommandBuffer& commands, nri::Format colorFormat) {
-    if (!neighborhoodSet_ || targetSize_.width == 0 || targetSize_.height == 0) {
+void SmaaPass::DrawNeighborhood(nri::CommandBuffer& commands, std::uint32_t frameSlot, nri::Format colorFormat) {
+    if (!neighborhoodSets_[frameSlot] || targetSize_.width == 0 || targetSize_.height == 0) {
         return;
     }
     if (colorFormat != neighborhoodFormat_) {
@@ -399,10 +396,9 @@ void SmaaPass::DrawNeighborhood(nri::CommandBuffer& commands, nri::Format colorF
 
     const auto& core = gpu_.Core();
     const Vec4 rtMetrics = MakeRtMetrics(targetSize_);
-    core.CmdSetDescriptorPool(commands, *pool_);
     core.CmdSetPipelineLayout(commands, nri::BindPoint::GRAPHICS, *smaaLayout_);
     core.CmdSetPipeline(commands, *neighborhoodPipeline_);
-    core.CmdSetDescriptorSet(commands, {.setIndex = 0, .descriptorSet = neighborhoodSet_});
+    core.CmdSetDescriptorSet(commands, {.setIndex = 0, .descriptorSet = neighborhoodSets_[frameSlot]});
     core.CmdSetRootConstants(commands, {.rootConstantIndex = 0, .data = &rtMetrics, .size = sizeof(rtMetrics)});
     core.CmdDraw(commands, {.vertexNum = 3, .instanceNum = 1});
 }

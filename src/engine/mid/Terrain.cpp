@@ -191,7 +191,8 @@ std::vector<std::uint32_t> BuildChunkIndicesForStep(std::uint32_t quadsX, std::u
 
 TerrainChunkMeshData BuildChunkMeshWithLods(std::span<const float> heights, std::span<const Vec3> normals,
     std::uint32_t resolution, std::uint32_t startX, std::uint32_t startZ, std::uint32_t endX, std::uint32_t endZ,
-    Vec3 origin, float cellX, float cellZ, float uvWorldScale) {
+    Vec3 origin, float cellX, float cellZ, float uvWorldScale,
+    std::vector<std::pair<std::uint64_t, TerrainChunkMeshData>>& indexCache) {
     const std::uint32_t vertsX = endX - startX + 1u;
     const std::uint32_t vertsZ = endZ - startZ + 1u;
     const std::uint32_t quadsX = endX - startX;
@@ -213,33 +214,48 @@ TerrainChunkMeshData BuildChunkMeshWithLods(std::span<const float> heights, std:
 
             const Vec3 n = normals[gridIdx];
             const Vec4 tangent = ComputeTerrainTangent(n, {1.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f});
-            result.baseMesh.vertices.push_back({{worldX, heights[gridIdx], worldZ}, n, tangent, u, v});
+            result.baseMesh.vertices.push_back({{worldX, origin.y + heights[gridIdx], worldZ}, n, tangent, u, v});
         }
     }
 
-    result.baseMesh.indices = BuildChunkIndicesForStep(quadsX, quadsZ, 1u);
-    result.baseMinScreenSize = 1.05f;
-
-    constexpr std::array<std::pair<std::uint32_t, float>, 2> kLodSteps{{
-        {2u, 0.58f},
-        {4u, 0.0f},
-    }};
-    for (const auto& [step, minScreenSize] : kLodSteps) {
-        if ((quadsX % step) == 0u && (quadsZ % step) == 0u &&
-            (quadsX / step) >= 4u && (quadsZ / step) >= 4u) {
-            result.extraLods.push_back({
-                .indices = BuildChunkIndicesForStep(quadsX, quadsZ, step),
-                .minScreenSize = minScreenSize,
-            });
+    const std::uint64_t cacheKey = (static_cast<std::uint64_t>(quadsX) << 32u) | quadsZ;
+    const TerrainChunkMeshData* cached = nullptr;
+    for (const auto& entry : indexCache) {
+        if (entry.first == cacheKey) {
+            cached = &entry.second;
+            break;
         }
     }
+    if (!cached) {
+        TerrainChunkMeshData templateData;
+        templateData.baseMesh.indices = BuildChunkIndicesForStep(quadsX, quadsZ, 1u);
+        templateData.baseMinScreenSize = 1.05f;
 
-    if (result.extraLods.empty()) {
-        result.baseMinScreenSize = 0.0f;
-    } else {
-        result.extraLods.back().minScreenSize = 0.0f;
+        constexpr std::array<std::pair<std::uint32_t, float>, 2> kLodSteps{{
+            {2u, 0.58f},
+            {4u, 0.0f},
+        }};
+        for (const auto& [step, minScreenSize] : kLodSteps) {
+            if ((quadsX % step) == 0u && (quadsZ % step) == 0u &&
+                (quadsX / step) >= 4u && (quadsZ / step) >= 4u) {
+                templateData.extraLods.push_back({
+                    .indices = BuildChunkIndicesForStep(quadsX, quadsZ, step),
+                    .minScreenSize = minScreenSize,
+                });
+            }
+        }
+        if (templateData.extraLods.empty()) {
+            templateData.baseMinScreenSize = 0.0f;
+        } else {
+            templateData.extraLods.back().minScreenSize = 0.0f;
+        }
+        indexCache.emplace_back(cacheKey, std::move(templateData));
+        cached = &indexCache.back().second;
     }
 
+    result.baseMesh.indices = cached->baseMesh.indices;
+    result.extraLods = cached->extraLods;
+    result.baseMinScreenSize = cached->baseMinScreenSize;
     return result;
 }
 
@@ -254,9 +270,11 @@ struct TerrainCellSample {
 
 TerrainCellSample SampleTerrainCell(std::span<const float> heights, std::uint32_t resolution,
     Vec3 origin, float cellX, float cellZ, float worldX, float worldZ) noexcept {
+    const float safeX = std::isfinite(worldX) ? worldX : origin.x;
+    const float safeZ = std::isfinite(worldZ) ? worldZ : origin.z;
     const float maxIdx = static_cast<float>(resolution - 1u);
-    const float gx = std::clamp((worldX - origin.x) / cellX, 0.0f, maxIdx);
-    const float gz = std::clamp((worldZ - origin.z) / cellZ, 0.0f, maxIdx);
+    const float gx = std::clamp((safeX - origin.x) / cellX, 0.0f, maxIdx);
+    const float gz = std::clamp((safeZ - origin.z) / cellZ, 0.0f, maxIdx);
     const std::uint32_t ix = std::min(static_cast<std::uint32_t>(gx), resolution - 2u);
     const std::uint32_t iz = std::min(static_cast<std::uint32_t>(gz), resolution - 2u);
 
@@ -321,6 +339,7 @@ PreparedTerrain Terrain::PrepareCpu(TerrainDesc desc) {
     data.cellZ = cellZ;
     data.chunks.reserve(static_cast<std::size_t>(chunksPerAxis) * chunksPerAxis);
 
+    std::vector<std::pair<std::uint64_t, TerrainChunkMeshData>> indexCache;
     std::uint32_t chunkZIdx = 0;
     for (std::uint32_t startZ = 0; startZ < totalQuads; startZ += chunkQuads, ++chunkZIdx) {
         const std::uint32_t endZ = std::min(startZ + chunkQuads, totalQuads);
@@ -332,7 +351,7 @@ PreparedTerrain Terrain::PrepareCpu(TerrainDesc desc) {
                 .chunkZ = chunkZIdx,
                 .meshData = BuildChunkMeshWithLods(
                     desc.heights, normals, desc.resolution, startX, startZ, endX, endZ,
-                    desc.origin, cellX, cellZ, desc.uvWorldScale),
+                    desc.origin, cellX, cellZ, desc.uvWorldScale, indexCache),
             });
         }
     }
@@ -374,77 +393,83 @@ void Terrain::BuildFromPrepared(PreparedTerrain&& prepared, std::vector<Object3D
     origin_ = desc.origin;
     heights_ = std::move(desc.heights);
 
-    colliderBody_ = physics_->AddHeightField(HeightFieldColliderDesc{
-        .samples = heights_,
-        .sampleCount = resolution_,
-        .offset = origin_,
-        .scale = {cellX_, 1.0f, cellZ_},
-        .friction = desc.friction,
-        .restitution = desc.restitution,
-    });
+    try {
+        colliderBody_ = physics_->AddHeightField(HeightFieldColliderDesc{
+            .samples = heights_,
+            .sampleCount = resolution_,
+            .offset = origin_,
+            .scale = {cellX_, 1.0f, cellZ_},
+            .friction = desc.friction,
+            .restitution = desc.restitution,
+        });
 
-    chunkMeshes_.reserve(data->chunks.size());
-    if (outObjects) {
-        outObjects->reserve(outObjects->size() + data->chunks.size());
-    }
+        chunkMeshes_.reserve(data->chunks.size());
+        const std::size_t initialObjectCount = outObjects ? outObjects->size() : 0u;
+        if (outObjects) {
+            outObjects->reserve(initialObjectCount + data->chunks.size());
+        }
 
-    flecs::entity terrainRoot{};
-    if (outWorld) {
-        flecs::world& fw = outWorld->Raw();
-        if (parentEntityId != 0) {
-            const flecs::entity parentEnt(fw, parentEntityId);
-            if (parentEnt.is_alive()) {
-                terrainRoot = fw.entity().child_of(parentEnt);
+        flecs::entity terrainRoot{};
+        if (outWorld) {
+            flecs::world& fw = outWorld->Raw();
+            if (parentEntityId != 0) {
+                const flecs::entity parentEnt(fw, parentEntityId);
+                if (parentEnt.is_alive()) {
+                    terrainRoot = fw.entity().child_of(parentEnt);
+                }
+            }
+            if (!terrainRoot.is_valid()) {
+                terrainRoot = fw.entity();
+            }
+            terrainRoot.set<ecs::LocalTransform>({})
+                .set<ecs::WorldTransform>({});
+            if (colliderBody_.IsValid()) {
+                terrainRoot.set<ecs::RigidBodyComponent>({
+                    .bodyId = colliderBody_,
+                    .motionType = MotionType::Static,
+                    .syncFromPhysics = false,
+                });
+            }
+            rootEntityId_ = terrainRoot.id();
+        }
+
+        const Shadow terrainShadow{
+            .cast = true,
+            .receive = true,
+            .bias = 0.0007f,
+            .normalBias = 0.022f,
+            .strength = 0.90f,
+        };
+
+        for (const PreparedTerrainChunk& chunk : data->chunks) {
+            const MeshHandle mesh = renderer_->RegisterMeshWithLods(
+                chunk.meshData.baseMesh, chunk.meshData.extraLods, chunk.meshData.baseMinScreenSize);
+            chunkMeshes_.push_back(mesh);
+
+            if (outObjects) {
+                Object3D chunkObj(mesh, Transform3D{}, desc.material);
+                chunkObj.AddExtension<Shadow>(terrainShadow);
+                outObjects->push_back(std::move(chunkObj));
+            }
+            if (outWorld && terrainRoot.is_alive()) {
+                char chunkName[48]{};
+                std::snprintf(chunkName, sizeof(chunkName), "TerrainChunk_%u_%u", chunk.chunkX, chunk.chunkZ);
+                outWorld->Raw().entity()
+                    .child_of(terrainRoot)
+                    .set_name(chunkName)
+                    .set<ecs::LocalTransform>({})
+                    .set<ecs::WorldTransform>({})
+                    .set<ecs::MeshRenderer>({
+                        .mesh = mesh,
+                        .material = desc.material,
+                        .colorTint = {1.0f, 1.0f, 1.0f},
+                        .visible = true,
+                    });
             }
         }
-        if (!terrainRoot.is_valid()) {
-            terrainRoot = fw.entity();
-        }
-        terrainRoot.set_name("TerrainChunks")
-            .set<ecs::LocalTransform>({})
-            .set<ecs::WorldTransform>({});
-        if (colliderBody_.IsValid()) {
-            terrainRoot.set<ecs::RigidBodyComponent>({
-                .bodyId = colliderBody_,
-                .motionType = MotionType::Static,
-                .syncFromPhysics = false,
-            });
-        }
-        rootEntityId_ = terrainRoot.id();
-    }
-
-    const Shadow terrainShadow{
-        .cast = true,
-        .receive = true,
-        .bias = 0.0007f,
-        .normalBias = 0.022f,
-        .strength = 0.90f,
-    };
-
-    for (const PreparedTerrainChunk& chunk : data->chunks) {
-        const MeshHandle mesh = renderer_->RegisterMeshWithLods(
-            chunk.meshData.baseMesh, chunk.meshData.extraLods, chunk.meshData.baseMinScreenSize);
-        chunkMeshes_.push_back(mesh);
-
-        if (outObjects) {
-            Object3D chunkObj(mesh, Transform3D{}, desc.material);
-            chunkObj.AddExtension<Shadow>(terrainShadow);
-            outObjects->push_back(std::move(chunkObj));
-        }
-        if (outWorld && terrainRoot.is_alive()) {
-            char chunkName[48]{};
-            std::snprintf(chunkName, sizeof(chunkName), "TerrainChunk_%u_%u", chunk.chunkX, chunk.chunkZ);
-            outWorld->Raw().entity(chunkName)
-                .child_of(terrainRoot)
-                .set<ecs::LocalTransform>({})
-                .set<ecs::WorldTransform>({})
-                .set<ecs::MeshRenderer>({
-                    .mesh = mesh,
-                    .material = desc.material,
-                    .colorTint = {1.0f, 1.0f, 1.0f},
-                    .visible = true,
-                });
-        }
+    } catch (...) {
+        ReleaseResources();
+        throw;
     }
 }
 
@@ -517,9 +542,9 @@ float Terrain::SampleHeight(float worldX, float worldZ) const noexcept {
 
     const TerrainCellSample c = SampleTerrainCell(heights_, resolution_, origin_, cellX_, cellZ_, worldX, worldZ);
     if (c.fx <= c.fz) {
-        return c.h00 + c.fz * (c.h01 - c.h00) + c.fx * (c.h11 - c.h01);
+        return origin_.y + c.h00 + c.fz * (c.h01 - c.h00) + c.fx * (c.h11 - c.h01);
     }
-    return c.h00 + c.fx * (c.h10 - c.h00) + c.fz * (c.h11 - c.h10);
+    return origin_.y + c.h00 + c.fx * (c.h10 - c.h00) + c.fz * (c.h11 - c.h10);
 }
 
 Vec3 Terrain::SampleNormal(float worldX, float worldZ) const noexcept {

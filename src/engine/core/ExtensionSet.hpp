@@ -2,7 +2,9 @@
 
 #include "Export.hpp"
 
+#include <array>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <new>
 #include <typeinfo>
@@ -34,22 +36,44 @@ public:
             "Extensions must be copy- and move-constructible");
 
         const std::size_t id = detail::ExtensionTypeId<Ext>();
-        for (auto& slot : slots_) {
+        if (id == 0) {
+            throw std::bad_alloc();
+        }
+        for (std::size_t i = 0; i < inlineCount_; ++i) {
+            if (inlineSlots_[i].typeId == id) {
+                inlineSlots_[i].Emplace<Ext>(id, std::forward<Args>(args)...);
+                return *static_cast<Ext*>(inlineSlots_[i].Ptr());
+            }
+        }
+        for (auto& slot : overflowSlots_) {
             if (slot.typeId == id) {
                 slot.Emplace<Ext>(id, std::forward<Args>(args)...);
                 return *static_cast<Ext*>(slot.Ptr());
             }
         }
-        auto& slot = slots_.emplace_back();
-        slot.Emplace<Ext>(id, std::forward<Args>(args)...);
-        return *static_cast<Ext*>(slot.Ptr());
+        Slot newSlot;
+        newSlot.Emplace<Ext>(id, std::forward<Args>(args)...);
+        if (inlineCount_ < InlineSlotCount) {
+            inlineSlots_[inlineCount_] = std::move(newSlot);
+            return *static_cast<Ext*>(inlineSlots_[inlineCount_++].Ptr());
+        }
+        overflowSlots_.push_back(std::move(newSlot));
+        return *static_cast<Ext*>(overflowSlots_.back().Ptr());
     }
 
     template <typename T>
     std::remove_cvref_t<T>* Get() noexcept {
         using Ext = std::remove_cvref_t<T>;
         const std::size_t id = detail::ExtensionTypeId<Ext>();
-        for (auto& slot : slots_) {
+        if (id == 0) {
+            return nullptr;
+        }
+        for (std::size_t i = 0; i < inlineCount_; ++i) {
+            if (inlineSlots_[i].typeId == id) {
+                return static_cast<Ext*>(inlineSlots_[i].Ptr());
+            }
+        }
+        for (auto& slot : overflowSlots_) {
             if (slot.typeId == id) {
                 return static_cast<Ext*>(slot.Ptr());
             }
@@ -61,7 +85,15 @@ public:
     const std::remove_cvref_t<T>* Get() const noexcept {
         using Ext = std::remove_cvref_t<T>;
         const std::size_t id = detail::ExtensionTypeId<Ext>();
-        for (const auto& slot : slots_) {
+        if (id == 0) {
+            return nullptr;
+        }
+        for (std::size_t i = 0; i < inlineCount_; ++i) {
+            if (inlineSlots_[i].typeId == id) {
+                return static_cast<const Ext*>(inlineSlots_[i].Ptr());
+            }
+        }
+        for (const auto& slot : overflowSlots_) {
             if (slot.typeId == id) {
                 return static_cast<const Ext*>(slot.Ptr());
             }
@@ -78,16 +110,32 @@ public:
     bool Remove() noexcept {
         using Ext = std::remove_cvref_t<T>;
         const std::size_t id = detail::ExtensionTypeId<Ext>();
-        for (auto it = slots_.begin(); it != slots_.end(); ++it) {
+        if (id == 0) {
+            return false;
+        }
+        for (std::size_t i = 0; i < inlineCount_; ++i) {
+            if (inlineSlots_[i].typeId == id) {
+                for (std::size_t j = i + 1; j < inlineCount_; ++j) {
+                    inlineSlots_[j - 1] = std::move(inlineSlots_[j]);
+                }
+                inlineSlots_[--inlineCount_].Reset();
+                if (!overflowSlots_.empty()) {
+                    inlineSlots_[inlineCount_++] = std::move(overflowSlots_.back());
+                    overflowSlots_.pop_back();
+                }
+                return true;
+            }
+        }
+        for (auto it = overflowSlots_.begin(); it != overflowSlots_.end(); ++it) {
             if (it->typeId == id) {
-                slots_.erase(it);
+                overflowSlots_.erase(it);
                 return true;
             }
         }
         return false;
     }
 
-    std::size_t Size() const noexcept { return slots_.size(); }
+    std::size_t Size() const noexcept { return inlineCount_ + overflowSlots_.size(); }
 
 private:
     struct Slot final {
@@ -107,9 +155,9 @@ private:
 
         Slot(const Slot& other) {
             if (other.ops) {
-                typeId = other.typeId;
                 other.ops->copy(*this, other);
                 ops = other.ops;
+                typeId = other.typeId;
             }
         }
 
@@ -117,9 +165,9 @@ private:
             if (this != &other) {
                 Reset();
                 if (other.ops) {
-                    typeId = other.typeId;
                     other.ops->copy(*this, other);
                     ops = other.ops;
+                    typeId = other.typeId;
                 }
             }
             return *this;
@@ -158,7 +206,6 @@ private:
         template <typename T, typename... Args>
         void Emplace(std::size_t newTypeId, Args&&... args) {
             Reset();
-            typeId = newTypeId;
             constexpr bool fitsInline = sizeof(T) <= InlineSize && alignof(T) <= InlineAlign &&
                 std::is_nothrow_move_constructible_v<T>;
             if constexpr (fitsInline) {
@@ -181,6 +228,7 @@ private:
                     },
                 };
                 ops = &kOps;
+                typeId = newTypeId;
             } else {
                 heapPtr = new T(std::forward<Args>(args)...);
                 static constexpr Ops kOps{
@@ -199,6 +247,7 @@ private:
                     [](const Slot& self) noexcept -> const void* { return self.heapPtr; },
                 };
                 ops = &kOps;
+                typeId = newTypeId;
             }
         }
 
@@ -213,7 +262,10 @@ private:
         };
     };
 
-    std::vector<Slot> slots_;
+    static constexpr std::size_t InlineSlotCount = 2;
+    std::array<Slot, InlineSlotCount> inlineSlots_{};
+    std::uint8_t inlineCount_ = 0;
+    std::vector<Slot> overflowSlots_;
 };
 
 } // namespace gck

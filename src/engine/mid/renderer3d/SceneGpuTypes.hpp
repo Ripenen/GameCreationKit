@@ -19,7 +19,6 @@ inline constexpr std::array<std::uint32_t, ShadowMapCount> ShadowCascadeSizes{20
 inline constexpr std::uint8_t MsaaSamples = 4;
 inline constexpr nri::Format HdrFormat = nri::Format::RGBA16_SFLOAT;
 inline constexpr nri::Format LdrFormat = nri::Format::RGBA8_UNORM;
-inline constexpr nri::Format NormalFormat = nri::Format::RGBA16_SFLOAT;
 inline constexpr nri::Format ShadowFormat = nri::Format::D16_UNORM;
 inline constexpr std::uint32_t BloomMipCount = 5;
 inline constexpr std::uint32_t MaxMaterialTextures = 256;
@@ -42,24 +41,22 @@ struct alignas(16) GpuSceneConstants {
     Vec4 cameraPosAndLightCount;          // xyz=cameraPos, w=localLightCount
     Vec4 lightDirAndPower;                // xyz=toLightDir, w=intensity
     Vec4 lightColorAndSunPower;           // rgb=lightColor, w=sunDiscIntensity
-    Vec4 iblParams;                       // x=iblIntensity, y=prefilterMaxMip, z=sunDiscRadius, w=fogStart
-    Vec4 skyZenithAndFogDensity;          // rgb=skyZenith, w=fogDensity
-    Vec4 skyHorizonAndInvW;               // rgb=skyHorizon, w=1/viewportWidth
-    Vec4 groundHorizonAndInvH;            // rgb=groundHorizon, w=1/viewportHeight
-    Vec4 featureFlags;                    // x=ssaoEnabled (1 or 0), y=celEnabled (1 or 0), z=cloudCoverage, w=cloudScale
+    Vec4 iblParams;                       // x=iblIntensity, y=prefilterMaxMip, z=sunDiscCosOuter, w=fogStart
+    Vec4 skyZenithAndFogDensity;          // rgb=linear skyZenith, w=fogDensity
+    Vec4 skyHorizonAndInvW;               // rgb=linear skyHorizon, w=1/viewportWidth
+    Vec4 groundHorizonAndInvH;            // rgb=linear groundHorizon, w=1/viewportHeight
+    Vec4 featureFlags;                    // x=ssaoEnabled (1 or 0), y=sunDiscCosInner, z=cloudCoverage, w=cloudScale
     Vec4 cascadeTexelSizes;               // xyz=world texel size for cascades 0..2, w=reserved
     Vec4 cascadeInvSizes;                 // xyz=1/size for cascades 0..2, w=cascade0ZSpan (world meters for PCSS)
     Vec4 farShadowParams;                 // x=farTexelWorld, y=1/farSize, z=farMaxDistance, w=farEnabled (1 or 0)
-    Vec4 celBands;                        // x=shadowThreshold, y=midThreshold, z=bandSoftness, w=shadowTintStrength
-    Vec4 celShadowTintAndSpec;   // rgb=shadowTint, w=specularThreshold
-    Vec4 celSpecRimHatch;        // x=specularIntensity, y=rimIntensity, z=rimPower, w=hatchingIntensity
-    Vec4 celRimColorAndHatchScale; // rgb=rimColor, w=hatchingScale
-    Vec4 cloudColorAndPad;       // rgb=cloudColor, w=debugViewMode (0=Final, 1=Shadow, 2=SSAO, 3=Normals, 4=Depth)
-    Vec4 cloudShadowColorAndPad; // rgb=cloudShadowColor, w=0
-    Vec4 fogColorAndWeight;      // rgb=sRGB fogColor, w=fogColorWeight
+    Vec4 cloudColorAndPad;       // rgb=linear cloudColor, w=debugViewMode (0=Final, 1=Shadow, 2=SSAO, 3=Normals, 4=Depth)
+    Vec4 cloudShadowColorAndPad; // rgb=linear cloudShadowColor, w=0
+    Vec4 fogColorAndWeight;      // rgb=linear fogColor, w=fogColorWeight
     Vec4 fogRangeAndHeight;      // x=fogEnd, y=fogMaxOpacity, z=fogHeightBase, w=fogHeightFalloff
     Vec4 fogExtraParams;         // x=fogHeightDensity, y=fogSunScatter, z=fogHorizonHeight, w=0
 };
+
+static_assert(sizeof(GpuSceneConstants) == 720, "GpuSceneConstants layout must match HLSL SceneConstants");
 
 struct alignas(16) GpuObjectData {
     Mat4 world;
@@ -82,22 +79,17 @@ struct alignas(16) GpuLocalLight {
 
 struct alignas(16) GpuSsaoConstants {
     Mat4 proj;
-    Mat4 invProj;
     Vec4 screenParams; // fullW, fullH, halfW, halfH
     Vec4 ssaoParams;   // radius, bias, intensity, enabled
 };
+static_assert(sizeof(GpuSsaoConstants) == 96, "GpuSsaoConstants layout must match HLSL SsaoConstants");
 
 struct alignas(16) GpuPostCompositeConstants {
     Vec4 toneParams;    // x=exposure, y=bloomIntensity, z=vignetteIntensity, w=toneMappingMode
     Vec4 screenParams;  // x=offscreenW, y=offscreenH, z=1/offscreenW, w=1/offscreenH
-    Vec4 projParams;    // x=1/proj00, y=1/proj11, z=proj22, w=proj23
-    Vec4 outlineParams; // x=outlineEnabled, y=thicknessPx, z=depthThreshold, w=normalThreshold
-    Vec4 outlineExtra;  // x=albedoEdgeIntensity, y=fadeStart, z=fadeEnd, w=celEnabled
-    Vec4 outlineColor;  // rgb=outlineColor, w=0
-    Vec4 fogParams;     // x=fogStart, y=fogEnd, z=fogDensity, w=fogMaxOpacity
 };
 
-static_assert(sizeof(GpuPostCompositeConstants) == 112,
+static_assert(sizeof(GpuPostCompositeConstants) == 32,
     "GpuPostCompositeConstants layout must match HLSL CompositeConstants");
 
 struct DrawRootConstants {
@@ -110,6 +102,7 @@ struct alignas(16) IblBakeConstants {
     Vec4 skyHorizonAndRoughness;
     Vec4 groundHorizonColor;
 };
+static_assert(sizeof(IblBakeConstants) == 48, "IblBakeConstants layout must match HLSL BakeConstants");
 
 static_assert(sizeof(GpuObjectData) == 240, "GpuObjectData layout must match HLSL ObjectData");
 static_assert(sizeof(GpuLocalLight) == 64, "GpuLocalLight layout must match HLSL GpuLocalLight");
@@ -123,6 +116,7 @@ struct alignas(16) GpuParticleConstants {
     Vec4 fogRangeAndOpacity;   // x = fogEnd, y = fogMaxOpacity, z = fogHeightBase, w = fogHeightFalloff
     Vec4 fogHeightAndScatter;  // x = fogHeightDensity, y = fogSunScatter, z = fogColorWeight, w = 0
 };
+static_assert(sizeof(GpuParticleConstants) == 160, "GpuParticleConstants layout must match HLSL ParticleConstants");
 
 struct alignas(16) GpuParticleData {
     Vec4 posAndSize;              // xyz = worldPos, w = size

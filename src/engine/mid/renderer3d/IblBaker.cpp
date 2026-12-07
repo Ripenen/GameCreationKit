@@ -1,15 +1,18 @@
 #include "mid/renderer3d/IblBaker.hpp"
 
+#include "core/Math3D.hpp"
+
 #include <BrdfLutCS.hpp>
 #include <IrradianceCubeCS.hpp>
 #include <PrefilterCubeCS.hpp>
 
 #include <algorithm>
-#include <vector>
+#include <array>
 
 namespace gck::detail3d {
 
-IblBaker::IblBaker(GpuContext& gpu) : gpu_(gpu) {
+IblBaker::IblBaker(GpuContext& gpu, nri::DescriptorPool* sharedPool)
+    : gpu_(gpu), sharedPool_(sharedPool) {
     const auto& core = gpu_.Core();
 
     const nri::RootConstantDesc iblBakeConst{0, sizeof(IblBakeConstants), nri::StageBits::COMPUTE_SHADER};
@@ -27,19 +30,11 @@ IblBaker::IblBaker(GpuContext& gpu) : gpu_(gpu) {
     CheckNri(core.CreatePipelineLayout(gpu_.Device(), bakeLayoutDesc, bakeLayout_.Out(core)),
         "Create IBL bake pipeline layout");
 
-    constexpr std::uint32_t bakeSetCount = 1 + 1 + PrefilterMipCount;
-    const nri::DescriptorPoolDesc poolDesc{
-        .descriptorSetMaxNum = bakeSetCount,
-        .storageTextureMaxNum = bakeSetCount,
-    };
-    CheckNri(core.CreateDescriptorPool(gpu_.Device(), poolDesc, pool_.Out(core)),
-        "Create IBL bake descriptor pool");
-
-    CheckNri(core.AllocateDescriptorSets(*pool_, *bakeLayout_, 0, &brdfBakeSet_, 1, 0),
+    CheckNri(core.AllocateDescriptorSets(*sharedPool_, *bakeLayout_, 0, &brdfBakeSet_, 1, 0),
         "Allocate IBL BRDF bake descriptor set");
-    CheckNri(core.AllocateDescriptorSets(*pool_, *bakeLayout_, 0, &irradianceBakeSet_, 1, 0),
+    CheckNri(core.AllocateDescriptorSets(*sharedPool_, *bakeLayout_, 0, &irradianceBakeSet_, 1, 0),
         "Allocate IBL irradiance bake descriptor set");
-    CheckNri(core.AllocateDescriptorSets(*pool_, *bakeLayout_, 0, prefilterBakeSets_.data(), PrefilterMipCount, 0),
+    CheckNri(core.AllocateDescriptorSets(*sharedPool_, *bakeLayout_, 0, prefilterBakeSets_.data(), PrefilterMipCount, 0),
         "Allocate IBL prefilter bake descriptor sets");
 
     // 1. BRDF LUT
@@ -136,19 +131,20 @@ IblBaker::IblBaker(GpuContext& gpu) : gpu_(gpu) {
         preUavs[m] = prefilteredUavs_[m].Get();
     }
 
-    std::vector<nri::UpdateDescriptorRangeDesc> updates;
-    updates.reserve(bakeSetCount);
-    updates.push_back({.descriptorSet = brdfBakeSet_, .rangeIndex = 0, .descriptors = &brdfUav, .descriptorNum = 1});
-    updates.push_back({.descriptorSet = irradianceBakeSet_, .rangeIndex = 0, .descriptors = &irrUav, .descriptorNum = 1});
+    constexpr std::uint32_t bakeSetCount = 2 + PrefilterMipCount;
+    std::array<nri::UpdateDescriptorRangeDesc, bakeSetCount> updates{};
+    std::uint32_t updateCount = 0;
+    updates[updateCount++] = {.descriptorSet = brdfBakeSet_, .rangeIndex = 0, .descriptors = &brdfUav, .descriptorNum = 1};
+    updates[updateCount++] = {.descriptorSet = irradianceBakeSet_, .rangeIndex = 0, .descriptors = &irrUav, .descriptorNum = 1};
     for (std::uint32_t m = 0; m < PrefilterMipCount; ++m) {
-        updates.push_back({
+        updates[updateCount++] = {
             .descriptorSet = prefilterBakeSets_[m],
             .rangeIndex = 0,
             .descriptors = &preUavs[m],
             .descriptorNum = 1,
-        });
+        };
     }
-    core.UpdateDescriptorRanges(updates.data(), static_cast<std::uint32_t>(updates.size()));
+    core.UpdateDescriptorRanges(updates.data(), updateCount);
 
     // Compute pipelines
     CheckNri(core.CreateComputePipeline(gpu_.Device(), {
@@ -170,137 +166,134 @@ IblBaker::IblBaker(GpuContext& gpu) : gpu_(gpu) {
 void IblBaker::Bake(const AtmosphereSettings& atmosphere, bool includeBrdfLut) {
     const auto& core = gpu_.Core();
     gpu_.ExecuteImmediate([&](nri::CommandBuffer& cmd) {
-        const nri::AccessLayoutStage beforeState = initialized_
-            ? nri::AccessLayoutStage{nri::AccessBits::SHADER_RESOURCE, nri::Layout::SHADER_RESOURCE,
-                  nri::StageBits::FRAGMENT_SHADER}
-            : nri::AccessLayoutStage{nri::AccessBits::NONE, nri::Layout::UNDEFINED, nri::StageBits::NONE};
-        constexpr nri::AccessLayoutStage uavState{
-            nri::AccessBits::SHADER_RESOURCE_STORAGE,
-            nri::Layout::SHADER_RESOURCE_STORAGE,
-            nri::StageBits::COMPUTE_SHADER,
-        };
-        constexpr nri::AccessLayoutStage srvState{
-            nri::AccessBits::SHADER_RESOURCE,
-            nri::Layout::SHADER_RESOURCE,
-            nri::StageBits::FRAGMENT_SHADER,
-        };
-
-        std::vector<nri::TextureBarrierDesc> preBarriers;
-        preBarriers.reserve(3);
-        if (includeBrdfLut) {
-            preBarriers.push_back({
-                .texture = brdfLutTexture_.Get(),
-                .before = {nri::AccessBits::NONE, nri::Layout::UNDEFINED, nri::StageBits::NONE},
-                .after = uavState,
-                .mipNum = 1,
-                .layerNum = 1,
-                .planes = nri::PlaneBits::COLOR,
-            });
-        }
-        preBarriers.push_back({
-            .texture = irradianceTexture_.Get(),
-            .before = beforeState,
-            .after = uavState,
-            .mipNum = 1,
-            .layerNum = 6,
-            .planes = nri::PlaneBits::COLOR,
-        });
-        preBarriers.push_back({
-            .texture = prefilteredTexture_.Get(),
-            .before = beforeState,
-            .after = uavState,
-            .mipNum = static_cast<nri::Dim_t>(PrefilterMipCount),
-            .layerNum = 6,
-            .planes = nri::PlaneBits::COLOR,
-        });
-        core.CmdBarrier(cmd, {
-            .textures = preBarriers.data(),
-            .textureNum = static_cast<std::uint32_t>(preBarriers.size()),
-        });
-
-        core.CmdSetDescriptorPool(cmd, *pool_);
-        core.CmdSetPipelineLayout(cmd, nri::BindPoint::COMPUTE, *bakeLayout_);
-
-        if (includeBrdfLut) {
-            const IblBakeConstants c{
-                .skyZenithAndSize = {atmosphere.skyZenithColor.r, atmosphere.skyZenithColor.g,
-                    atmosphere.skyZenithColor.b, static_cast<float>(BrdfLutSize)},
-                .skyHorizonAndRoughness = {atmosphere.skyHorizonColor.r, atmosphere.skyHorizonColor.g,
-                    atmosphere.skyHorizonColor.b, 0.0f},
-                .groundHorizonColor = {atmosphere.groundHorizonColor.r, atmosphere.groundHorizonColor.g,
-                    atmosphere.groundHorizonColor.b, 0.0f},
-            };
-            core.CmdSetPipeline(cmd, *brdfLutPipeline_);
-            core.CmdSetDescriptorSet(cmd, {.setIndex = 0, .descriptorSet = brdfBakeSet_, .bindPoint = nri::BindPoint::COMPUTE});
-            core.CmdSetRootConstants(cmd, {.rootConstantIndex = 0, .data = &c, .size = sizeof(c), .bindPoint = nri::BindPoint::COMPUTE});
-            core.CmdDispatch(cmd, {(BrdfLutSize + 7) / 8, (BrdfLutSize + 7) / 8, 1});
-        }
-
-        {
-            const IblBakeConstants c{
-                .skyZenithAndSize = {atmosphere.skyZenithColor.r, atmosphere.skyZenithColor.g,
-                    atmosphere.skyZenithColor.b, static_cast<float>(IrradianceCubeSize)},
-                .skyHorizonAndRoughness = {atmosphere.skyHorizonColor.r, atmosphere.skyHorizonColor.g,
-                    atmosphere.skyHorizonColor.b, 0.0f},
-                .groundHorizonColor = {atmosphere.groundHorizonColor.r, atmosphere.groundHorizonColor.g,
-                    atmosphere.groundHorizonColor.b, 0.0f},
-            };
-            core.CmdSetPipeline(cmd, *irradiancePipeline_);
-            core.CmdSetDescriptorSet(cmd, {.setIndex = 0, .descriptorSet = irradianceBakeSet_, .bindPoint = nri::BindPoint::COMPUTE});
-            core.CmdSetRootConstants(cmd, {.rootConstantIndex = 0, .data = &c, .size = sizeof(c), .bindPoint = nri::BindPoint::COMPUTE});
-            core.CmdDispatch(cmd, {(IrradianceCubeSize + 7) / 8, (IrradianceCubeSize + 7) / 8, 6});
-        }
-
-        core.CmdSetPipeline(cmd, *prefilterPipeline_);
-        for (std::uint32_t m = 0; m < PrefilterMipCount; ++m) {
-            const std::uint32_t mipSize = std::max<std::uint32_t>(PrefilterCubeSize >> m, 1u);
-            const float roughness = static_cast<float>(m) / static_cast<float>(PrefilterMipCount - 1u);
-            const IblBakeConstants c{
-                .skyZenithAndSize = {atmosphere.skyZenithColor.r, atmosphere.skyZenithColor.g,
-                    atmosphere.skyZenithColor.b, static_cast<float>(mipSize)},
-                .skyHorizonAndRoughness = {atmosphere.skyHorizonColor.r, atmosphere.skyHorizonColor.g,
-                    atmosphere.skyHorizonColor.b, roughness},
-                .groundHorizonColor = {atmosphere.groundHorizonColor.r, atmosphere.groundHorizonColor.g,
-                    atmosphere.groundHorizonColor.b, 0.0f},
-            };
-            core.CmdSetDescriptorSet(cmd, {.setIndex = 0, .descriptorSet = prefilterBakeSets_[m], .bindPoint = nri::BindPoint::COMPUTE});
-            core.CmdSetRootConstants(cmd, {.rootConstantIndex = 0, .data = &c, .size = sizeof(c), .bindPoint = nri::BindPoint::COMPUTE});
-            core.CmdDispatch(cmd, {(mipSize + 7) / 8, (mipSize + 7) / 8, 6});
-        }
-
-        std::vector<nri::TextureBarrierDesc> postBarriers;
-        postBarriers.reserve(3);
-        if (includeBrdfLut) {
-            postBarriers.push_back({
-                .texture = brdfLutTexture_.Get(),
-                .before = uavState,
-                .after = srvState,
-                .mipNum = 1,
-                .layerNum = 1,
-                .planes = nri::PlaneBits::COLOR,
-            });
-        }
-        postBarriers.push_back({
-            .texture = irradianceTexture_.Get(),
-            .before = uavState,
-            .after = srvState,
-            .mipNum = 1,
-            .layerNum = 6,
-            .planes = nri::PlaneBits::COLOR,
-        });
-        postBarriers.push_back({
-            .texture = prefilteredTexture_.Get(),
-            .before = uavState,
-            .after = srvState,
-            .mipNum = static_cast<nri::Dim_t>(PrefilterMipCount),
-            .layerNum = 6,
-            .planes = nri::PlaneBits::COLOR,
-        });
-        core.CmdBarrier(cmd, {
-            .textures = postBarriers.data(),
-            .textureNum = static_cast<std::uint32_t>(postBarriers.size()),
-        });
+        core.CmdSetDescriptorPool(cmd, *sharedPool_);
+        RecordBake(cmd, atmosphere, includeBrdfLut);
     });
+}
+
+void IblBaker::RecordBake(nri::CommandBuffer& cmd, const AtmosphereSettings& atmosphere, bool includeBrdfLut) {
+    const auto& core = gpu_.Core();
+    const Vec3 linearZenith = SrgbToLinearVec3({
+        atmosphere.skyZenithColor.r, atmosphere.skyZenithColor.g, atmosphere.skyZenithColor.b});
+    const Vec3 linearHorizon = SrgbToLinearVec3({
+        atmosphere.skyHorizonColor.r, atmosphere.skyHorizonColor.g, atmosphere.skyHorizonColor.b});
+    const Vec3 linearGround = SrgbToLinearVec3({
+        atmosphere.groundHorizonColor.r, atmosphere.groundHorizonColor.g, atmosphere.groundHorizonColor.b});
+
+    const nri::AccessLayoutStage beforeState = initialized_
+        ? nri::AccessLayoutStage{nri::AccessBits::SHADER_RESOURCE, nri::Layout::SHADER_RESOURCE,
+              nri::StageBits::FRAGMENT_SHADER}
+        : nri::AccessLayoutStage{nri::AccessBits::NONE, nri::Layout::UNDEFINED, nri::StageBits::NONE};
+    constexpr nri::AccessLayoutStage uavState{
+        nri::AccessBits::SHADER_RESOURCE_STORAGE,
+        nri::Layout::SHADER_RESOURCE_STORAGE,
+        nri::StageBits::COMPUTE_SHADER,
+    };
+    constexpr nri::AccessLayoutStage srvState{
+        nri::AccessBits::SHADER_RESOURCE,
+        nri::Layout::SHADER_RESOURCE,
+        nri::StageBits::FRAGMENT_SHADER,
+    };
+
+    std::array<nri::TextureBarrierDesc, 3> preBarriers{};
+    std::uint32_t preCount = 0;
+    if (includeBrdfLut) {
+        preBarriers[preCount++] = {
+            .texture = brdfLutTexture_.Get(),
+            .before = {nri::AccessBits::NONE, nri::Layout::UNDEFINED, nri::StageBits::NONE},
+            .after = uavState,
+            .mipNum = 1,
+            .layerNum = 1,
+            .planes = nri::PlaneBits::COLOR,
+        };
+    }
+    preBarriers[preCount++] = {
+        .texture = irradianceTexture_.Get(),
+        .before = beforeState,
+        .after = uavState,
+        .mipNum = 1,
+        .layerNum = 6,
+        .planes = nri::PlaneBits::COLOR,
+    };
+    preBarriers[preCount++] = {
+        .texture = prefilteredTexture_.Get(),
+        .before = beforeState,
+        .after = uavState,
+        .mipNum = static_cast<nri::Dim_t>(PrefilterMipCount),
+        .layerNum = 6,
+        .planes = nri::PlaneBits::COLOR,
+    };
+    core.CmdBarrier(cmd, {.textures = preBarriers.data(), .textureNum = preCount});
+
+    core.CmdSetPipelineLayout(cmd, nri::BindPoint::COMPUTE, *bakeLayout_);
+
+    if (includeBrdfLut) {
+        const IblBakeConstants c{
+            .skyZenithAndSize = {linearZenith.x, linearZenith.y, linearZenith.z, static_cast<float>(BrdfLutSize)},
+            .skyHorizonAndRoughness = {linearHorizon.x, linearHorizon.y, linearHorizon.z, 0.0f},
+            .groundHorizonColor = {linearGround.x, linearGround.y, linearGround.z, 0.0f},
+        };
+        core.CmdSetPipeline(cmd, *brdfLutPipeline_);
+        core.CmdSetDescriptorSet(cmd, {.setIndex = 0, .descriptorSet = brdfBakeSet_, .bindPoint = nri::BindPoint::COMPUTE});
+        core.CmdSetRootConstants(cmd, {.rootConstantIndex = 0, .data = &c, .size = sizeof(c), .bindPoint = nri::BindPoint::COMPUTE});
+        core.CmdDispatch(cmd, {(BrdfLutSize + 7) / 8, (BrdfLutSize + 7) / 8, 1});
+    }
+
+    {
+        const IblBakeConstants c{
+            .skyZenithAndSize = {linearZenith.x, linearZenith.y, linearZenith.z, static_cast<float>(IrradianceCubeSize)},
+            .skyHorizonAndRoughness = {linearHorizon.x, linearHorizon.y, linearHorizon.z, 0.0f},
+            .groundHorizonColor = {linearGround.x, linearGround.y, linearGround.z, 0.0f},
+        };
+        core.CmdSetPipeline(cmd, *irradiancePipeline_);
+        core.CmdSetDescriptorSet(cmd, {.setIndex = 0, .descriptorSet = irradianceBakeSet_, .bindPoint = nri::BindPoint::COMPUTE});
+        core.CmdSetRootConstants(cmd, {.rootConstantIndex = 0, .data = &c, .size = sizeof(c), .bindPoint = nri::BindPoint::COMPUTE});
+        core.CmdDispatch(cmd, {(IrradianceCubeSize + 7) / 8, (IrradianceCubeSize + 7) / 8, 6});
+    }
+
+    core.CmdSetPipeline(cmd, *prefilterPipeline_);
+    for (std::uint32_t m = 0; m < PrefilterMipCount; ++m) {
+        const std::uint32_t mipSize = std::max<std::uint32_t>(PrefilterCubeSize >> m, 1u);
+        const float roughness = static_cast<float>(m) / static_cast<float>(PrefilterMipCount - 1u);
+        const IblBakeConstants c{
+            .skyZenithAndSize = {linearZenith.x, linearZenith.y, linearZenith.z, static_cast<float>(mipSize)},
+            .skyHorizonAndRoughness = {linearHorizon.x, linearHorizon.y, linearHorizon.z, roughness},
+            .groundHorizonColor = {linearGround.x, linearGround.y, linearGround.z, 0.0f},
+        };
+        core.CmdSetDescriptorSet(cmd, {.setIndex = 0, .descriptorSet = prefilterBakeSets_[m], .bindPoint = nri::BindPoint::COMPUTE});
+        core.CmdSetRootConstants(cmd, {.rootConstantIndex = 0, .data = &c, .size = sizeof(c), .bindPoint = nri::BindPoint::COMPUTE});
+        core.CmdDispatch(cmd, {(mipSize + 7) / 8, (mipSize + 7) / 8, 6});
+    }
+
+    std::array<nri::TextureBarrierDesc, 3> postBarriers{};
+    std::uint32_t postCount = 0;
+    if (includeBrdfLut) {
+        postBarriers[postCount++] = {
+            .texture = brdfLutTexture_.Get(),
+            .before = uavState,
+            .after = srvState,
+            .mipNum = 1,
+            .layerNum = 1,
+            .planes = nri::PlaneBits::COLOR,
+        };
+    }
+    postBarriers[postCount++] = {
+        .texture = irradianceTexture_.Get(),
+        .before = uavState,
+        .after = srvState,
+        .mipNum = 1,
+        .layerNum = 6,
+        .planes = nri::PlaneBits::COLOR,
+    };
+    postBarriers[postCount++] = {
+        .texture = prefilteredTexture_.Get(),
+        .before = uavState,
+        .after = srvState,
+        .mipNum = static_cast<nri::Dim_t>(PrefilterMipCount),
+        .layerNum = 6,
+        .planes = nri::PlaneBits::COLOR,
+    };
+    core.CmdBarrier(cmd, {.textures = postBarriers.data(), .textureNum = postCount});
 
     initialized_ = true;
 }

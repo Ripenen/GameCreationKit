@@ -145,19 +145,21 @@ void ApplyJointRotationCorrectionInSoa(ozz::span<ozz::math::SoaTransform> locals
 }
 
 void CollectEventsInInterval(std::span<const AnimationEvent> events, float startTime, float endTime,
-    std::uint32_t layerIndex, std::vector<FiredAnimationEvent>& outEvents) {
+    bool inclusiveEnd, std::uint32_t layerIndex, std::vector<FiredAnimationEvent>& outEvents) {
     for (const AnimationEvent& ev : events) {
-        if (ev.timeSeconds >= startTime && ev.timeSeconds < endTime) {
+        if (ev.timeSeconds >= startTime &&
+            (inclusiveEnd ? (ev.timeSeconds <= endTime) : (ev.timeSeconds < endTime))) {
             outEvents.push_back({ev.name, ev.timeSeconds, layerIndex});
         }
     }
 }
 
-void EmitBoundaryEndEvent(std::span<const AnimationEvent> events, float prevTime, float duration,
-    std::uint32_t layerIndex, std::vector<FiredAnimationEvent>& outEvents) {
-    for (const AnimationEvent& ev : events) {
-        if (ev.timeSeconds >= prevTime && ev.timeSeconds <= duration && std::abs(ev.timeSeconds - duration) <= 1e-5f) {
-            outEvents.push_back({ev.name, ev.timeSeconds, layerIndex});
+void CollectEventsInReverseInterval(std::span<const AnimationEvent> events, float lowTime, float highTime,
+    bool inclusiveLow, std::uint32_t layerIndex, std::vector<FiredAnimationEvent>& outEvents) {
+    for (auto it = events.rbegin(); it != events.rend(); ++it) {
+        if (it->timeSeconds <= highTime &&
+            (inclusiveLow ? (it->timeSeconds >= lowTime) : (it->timeSeconds > lowTime))) {
+            outEvents.push_back({it->name, it->timeSeconds, layerIndex});
         }
     }
 }
@@ -378,6 +380,12 @@ std::shared_ptr<AnimationClipAsset> AnimationClipAsset::LoadGanim(
         bytes.data() + header.ozzBlobOffset, static_cast<std::size_t>(header.ozzBlobSize));
     ozz::unique_ptr<ozz::animation::Animation> ozzAnim = DeserializeOzzAnimation(ozzBlob, assetPath);
 
+    if (expectedSkeleton && expectedSkeleton->JointCount() > 0 &&
+        ozzAnim->num_tracks() > expectedSkeleton->JointCount()) {
+        throw std::runtime_error(
+            "Animation clip track count exceeds expected skeleton joint count: " + std::string(assetPath));
+    }
+
     auto impl = std::make_unique<Impl>();
     impl->skeletonHash = header.skeletonHash;
 
@@ -451,6 +459,7 @@ std::shared_ptr<AnimationMask> AnimationMask::Create(std::shared_ptr<SkeletonAss
     if (!skeleton || !skeleton->Internal().skeleton) {
         throw std::invalid_argument("AnimationMask requires a valid SkeletonAsset");
     }
+
     auto impl = std::make_unique<Impl>();
     const int numSoa = skeleton->Internal().skeleton->num_soa_joints();
     impl->skeleton = std::move(skeleton);
@@ -508,6 +517,38 @@ struct ActiveTwoBoneIk {
     TwoBoneIkConstraint desc{};
 };
 
+bool PrepareLayerClip(const ozz::animation::Skeleton* skel, LayerSlot& slot,
+    const std::shared_ptr<AnimationClipAsset>& clip) noexcept {
+    if (!clip) {
+        return true;
+    }
+    const ozz::animation::Animation* anim = clip->Internal().animation.get();
+    if (!anim || !skel) {
+        return false;
+    }
+    const int numTracks = anim->num_tracks();
+    if (numTracks > skel->num_joints()) {
+        return false;
+    }
+    if (slot.context && slot.context->max_tracks() < numTracks) {
+        slot.context->Resize(numTracks);
+    }
+    return true;
+}
+
+bool HasModifiedAncestor(const ozz::animation::Skeleton& skel, int jointIndex,
+    std::span<const std::uint8_t> modifiedJoints) noexcept {
+    const auto parents = skel.joint_parents();
+    int cursor = jointIndex;
+    while (cursor >= 0 && cursor < skel.num_joints()) {
+        if (modifiedJoints[static_cast<std::size_t>(cursor)] != 0u) {
+            return true;
+        }
+        cursor = parents[static_cast<std::size_t>(cursor)];
+    }
+    return false;
+}
+
 } // namespace
 
 struct Animator::Impl {
@@ -534,6 +575,7 @@ struct Animator::Impl {
     ozz::vector<ozz::math::Float4x4> baseLocalFromParent;
     std::vector<Vec3> baseModelScale;
     std::vector<std::int32_t> drivenIndexMap;
+    std::vector<std::uint8_t> ikDirtyJoints;
     bool hasExternalPoseBase = false;
 
     void RebuildSkinAndBounds() noexcept;
@@ -612,6 +654,7 @@ Animator::Animator(std::shared_ptr<SkeletonAsset> skeleton) : impl_(std::make_un
     impl_->baseLocalFromParent.resize(static_cast<std::size_t>(numJoints), ozz::math::Float4x4::identity());
     impl_->baseModelScale.resize(static_cast<std::size_t>(numJoints), Vec3{1.0f, 1.0f, 1.0f});
     impl_->drivenIndexMap.resize(static_cast<std::size_t>(numJoints), -1);
+    impl_->ikDirtyJoints.resize(static_cast<std::size_t>(numJoints), 0u);
 
     // Evaluate rest pose immediately so GetJoint* / SkinMatrices() are valid before first Update().
     Update(0.0f, nullptr);
@@ -649,7 +692,14 @@ float Animator::TransitionRemaining() const noexcept {
 }
 
 void Animator::Play(std::shared_ptr<AnimationClipAsset> clip, float fadeSeconds, bool loop, float speed) {
+    if (!impl_) {
+        return;
+    }
+    const ozz::animation::Skeleton* ozzSkel = impl_->skeleton ? impl_->skeleton->Internal().skeleton.get() : nullptr;
     LayerSlot& primary = impl_->layers[0];
+    if (!PrepareLayerClip(ozzSkel, primary, clip)) {
+        return;
+    }
     bool hasExtraNormalLayers = false;
     for (std::uint32_t i = 1; i < MaxLayers; ++i) {
         if (!impl_->layers[i].additive && impl_->layers[i].clip && impl_->layers[i].weight > 1e-4f) {
@@ -694,6 +744,14 @@ void Animator::Play(std::shared_ptr<AnimationClipAsset> clip, float fadeSeconds,
 
 void Animator::SetBlend1D(std::shared_ptr<AnimationClipAsset> clipA,
     std::shared_ptr<AnimationClipAsset> clipB, float alpha, bool loop, float speed) {
+    if (!impl_) {
+        return;
+    }
+    const ozz::animation::Skeleton* ozzSkel = impl_->skeleton ? impl_->skeleton->Internal().skeleton.get() : nullptr;
+    if (!PrepareLayerClip(ozzSkel, impl_->layers[0], clipA) ||
+        !PrepareLayerClip(ozzSkel, impl_->layers[1], clipB)) {
+        return;
+    }
     const float t = std::clamp(alpha, 0.0f, 1.0f);
     if (!impl_->fadeFromSnapshot) {
         impl_->fadeLayer.clip.reset();
@@ -729,7 +787,12 @@ void Animator::SetBlend1D(std::shared_ptr<AnimationClipAsset> clipA,
 
 void Animator::SetLayerClip(std::uint32_t layer, std::shared_ptr<AnimationClipAsset> clip,
     float weight, bool loop, float speed) {
-    if (layer >= MaxLayers) {
+    if (!impl_ || layer >= MaxLayers) {
+        return;
+    }
+    const ozz::animation::Skeleton* ozzSkel = impl_->skeleton ? impl_->skeleton->Internal().skeleton.get() : nullptr;
+    LayerSlot& slot = impl_->layers[layer];
+    if (!PrepareLayerClip(ozzSkel, slot, clip)) {
         return;
     }
     if (layer == 0 && !impl_->fadeFromSnapshot) {
@@ -738,7 +801,6 @@ void Animator::SetLayerClip(std::uint32_t layer, std::shared_ptr<AnimationClipAs
         impl_->fadeRemaining = 0.0f;
         impl_->fadeDuration = 0.0f;
     }
-    LayerSlot& slot = impl_->layers[layer];
     slot.clip = std::move(clip);
     slot.timeSeconds = 0.0f;
     slot.weight = std::max(0.0f, weight);
@@ -748,42 +810,50 @@ void Animator::SetLayerClip(std::uint32_t layer, std::shared_ptr<AnimationClipAs
 }
 
 void Animator::SetLayerWeight(std::uint32_t layer, float weight) noexcept {
-    if (layer < MaxLayers) {
+    if (impl_ && layer < MaxLayers) {
         impl_->layers[layer].weight = std::max(0.0f, weight);
     }
 }
 
 void Animator::SetLayerTime(std::uint32_t layer, float timeSeconds) noexcept {
-    if (layer < MaxLayers) {
-        impl_->layers[layer].timeSeconds = std::max(0.0f, timeSeconds);
+    if (impl_ && layer < MaxLayers) {
+        impl_->layers[layer].timeSeconds = std::isfinite(timeSeconds) ? std::max(0.0f, timeSeconds) : 0.0f;
         impl_->layers[layer].context->Invalidate();
     }
 }
 
 void Animator::SetLayerSpeed(std::uint32_t layer, float speed) noexcept {
-    if (layer < MaxLayers) {
-        impl_->layers[layer].speed = speed;
+    if (impl_ && layer < MaxLayers) {
+        impl_->layers[layer].speed = std::isfinite(speed) ? speed : 0.0f;
     }
 }
 
 float Animator::LayerTime(std::uint32_t layer) const noexcept {
-    return (layer < MaxLayers) ? impl_->layers[layer].timeSeconds : 0.0f;
+    return (impl_ && layer < MaxLayers) ? impl_->layers[layer].timeSeconds : 0.0f;
 }
 
 void Animator::SetLayerMask(std::uint32_t layer, std::shared_ptr<AnimationMask> mask) noexcept {
-    if (layer < MaxLayers) {
-        impl_->layers[layer].mask = std::move(mask);
+    if (!impl_ || layer >= MaxLayers) {
+        return;
     }
+    if (mask) {
+        const auto* skel = impl_->skeleton ? impl_->skeleton->Internal().skeleton.get() : nullptr;
+        const auto* maskSkel = mask->Internal().skeleton ? mask->Internal().skeleton->Internal().skeleton.get() : nullptr;
+        if (!skel || !maskSkel || maskSkel->num_soa_joints() != skel->num_soa_joints()) {
+            return;
+        }
+    }
+    impl_->layers[layer].mask = std::move(mask);
 }
 
 void Animator::SetLayerAdditive(std::uint32_t layer, bool additive) noexcept {
-    if (layer < MaxLayers) {
+    if (impl_ && layer < MaxLayers) {
         impl_->layers[layer].additive = additive;
     }
 }
 
 void Animator::ClearLayer(std::uint32_t layer) noexcept {
-    if (layer >= MaxLayers) {
+    if (!impl_ || layer >= MaxLayers) {
         return;
     }
     LayerSlot& slot = impl_->layers[layer];
@@ -800,7 +870,7 @@ void Animator::SetAimIk(const AimIkConstraint& constraint) noexcept {
 }
 
 void Animator::SetAimIk(std::uint32_t slot, const AimIkConstraint& constraint) noexcept {
-    if (slot >= MaxAimIkSlots) {
+    if (!impl_ || slot >= MaxAimIkSlots) {
         return;
     }
     impl_->aimIks[slot].enabled = constraint.jointIndex >= 0 && constraint.weight > 1e-5f;
@@ -812,19 +882,22 @@ void Animator::ClearAimIk() noexcept {
 }
 
 void Animator::ClearAimIk(std::uint32_t slot) noexcept {
-    if (slot < MaxAimIkSlots) {
+    if (impl_ && slot < MaxAimIkSlots) {
         impl_->aimIks[slot].enabled = false;
     }
 }
 
 void Animator::ClearAllAimIk() noexcept {
+    if (!impl_) {
+        return;
+    }
     for (ActiveAimIk& slot : impl_->aimIks) {
         slot.enabled = false;
     }
 }
 
 void Animator::SetTwoBoneIk(std::uint32_t slot, const TwoBoneIkConstraint& constraint) noexcept {
-    if (slot >= MaxTwoBoneIkSlots) {
+    if (!impl_ || slot >= MaxTwoBoneIkSlots) {
         return;
     }
     impl_->twoBoneIks[slot].enabled =
@@ -834,25 +907,31 @@ void Animator::SetTwoBoneIk(std::uint32_t slot, const TwoBoneIkConstraint& const
 }
 
 void Animator::ClearTwoBoneIk(std::uint32_t slot) noexcept {
-    if (slot < MaxTwoBoneIkSlots) {
+    if (impl_ && slot < MaxTwoBoneIkSlots) {
         impl_->twoBoneIks[slot].enabled = false;
     }
 }
 
 void Animator::ClearAllTwoBoneIk() noexcept {
+    if (!impl_) {
+        return;
+    }
     for (ActiveTwoBoneIk& slot : impl_->twoBoneIks) {
         slot.enabled = false;
     }
 }
 
 void Animator::Update(float dt, std::vector<FiredAnimationEvent>* outEvents) {
+    if (!impl_ || !impl_->skeleton) {
+        return;
+    }
     const auto& skelInternal = impl_->skeleton->Internal();
     const ozz::animation::Skeleton* ozzSkel = skelInternal.skeleton.get();
     if (!ozzSkel) {
         return;
     }
 
-    const float clampedDt = std::max(0.0f, dt);
+    const float clampedDt = (std::isfinite(dt) && dt > 0.0f) ? dt : 0.0f;
 
     // Advance cross-fade timer with Smoothstep S-curve for soft ease-in / ease-out transitions.
     float fadeAlpha = 0.0f;
@@ -886,27 +965,54 @@ void Animator::Update(float dt, std::vector<FiredAnimationEvent>* outEvents) {
 
         const auto events = slot.clip->Events();
         if (duration > 1e-6f) {
+            const float delta = clampedDt * (std::isfinite(slot.speed) ? slot.speed : 0.0f);
+            const float endTime = prevTime + delta;
             if (slot.loop) {
-                float wrapped = std::fmod(currTime, duration);
+                float wrapped = std::fmod(endTime, duration);
                 if (wrapped < 0.0f) {
                     wrapped += duration;
                 }
-                if (recordEvents && outEvents && !events.empty() && clampedDt > 0.0f && slot.speed >= 0.0f) {
-                    if (currTime >= duration) {
-                        CollectEventsInInterval(events, prevTime, duration, layerIdx, *outEvents);
-                        EmitBoundaryEndEvent(events, prevTime, duration, layerIdx, *outEvents);
-                        CollectEventsInInterval(events, 0.0f, wrapped, layerIdx, *outEvents);
+                if (wrapped == 0.0f) {
+                    wrapped = 0.0f;
+                }
+                if (recordEvents && outEvents && !events.empty() && delta != 0.0f) {
+                    constexpr int kMaxEventWrapsPerStep = 8;
+                    if (delta > 0.0f) {
+                        if (endTime < duration) {
+                            CollectEventsInInterval(events, prevTime, wrapped, false, layerIdx, *outEvents);
+                        } else {
+                            CollectEventsInInterval(events, prevTime, duration, true, layerIdx, *outEvents);
+                            const int intermediateWraps = std::min(kMaxEventWrapsPerStep,
+                                static_cast<int>(std::floor(endTime / duration)) - 1);
+                            for (int w = 0; w < intermediateWraps; ++w) {
+                                CollectEventsInInterval(events, 0.0f, duration, true, layerIdx, *outEvents);
+                            }
+                            CollectEventsInInterval(events, 0.0f, wrapped, false, layerIdx, *outEvents);
+                        }
                     } else {
-                        CollectEventsInInterval(events, prevTime, wrapped, layerIdx, *outEvents);
+                        if (endTime >= 0.0f) {
+                            CollectEventsInReverseInterval(events, wrapped, prevTime, false, layerIdx, *outEvents);
+                        } else {
+                            CollectEventsInReverseInterval(events, 0.0f, prevTime, true, layerIdx, *outEvents);
+                            const int intermediateWraps = std::min(kMaxEventWrapsPerStep,
+                                static_cast<int>(std::floor(-endTime / duration)));
+                            for (int w = 0; w < intermediateWraps; ++w) {
+                                CollectEventsInReverseInterval(events, 0.0f, duration, true, layerIdx, *outEvents);
+                            }
+                            CollectEventsInReverseInterval(events, wrapped, duration, false, layerIdx, *outEvents);
+                        }
                     }
                 }
                 currTime = wrapped;
             } else {
-                currTime = std::clamp(currTime, 0.0f, duration);
-                if (recordEvents && outEvents && !events.empty() && currTime > prevTime) {
-                    CollectEventsInInterval(events, prevTime, currTime, layerIdx, *outEvents);
-                    if (currTime >= duration) {
-                        EmitBoundaryEndEvent(events, prevTime, duration, layerIdx, *outEvents);
+                currTime = std::clamp(endTime, 0.0f, duration);
+                if (recordEvents && outEvents && !events.empty()) {
+                    if (delta > 0.0f && currTime > prevTime) {
+                        const bool hitEnd = (currTime >= duration);
+                        CollectEventsInInterval(events, prevTime, currTime, hitEnd, layerIdx, *outEvents);
+                    } else if (delta < 0.0f && currTime < prevTime) {
+                        const bool hitStart = (currTime <= 0.0f);
+                        CollectEventsInReverseInterval(events, currTime, prevTime, hitStart, layerIdx, *outEvents);
                     }
                 }
             }
@@ -914,8 +1020,9 @@ void Animator::Update(float dt, std::vector<FiredAnimationEvent>* outEvents) {
         slot.timeSeconds = currTime;
 
         const float ratio = (duration > 1e-6f) ? std::clamp(currTime / duration, 0.0f, 1.0f) : 0.0f;
-        if (slot.context->max_tracks() < anim->num_tracks()) {
-            slot.context->Resize(anim->num_tracks());
+        if (anim->num_tracks() > ozzSkel->num_joints() || !slot.context ||
+            slot.context->max_tracks() < anim->num_tracks()) {
+            return false;
         }
 
         ozz::animation::SamplingJob sampleJob;
@@ -1004,7 +1111,9 @@ void Animator::Update(float dt, std::vector<FiredAnimationEvent>* outEvents) {
 
     const int numJoints = ozzSkel->num_joints();
 
-    // Two-bone IK constraints (foot/limb grounding)
+    // Two-bone IK constraints (foot/limb grounding): defer LTM rebuild until an overlapping chain or AimIK needs it.
+    std::fill(impl_->ikDirtyJoints.begin(), impl_->ikDirtyJoints.end(), 0u);
+    int twoBoneDirtyFrom = numJoints;
     for (const ActiveTwoBoneIk& slot : impl_->twoBoneIks) {
         if (!slot.enabled) {
             continue;
@@ -1012,6 +1121,15 @@ void Animator::Update(float dt, std::vector<FiredAnimationEvent>* outEvents) {
         const TwoBoneIkConstraint& ik = slot.desc;
         if (ik.startJoint >= numJoints || ik.midJoint >= numJoints || ik.endJoint >= numJoints) {
             continue;
+        }
+        if (twoBoneDirtyFrom < numJoints &&
+            (HasModifiedAncestor(*ozzSkel, ik.startJoint, impl_->ikDirtyJoints) ||
+             HasModifiedAncestor(*ozzSkel, ik.midJoint, impl_->ikDirtyJoints) ||
+             HasModifiedAncestor(*ozzSkel, ik.endJoint, impl_->ikDirtyJoints))) {
+            ltmJob.from = twoBoneDirtyFrom;
+            ltmJob.Run();
+            twoBoneDirtyFrom = numJoints;
+            std::fill(impl_->ikDirtyJoints.begin(), impl_->ikDirtyJoints.end(), 0u);
         }
         const Vec3 midAxis = Normalize(ik.midAxis, {0.0f, 0.0f, 1.0f});
         const Vec3 pole = Normalize(ik.poleVector, {0.0f, 1.0f, 0.0f});
@@ -1033,9 +1151,14 @@ void Animator::Update(float dt, std::vector<FiredAnimationEvent>* outEvents) {
         if (ikJob.Run()) {
             ApplyJointRotationCorrectionInSoa(ozz::make_span(impl_->blendedLocals), ik.startJoint, startCorr);
             ApplyJointRotationCorrectionInSoa(ozz::make_span(impl_->blendedLocals), ik.midJoint, midCorr);
-            ltmJob.from = ik.startJoint;
-            ltmJob.Run();
+            impl_->ikDirtyJoints[static_cast<std::size_t>(ik.startJoint)] = 1u;
+            impl_->ikDirtyJoints[static_cast<std::size_t>(ik.midJoint)] = 1u;
+            twoBoneDirtyFrom = std::min(twoBoneDirtyFrom, ik.startJoint);
         }
+    }
+    if (twoBoneDirtyFrom < numJoints) {
+        ltmJob.from = twoBoneDirtyFrom;
+        ltmJob.Run();
     }
 
     // Aim IK constraints (multi-joint head/neck/chest/turret tracking)
@@ -1159,14 +1282,21 @@ void Animator::ApplyExternalJointPoses(std::span<const ExternalJointPose> driven
 }
 
 const std::shared_ptr<SkeletonAsset>& Animator::Skeleton() const noexcept {
-    return impl_->skeleton;
+    static const std::shared_ptr<SkeletonAsset> kEmpty;
+    return impl_ ? impl_->skeleton : kEmpty;
 }
 
 std::span<const Mat4> Animator::SkinMatrices() const noexcept {
+    if (!impl_) {
+        return {};
+    }
     return impl_->skinMatrices;
 }
 
 SkinnedPose Animator::BuildSkinnedPose(float boundsPadding) const noexcept {
+    if (!impl_) {
+        return {};
+    }
     return {
         .skinMatrices = impl_->skinMatrices.data(),
         .jointCount = static_cast<std::uint32_t>(impl_->skinMatrices.size()),
@@ -1176,7 +1306,7 @@ SkinnedPose Animator::BuildSkinnedPose(float boundsPadding) const noexcept {
 }
 
 Mat4 Animator::GetJointModelMatrix(std::int32_t jointIndex) const noexcept {
-    if (jointIndex < 0 || static_cast<std::size_t>(jointIndex) >= impl_->modelMatrices.size()) {
+    if (!impl_ || jointIndex < 0 || static_cast<std::size_t>(jointIndex) >= impl_->modelMatrices.size()) {
         return Mat4Identity();
     }
     return FromOzzFloat4x4(impl_->modelMatrices[static_cast<std::size_t>(jointIndex)]);
@@ -1206,7 +1336,7 @@ void UpdateAnimatorsParallel(JobSystem& jobs, std::span<Animator*> animators, fl
         }
         return;
     }
-    jobs.ParallelFor(static_cast<std::uint32_t>(animators.size()), 4u, [&](std::uint32_t begin, std::uint32_t end) {
+    jobs.ParallelFor(static_cast<std::uint32_t>(animators.size()), 1u, [&](std::uint32_t begin, std::uint32_t end) {
         for (std::uint32_t i = begin; i < end; ++i) {
             if (Animator* anim = animators[i]) {
                 anim->Update(dt, nullptr);

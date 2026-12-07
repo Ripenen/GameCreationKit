@@ -29,10 +29,10 @@
 - `virtual void RenderOffscreen(nri::CommandBuffer& commands, WindowSize size) = 0` — запись команд offscreen-рендера (например, 3D-сцены и теней) перед основным проходом в swapchain.
 - `virtual void DrawOverlay(nri::CommandBuffer& commands, WindowSize size, nri::Format colorFormat) = 0` — запись команд отрисовки 2D-оверлея (UI, текст, спрайты) в целевой буфер с форматом `colorFormat`.
 - `virtual void Shutdown() noexcept = 0` — вызывается при выходе (через RAII-гард) для освобождения игровых ресурсов до уничтожения `GpuContext` и `Window`.
-- `#ifdef GCK_ENABLE_MCP` `virtual bool QueryMcpState(EngineContextView /*engine*/, McpGameState& /*out*/) const` — опциональный снимок игрового состояния для MCP-сервера (по умолчанию возвращает `false`).
-- `#ifdef GCK_ENABLE_MCP` `virtual void ApplyMcpCamera(EngineContextView /*engine*/, const McpCameraCommand& /*cmd*/)` — опциональное применение команды установки камеры из MCP.
-- `#ifdef GCK_ENABLE_MCP` `virtual void ApplyMcpSettings(EngineContextView /*engine*/, const McpSettingsCommand& /*cmd*/)` — опциональное применение графических настроек из MCP.
-- `#ifdef GCK_ENABLE_MCP` `virtual void ApplyMcpSun(const McpSunCommand& /*cmd*/)` — опциональное применение параметров солнца из MCP.
+- `virtual bool QueryMcpState(EngineContextView /*engine*/, McpGameState& /*out*/) const` — опциональный снимок игрового состояния для MCP-сервера (всегда присутствует в vtable для сохранения ABI; по умолчанию возвращает `false`).
+- `virtual void ApplyMcpCamera(EngineContextView /*engine*/, const McpCameraCommand& /*cmd*/)` — опциональное применение команды установки камеры из MCP.
+- `virtual void ApplyMcpSettings(EngineContextView /*engine*/, const McpSettingsCommand& /*cmd*/)` — опциональное применение графических настроек из MCP.
+- `virtual void ApplyMcpSun(const McpSunCommand& /*cmd*/)` — опциональное применение параметров солнца из MCP.
 
 ### Свободные функции
 
@@ -49,5 +49,5 @@
 
 - Реализует `int RunEngine(IGame& game, const wchar_t* windowTitle)`.
 - **Порядок создания:** `TryMountDefaultAssetPack()` + локальный RAII-гард `AssetPackGuard` (вызывает `UnmountAssetPack()` при выходе) → `JobSystem` → `CreatePlatformWindow(windowTitle)` → `GpuContext::Create(*window)` → `game.Initialize(engine)` → локальный RAII-гард `ShutdownGuard` (вызывает `game.Shutdown()` при выходе из области видимости) → `McpServer` (только `#ifdef GCK_ENABLE_MCP`).
-- **Главный цикл:** вызывает `window->PollEvents()`, вычисляет `dt` по `std::chrono::steady_clock` с ограничением сверху `0.05f`, при `GCK_ENABLE_MCP` вызывает `mcp.ProcessMainThread(engine, game)`, затем `game.Update(engine, dt)`. Завершение цикла управляется игрой через `window->RequestClose()` или закрытием окна ОС (`window->PollEvents()` возвращает `false`). Если клиентская область окна нулевая (`width == 0 || height == 0`), ждёт событий через `window->WaitForEvents()`. Иначе вызывает `gpu->RenderAndPresent(size, draw, prePass, false)` и (при `GCK_ENABLE_MCP`) `mcp.OnFramePresented()`.
-- Локальные RAII-гарды `ShutdownGuard` (`IGame& target; ~ShutdownGuard()`) и `AssetPackGuard` (`~AssetPackGuard()`) гарантируют вызов `game.Shutdown()` до уничтожения `GpuContext`, `Window` и `JobSystem`, и размонтирование `assets.gpack` в самом конце.
+- **Главный цикл:** вызывает `window->PollEvents()`. Если клиентская область окна нулевая (`width == 0 || height == 0` при минимизации), ждёт событий через `window->WaitForEvents()` и сбрасывает отсчёт `steady_clock`, пропуская `game.Update` до восстановления окна. Иначе вычисляет `dt` с ограничением `[0, 0.05f]`, при `GCK_ENABLE_MCP` вызывает `mcp.ProcessMainThread(engine, game)`, затем `game.Update(engine, dt)`, `gpu->RenderAndPresent(size, draw, prePass, false)` и `mcp.OnFramePresented()`. Завершение цикла управляется игрой через `window->RequestClose()` или закрытием окна ОС.
+- Локальные RAII-гарды `ShutdownGuard` (`gpu.WaitIdle()`, затем `game.Shutdown()` перед уничтожением `GpuContext`, `Window` и `JobSystem`) и `AssetPackGuard` (`~AssetPackGuard()` размонтирует `assets.gpack` в самом конце).

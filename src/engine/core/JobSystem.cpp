@@ -57,12 +57,21 @@ private:
     std::size_t count_ = 0u;
 };
 
-void ExecuteJob(Job& job, std::uint32_t workerIndex) {
+void ExecuteJob(Job& job, std::uint32_t workerIndex) noexcept {
+    struct CounterGuard {
+        JobCounter* ctr;
+        ~CounterGuard() noexcept {
+            if (ctr) {
+                ctr->remaining.fetch_sub(1u, std::memory_order_release);
+            }
+        }
+    } guard{job.counter};
+
     if (job.entry) {
-        job.entry(job.payload, workerIndex);
-    }
-    if (job.counter) {
-        job.counter->remaining.fetch_sub(1u, std::memory_order_release);
+        try {
+            job.entry(job.payload, workerIndex);
+        } catch (...) {
+        }
     }
 }
 
@@ -94,15 +103,31 @@ struct JobSystem::Impl final {
         }
     }
 
-    bool PopNextLocked(Job& outJob) noexcept {
+    bool PopNextLocked(Job& outJob, JobPriority maxPriority = JobPriority::Background) noexcept {
         if (frameQueue.Pop(outJob)) {
+            frameQueued.fetch_sub(1u, std::memory_order_relaxed);
             return true;
         }
-        return backgroundQueue.Pop(outJob);
+        if (maxPriority == JobPriority::Background && backgroundQueue.Pop(outJob)) {
+            bgQueued.fetch_sub(1u, std::memory_order_relaxed);
+            return true;
+        }
+        return false;
+    }
+
+    bool HasWork(JobPriority maxPriority) const noexcept {
+        if (frameQueued.load(std::memory_order_acquire) > 0u) {
+            return true;
+        }
+        return maxPriority == JobPriority::Background && bgQueued.load(std::memory_order_acquire) > 0u;
     }
 
     FixedJobRing<QueueCapacity>& QueueFor(JobPriority priority) noexcept {
         return priority == JobPriority::Frame ? frameQueue : backgroundQueue;
+    }
+
+    std::atomic<std::uint32_t>& CountFor(JobPriority priority) noexcept {
+        return priority == JobPriority::Frame ? frameQueued : bgQueued;
     }
 
     void WorkerLoop(std::uint32_t workerIndex) {
@@ -128,11 +153,14 @@ struct JobSystem::Impl final {
         tWorkerIndex = 0u;
     }
 
-    bool TryExecuteOne(std::uint32_t workerIndex) {
+    bool TryExecuteOne(std::uint32_t workerIndex, JobPriority maxPriority) {
+        if (!HasWork(maxPriority)) {
+            return false;
+        }
         Job job{};
         {
             std::lock_guard<std::mutex> lock(mutex);
-            if (!PopNextLocked(job)) {
+            if (!PopNextLocked(job, maxPriority)) {
                 return false;
             }
         }
@@ -144,6 +172,8 @@ struct JobSystem::Impl final {
     std::condition_variable wakeCv;
     FixedJobRing<QueueCapacity> frameQueue;
     FixedJobRing<QueueCapacity> backgroundQueue;
+    std::atomic<std::uint32_t> frameQueued{0u};
+    std::atomic<std::uint32_t> bgQueued{0u};
     bool stopping = false;
     std::vector<std::thread> workers;
 };
@@ -176,8 +206,9 @@ void JobSystem::SubmitRaw(const Job& job, JobPriority priority) {
     bool queued = false;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
-        if (!impl_->stopping) {
-            queued = impl_->QueueFor(priority).Push(job);
+        if (!impl_->stopping && impl_->QueueFor(priority).Push(job)) {
+            impl_->CountFor(priority).fetch_add(1u, std::memory_order_release);
+            queued = true;
         }
     }
 
@@ -218,12 +249,14 @@ void JobSystem::SubmitBatchRaw(std::span<const Job> jobs, JobPriority priority) 
                 break;
             }
         }
+        if (pushedCount > 0u) {
+            impl_->CountFor(priority).fetch_add(static_cast<std::uint32_t>(pushedCount), std::memory_order_release);
+        }
     }
 
-    if (pushedCount == 1u) {
+    const std::size_t notifyCount = std::min<std::size_t>(pushedCount, impl_->workers.size());
+    for (std::size_t i = 0; i < notifyCount; ++i) {
         impl_->wakeCv.notify_one();
-    } else if (pushedCount > 1u) {
-        impl_->wakeCv.notify_all();
     }
 
     for (std::size_t i = firstOverflow; i < jobs.size(); ++i) {
@@ -234,11 +267,11 @@ void JobSystem::SubmitBatchRaw(std::span<const Job> jobs, JobPriority priority) 
     }
 }
 
-void JobSystem::Wait(JobCounter& counter) {
+void JobSystem::Wait(JobCounter& counter, JobPriority maxPriority) {
     const std::uint32_t workerIndex = tWorkerIndex;
     std::uint32_t emptySpins = 0u;
     while (counter.remaining.load(std::memory_order_acquire) > 0u) {
-        if (impl_->TryExecuteOne(workerIndex)) {
+        if (impl_->TryExecuteOne(workerIndex, maxPriority)) {
             emptySpins = 0u;
             continue;
         }
@@ -251,8 +284,8 @@ void JobSystem::Wait(JobCounter& counter) {
     }
 }
 
-bool JobSystem::TryHelpOne() {
-    return impl_->TryExecuteOne(tWorkerIndex);
+bool JobSystem::TryHelpOne(JobPriority maxPriority) {
+    return impl_->TryExecuteOne(tWorkerIndex, maxPriority);
 }
 
 } // namespace gck

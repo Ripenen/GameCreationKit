@@ -2,19 +2,19 @@
 
 #include <algorithm>
 #include <cmath>
+#include <numbers>
 
 namespace gck {
 namespace {
 
-Vec3 MoveTowardsXZ(Vec3 current, Vec3 target, float maxDelta) noexcept {
-    const float dx = target.x - current.x;
-    const float dz = target.z - current.z;
-    const float distSq = dx * dx + dz * dz;
-    if (distSq <= maxDelta * maxDelta || distSq <= 1e-12f) {
-        return {target.x, current.y, target.z};
+float WrapAnglePi(float radians) noexcept {
+    constexpr float kPi = std::numbers::pi_v<float>;
+    constexpr float kTwoPi = 2.0f * kPi;
+    float wrapped = std::fmod(radians + kPi, kTwoPi);
+    if (wrapped < 0.0f) {
+        wrapped += kTwoPi;
     }
-    const float scale = maxDelta / std::sqrt(distSq);
-    return {current.x + dx * scale, current.y, current.z + dz * scale};
+    return wrapped - kPi;
 }
 
 } // namespace
@@ -22,7 +22,7 @@ Vec3 MoveTowardsXZ(Vec3 current, Vec3 target, float maxDelta) noexcept {
 CharacterController::CharacterController(Physics& physics, Vec3 spawnFeetPosition, float initialYawRadians,
     float initialPitchRadians, const CharacterControllerConfig& config)
     : config_(config),
-      yawRadians_(initialYawRadians),
+      yawRadians_(WrapAnglePi(initialYawRadians)),
       pitchRadians_(std::clamp(initialPitchRadians, -config.maxPitchRadians, config.maxPitchRadians)),
       currentEyeHeight_(config.standingEyeHeight),
       dashCharges_(std::max(config.dashMaxCharges, 1)) {
@@ -58,10 +58,10 @@ void CharacterController::Teleport(Vec3 feetPosition, float yawRadians, float pi
     dashDir_ = {std::sin(yawRadians), 0.0f, -std::cos(yawRadians)};
     lastForwardXZ_ = dashDir_;
     lastRightXZ_ = {std::cos(yawRadians), 0.0f, std::sin(yawRadians)};
-    character_->SetCrouched(false);
     character_->Teleport(feetPosition);
+    character_->SetCrouched(false);
     lastState_ = character_->State();
-    yawRadians_ = yawRadians;
+    yawRadians_ = WrapAnglePi(yawRadians);
     pitchRadians_ = std::clamp(pitchRadians, -config_.maxPitchRadians, config_.maxPitchRadians);
     currentEyeHeight_ = config_.standingEyeHeight;
     SyncCamera(camera, 1.0f, 0.0f);
@@ -95,6 +95,7 @@ void CharacterController::UpdateInput(const InputState& input, bool mouselookEna
             pitchRadians_ -= config_.keyTurnSpeed * deltaTime;
         }
     }
+    yawRadians_ = WrapAnglePi(yawRadians_);
     pitchRadians_ = std::clamp(pitchRadians_, -config_.maxPitchRadians, config_.maxPitchRadians);
 
     // 2. Latch discrete button presses (jump buffer & crouch toggle) so no press is missed between ticks.

@@ -83,6 +83,10 @@ bool CookCache::Load(const std::filesystem::path& cacheFilePath) {
         return false;
     }
 
+    if (entryCount > (bytes.size() - cursor) / 16u) {
+        return false;
+    }
+
     std::unordered_map<std::string, CookCacheEntry> loaded;
     loaded.reserve(entryCount);
     for (std::uint32_t i = 0; i < entryCount; ++i) {
@@ -91,23 +95,29 @@ bool CookCache::Load(const std::filesystem::path& cacheFilePath) {
         std::uint32_t depCount = 0;
         std::uint32_t outCount = 0;
         if (!ReadString(bytes, cursor, key) || !ReadU64(bytes, cursor, entry.inputHash) ||
-            !ReadU32(bytes, cursor, depCount)) {
+            !ReadU32(bytes, cursor, depCount) ||
+            depCount > (bytes.size() - cursor) / sizeof(std::uint32_t)) {
             return false;
         }
-        entry.dependencyLogicalPaths.resize(depCount);
+        entry.dependencyLogicalPaths.reserve(depCount);
         for (std::uint32_t d = 0; d < depCount; ++d) {
-            if (!ReadString(bytes, cursor, entry.dependencyLogicalPaths[d])) {
+            std::string dep;
+            if (!ReadString(bytes, cursor, dep)) {
                 return false;
             }
+            entry.dependencyLogicalPaths.push_back(std::move(dep));
         }
-        if (!ReadU32(bytes, cursor, outCount)) {
+        if (!ReadU32(bytes, cursor, outCount) ||
+            outCount > (bytes.size() - cursor) / sizeof(std::uint32_t)) {
             return false;
         }
-        entry.outputLogicalPaths.resize(outCount);
+        entry.outputLogicalPaths.reserve(outCount);
         for (std::uint32_t o = 0; o < outCount; ++o) {
-            if (!ReadString(bytes, cursor, entry.outputLogicalPaths[o])) {
+            std::string outPath;
+            if (!ReadString(bytes, cursor, outPath)) {
                 return false;
             }
+            entry.outputLogicalPaths.push_back(std::move(outPath));
         }
         loaded.emplace(std::move(key), std::move(entry));
     }

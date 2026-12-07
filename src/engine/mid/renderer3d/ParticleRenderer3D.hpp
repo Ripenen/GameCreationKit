@@ -6,6 +6,7 @@
 #include "mid/Camera3D.hpp"
 #include "mid/Illumination.hpp"
 #include "mid/Particles.hpp"
+#include "mid/renderer3d/GpuRingBuffer.hpp"
 #include "mid/renderer3d/ResourceStore3D.hpp"
 #include "mid/renderer3d/SceneGpuTypes.hpp"
 
@@ -21,7 +22,7 @@ namespace gck::detail3d {
 class ParticleRenderer3D final {
 public:
     ParticleRenderer3D(GpuContext& gpu, nri::DescriptorPool* sharedPool, nri::DescriptorSet* materialTextureSet);
-    ~ParticleRenderer3D();
+    ~ParticleRenderer3D() = default;
 
     ParticleRenderer3D(const ParticleRenderer3D&) = delete;
     ParticleRenderer3D& operator=(const ParticleRenderer3D&) = delete;
@@ -42,9 +43,6 @@ private:
 
     void CreateLayouts(nri::DescriptorPool* sharedPool);
     void CreatePipelines();
-    void CreateConstantBuffer();
-    void EnsureParticleBufferCapacity(std::uint32_t requiredParticles);
-    void UpdateDescriptors();
 
     GpuContext& gpu_;
     nri::DescriptorSet* materialTextureSet_ = nullptr;
@@ -54,17 +52,10 @@ private:
     NriPipeline alphaPipeline_;
     NriPipeline additivePipeline_;
     std::array<nri::DescriptorSet*, GpuContext::FramesInFlight> particleSets_{};
+    std::array<bool, GpuContext::FramesInFlight> descriptorsDirty_{{true, true}};
 
-    NriBuffer constantBuffer_;
-    std::uint8_t* constantMapped_ = nullptr;
-    std::uint64_t constantStride_ = 0;
-    std::array<NriDescriptor, GpuContext::FramesInFlight> constantViews_{};
-
-    NriBuffer particleBuffer_;
-    std::uint8_t* particleMapped_ = nullptr;
-    std::uint32_t particleCapacity_ = 0;
-    std::uint64_t particleFrameStride_ = 0;
-    std::array<NriDescriptor, GpuContext::FramesInFlight> particleViews_{};
+    ConstantRingBuffer<GpuParticleConstants> constantRing_;
+    MappedStructuredRingBuffer<GpuParticleData> particleRing_;
 
     std::vector<AlphaSortRef> alphaRefs_;
     std::vector<std::uint32_t> additiveIndices_;

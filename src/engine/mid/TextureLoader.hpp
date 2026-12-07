@@ -32,12 +32,29 @@ struct LoadedGtex final {
     std::vector<std::uint8_t> fileBytes;
 
     std::span<const std::uint8_t> MipData(std::uint32_t mip, std::uint32_t layer = 0) const noexcept {
+        if (mip >= header.mipCount || layer >= header.arrayLayers) {
+            return {};
+        }
         const std::size_t idx = static_cast<std::size_t>(layer) * header.mipCount + mip;
         if (idx >= mips.size()) {
             return {};
         }
         const GtexMipDesc& desc = mips[idx];
         return {fileBytes.data() + desc.dataOffset, static_cast<std::size_t>(desc.dataSize)};
+    }
+
+    std::uint32_t MipWidth(std::uint32_t mip) const noexcept {
+        if (mip >= header.mipCount || mip >= mips.size()) {
+            return 0;
+        }
+        return mips[mip].width;
+    }
+
+    std::uint32_t MipHeight(std::uint32_t mip) const noexcept {
+        if (mip >= header.mipCount || mip >= mips.size()) {
+            return 0;
+        }
+        return mips[mip].height;
     }
 };
 

@@ -4,6 +4,7 @@
 #include "core/RangeAllocator.hpp"
 #include "core/StringHash.hpp"
 #include "low/GpuContext.hpp"
+#include "low/NriUnique.hpp"
 #include "mid/Sprite.hpp"
 #include "mid/SpriteMesh.hpp"
 
@@ -50,22 +51,22 @@ public:
 
 private:
     struct GpuTexture final {
-        GpuTexture(const nri::CoreInterface& core, std::uint16_t width, std::uint16_t height)
-            : core(core), width(width), height(height) {}
-        ~GpuTexture();
-        GpuTexture(const GpuTexture&) = delete;
-        GpuTexture& operator=(const GpuTexture&) = delete;
+        GpuTexture(std::uint16_t width, std::uint16_t height) : width(width), height(height) {}
 
-        const nri::CoreInterface& core;
         std::uint16_t width;
         std::uint16_t height;
-        nri::Texture* texture = nullptr;
-        nri::Descriptor* view = nullptr;
+        NriTexture texture;
+        NriDescriptor view;
         nri::DescriptorSet* set = nullptr;
         std::uint32_t baseVertex = 0;
         std::uint32_t vertexCount = 0;
         std::uint32_t baseIndex = 0;
         std::uint32_t indexCount = 0;
+    };
+
+    struct RetiredDescriptorSet {
+        std::uint64_t retireFrame = 0;
+        nri::DescriptorSet* set = nullptr;
     };
 
     struct DrawBatch {
@@ -84,7 +85,7 @@ private:
     nri::DescriptorSet* AcquireDescriptorSet();
     void EnsureMeshBufferCapacity(std::uint32_t requiredVertices, std::uint32_t requiredIndices);
     void EnsureInstanceCapacity(std::uint32_t requiredInstances);
-    nri::Pipeline* BuildPipeline(nri::Format format, bool wireframe);
+    NriPipeline BuildPipeline(nri::Format format, bool wireframe);
     void CreatePipeline(nri::Format format);
 #ifndef NDEBUG
     void CreateWireframePipeline(nri::Format format);
@@ -94,27 +95,31 @@ private:
     std::uint32_t textureCapacity_;
     SpriteFilter filter_;
     std::uint32_t initialInstanceCapacity_;
-    nri::PipelineLayout* layout_ = nullptr;
-    nri::Pipeline* pipeline_ = nullptr;
+    NriPipelineLayout layout_;
+    NriPipeline pipeline_;
     nri::Format pipelineFormat_ = nri::Format::UNKNOWN;
 #ifndef NDEBUG
-    nri::Pipeline* wireframePipeline_ = nullptr;
+    NriPipeline wireframePipeline_;
     nri::Format wireframePipelineFormat_ = nri::Format::UNKNOWN;
     bool debugWireframe_ = false;
 #endif
-    nri::DescriptorPool* pool_ = nullptr;
+    NriDescriptorPool pool_;
     std::vector<nri::DescriptorSet*> freeDescriptorSets_;
+    std::vector<RetiredDescriptorSet> retiredDescriptorSets_;
 
-    nri::Buffer* meshVertexBuffer_ = nullptr;
-    nri::Buffer* meshIndexBuffer_ = nullptr;
+    NriBuffer meshVertexBuffer_;
+    NriBuffer meshIndexBuffer_;
     std::uint32_t meshVertexCapacity_ = 0;
     std::uint32_t meshIndexCapacity_ = 0;
     RangeAllocator vertexAllocator_;
     RangeAllocator indexAllocator_;
     bool meshBuffersInitialized_ = false;
 
-    nri::Buffer* instanceBuffer_ = nullptr;
+    NriBuffer instanceBuffer_;
+    std::uint8_t* instanceMapped_ = nullptr;
     std::uint32_t instanceCapacity_ = 0;
+    std::uint64_t lastDrawFrame_ = std::numeric_limits<std::uint64_t>::max();
+    std::uint32_t frameInstanceCursor_ = 0;
     std::vector<DrawBatch> batches_;
     std::unordered_map<std::string, std::unique_ptr<GpuTexture>, TransparentStringHash, std::equal_to<>> textures_;
 };

@@ -5,11 +5,12 @@
 #include "low/GpuContext.hpp"
 #include "platform/Window.hpp"
 
-#ifdef GCK_ENABLE_MCP
-#include "mid/McpDebug.hpp"
-#endif
-
 namespace gck {
+
+struct McpGameState;
+struct McpCameraCommand;
+struct McpSettingsCommand;
+struct McpSunCommand;
 
 struct EngineContextView {
     Window& window;
@@ -28,12 +29,10 @@ public:
     virtual void DrawOverlay(nri::CommandBuffer& commands, WindowSize size, nri::Format colorFormat) = 0;
     virtual void Shutdown() noexcept = 0;
 
-#ifdef GCK_ENABLE_MCP
     virtual bool QueryMcpState(EngineContextView /*engine*/, McpGameState& /*out*/) const { return false; }
     virtual void ApplyMcpCamera(EngineContextView /*engine*/, const McpCameraCommand& /*cmd*/) {}
     virtual void ApplyMcpSettings(EngineContextView /*engine*/, const McpSettingsCommand& /*cmd*/) {}
     virtual void ApplyMcpSun(const McpSunCommand& /*cmd*/) {}
-#endif
 };
 
 GCK_ENGINE_API int RunEngine(IGame& game, const wchar_t* windowTitle);

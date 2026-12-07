@@ -1,0 +1,36 @@
+# Навигация по кодовой базе GameCreationKit
+
+Обзор структуры репозитория, слоёв движка `Engine.dll`, HLSL-шейдеров, офлайн-кукера `GckCooker` и документации.
+
+## Корневая структура
+
+- [`CMakeLists.txt`](../CMakeLists.txt) — корень сборки CMake (Windows, C++20, опция `GCK_ENABLE_MCP`).
+- [`deps/`](../deps/CMakeLists.txt) — внешние библиотеки: `NRI`, `JoltPhysics`, `meshoptimizer`, `ozz-animation`, `recastnavigation`, `flecs`, `miniaudio`, `bc7enc_rdo`, `stb`, `cgltf`, `tinyobjloader`, `ufbx`, `earcut`, `smaa`, `nlohmann_json` (только в Debug при `GCK_ENABLE_MCP=ON`).
+- [`src/engine/`](engine/README.md) — исходный код `Engine.dll` (**105 C++-файлов**, см. [справочник API](engine/README.md)).
+- [`src/engine/shaders/`](../src/engine/shaders/CMakeLists.txt) — HLSL-шейдеры Shader Model 6.0, компилируемые `dxc` на этапе сборки в C++-заголовки.
+- [`src/tools/cooker/`](../src/tools/cooker/CMakeLists.txt) — консольный инструмент `GckCooker.exe` для приготовления ассетов в `.gtex`/`.gmdl`/`.gskel`/`.ganim` и упаковки в `.gpack`.
+- [`docs/`](engine/README.md) — документация архитектуры и API движка.
+
+## Архитектура `Engine.dll`
+
+| Слой | Путь | Справочник | Роль |
+| --- | --- | --- | --- |
+| Entry & API | `src/engine/` | [api_entry.md](engine/api_entry.md) | Граница `Engine.dll`, интерфейс `IGame`, главный цикл `RunEngine`. |
+| Core | `src/engine/core/` | [core.md](engine/core.md) | Бинарные форматы ассетов, `.gpack` VFS, `JobSystem`, математика `Math3D`, `ExtensionSet`, `InputState`, `RangeAllocator`, хендлы. |
+| Platform & Low | `src/engine/platform/`, `src/engine/low/` | [platform_low.md](engine/platform_low.md) | Win32-окно (`WS_POPUP`, Raw Input, DPI), RAII `NriUnique` и `GpuContext` поверх NRI D3D12 (PIMPL, отложенное удаление ресурсов). |
+| Mid | `src/engine/mid/`, `src/engine/mid/ecs/` | [mid.md](engine/mid.md) | Flecs ECS, 3D-сцена/модели/анимации (`ozz`), физика (`Jolt`), навигация (`Recast/Detour`), аудио (`miniaudio`), террейн, персонаж, частицы, 2D-спрайты/текст/UI, `McpServer`. |
+| Renderer3D | `src/engine/mid/renderer3d/` | [renderer3d.md](engine/renderer3d.md) | Внутренние проходы `SceneRenderer3D`: кольцевые GPU-буферы, `ResourceStore3D`, IBL, тени + `ShadowSystem3D`, Temporal Shadow, скиннинг, постобработка (SSAO/Bloom/SMAA/FXAA), частицы. |
+
+## Шейдеры (`src/engine/shaders/`)
+
+- `CommonMath.hlsli`, `FogCommon.hlsli` — общие математические утилиты (`SrgbToLinear`, `SafeNormalize`, затухание локального света) и экспоненциально-высотный туман.
+- `Scene3DCommon.hlsli`, `Scene3D.hlsl` — forward PBR освещение, IBL, локальные огни, тени, viewmodel и процедурное небо/облака (с конфиг-вариантом `GCK_DEBUG_VIEW`).
+- `Skinning.hlsl` — compute-скиннинг с корректным учётом знака определителя для тангента.
+- `Ssao.hlsl`, `TemporalShadow.hlsl`, `IblBake.hlsl`, `Particle.hlsl`, `PostProcess.hlsl`, `SmaaPost.hlsl` — проходы SSAO, временной фильтрации теней, запекания IBL, 3D-частиц, bloom/tonemap и SMAA.
+- `Sprite.hlsl`, `Text.hlsl`, `Ui.hlsl` — 2D-шейдеры спрайтов, шрифтовых атласов и SDF UI.
+
+## Офлайн-кукер (`src/tools/cooker/`)
+
+- `Main.cpp`, `CookCache.*`, `CookerCommon.*` — CLI, многопоточный запуск, инкрементальный бинарный кеш, упаковка `.gpack`, атомарная запись и парсер `.import`.
+- `TextureCooker.*` — сжатие в `.gtex` (`BC7`/`BC5`/`BC4`/`BC1`/`RGBA8`) и генерация мипов с пере-нормализацией нормалей и sRGB LUT.
+- `MeshCooking.*`, `AnimationCooking.*`, `ModelImporters.*`, `ModelCooker.*` — импорт `glTF`/`GLB`/`FBX`/`OBJ`, оптимизация через `meshoptimizer`, генерация LOD и скелетов/клипов `ozz_animation` в `.gmdl`/`.gskel`/`.ganim`.

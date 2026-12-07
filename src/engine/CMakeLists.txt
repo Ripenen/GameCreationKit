@@ -16,10 +16,14 @@ add_library(Engine SHARED
     mid/FontLoader.cpp
     mid/GraphicsSettings.cpp
     mid/Mesh3D.cpp
+    mid/MiniaudioImpl.cpp
     mid/Model3D.cpp
     mid/Navigation.cpp
     mid/Particles.cpp
     mid/Physics.cpp
+    mid/PhysicsCharacter.cpp
+    mid/PhysicsRagdoll.cpp
+    mid/PhysicsVehicle.cpp
     mid/SceneRenderer3D.cpp
     mid/ecs/EcsSystems.cpp
     mid/ecs/EcsWorld.cpp
@@ -29,9 +33,9 @@ add_library(Engine SHARED
     mid/renderer3d/PostProcess3D.cpp
     mid/renderer3d/ResourceStore3D.cpp
     mid/renderer3d/ShadowMap3D.cpp
+    mid/renderer3d/ShadowSystem3D.cpp
     mid/renderer3d/SkinningPass3D.cpp
     mid/renderer3d/SmaaPass.cpp
-    mid/renderer3d/StylizedPostPass.cpp
     mid/renderer3d/TemporalShadowPass.cpp
     mid/SpriteMesh.cpp
     mid/SpriteRenderer.cpp

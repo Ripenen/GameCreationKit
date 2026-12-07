@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 
@@ -237,16 +238,16 @@ inline Quat QuatFromRotationColumns(Vec3 c0, Vec3 c1, Vec3 c2) noexcept {
 
     Quat q{};
     if (trace > 0.0f) {
-        const float s = 2.0f * std::sqrt(trace + 1.0f);
+        const float s = 2.0f * std::sqrt(std::max(trace + 1.0f, 1e-8f));
         q = {(m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25f * s};
     } else if (m00 > m11 && m00 > m22) {
-        const float s = 2.0f * std::sqrt(1.0f + m00 - m11 - m22);
+        const float s = 2.0f * std::sqrt(std::max(1.0f + m00 - m11 - m22, 1e-8f));
         q = {0.25f * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s};
     } else if (m11 > m22) {
-        const float s = 2.0f * std::sqrt(1.0f + m11 - m00 - m22);
+        const float s = 2.0f * std::sqrt(std::max(1.0f + m11 - m00 - m22, 1e-8f));
         q = {(m01 + m10) / s, 0.25f * s, (m12 + m21) / s, (m02 - m20) / s};
     } else {
-        const float s = 2.0f * std::sqrt(1.0f + m22 - m00 - m11);
+        const float s = 2.0f * std::sqrt(std::max(1.0f + m22 - m00 - m11, 1e-8f));
         q = {(m02 + m20) / s, (m12 + m21) / s, 0.25f * s, (m10 - m01) / s};
     }
     return QuatNormalize(q);
@@ -301,14 +302,58 @@ inline Mat4 Mat4LookAtRH(Vec3 eye, Vec3 target, Vec3 worldUp) noexcept {
 
 // Right-handed perspective projection with D3D12 depth range [0, 1].
 inline Mat4 Mat4PerspectiveRH_ZO(float fovYRadians, float aspect, float nearZ, float farZ) noexcept {
-    const float f = 1.0f / std::tan(fovYRadians * 0.5f);
-    const float invRange = 1.0f / (nearZ - farZ);
+    const float safeFov = std::clamp(fovYRadians, 0.01f, 3.10f);
+    const float safeAspect = std::max(aspect, 1e-4f);
+    const float safeRange = (std::abs(nearZ - farZ) > 1e-5f) ? (nearZ - farZ) : -1e-5f;
+    const float f = 1.0f / std::tan(safeFov * 0.5f);
+    const float invRange = 1.0f / safeRange;
     return {
-        Vec4{f / aspect, 0.0f, 0.0f, 0.0f},
+        Vec4{f / safeAspect, 0.0f, 0.0f, 0.0f},
         Vec4{0.0f, f, 0.0f, 0.0f},
         Vec4{0.0f, 0.0f, farZ * invRange, -1.0f},
         Vec4{0.0f, 0.0f, nearZ * farZ * invRange, 0.0f},
     };
+}
+
+inline float Lerp(float a, float b, float t) noexcept {
+    return a + (b - a) * t;
+}
+
+inline Vec3 LerpVec3(Vec3 a, Vec3 b, float t) noexcept {
+    return {a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t};
+}
+
+inline Quat NlerpQuat(Quat a, Quat b, float t) noexcept {
+    const float dot = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    if (dot < 0.0f) {
+        b = {-b.x, -b.y, -b.z, -b.w};
+    }
+    return QuatNormalize({
+        a.x + (b.x - a.x) * t,
+        a.y + (b.y - a.y) * t,
+        a.z + (b.z - a.z) * t,
+        a.w + (b.w - a.w) * t,
+    });
+}
+
+inline Vec3 MoveTowardsXZ(Vec3 current, Vec3 target, float maxDelta) noexcept {
+    const float dx = target.x - current.x;
+    const float dz = target.z - current.z;
+    const float distSq = dx * dx + dz * dz;
+    if (distSq <= maxDelta * maxDelta || distSq <= 1e-12f) {
+        return {target.x, current.y, target.z};
+    }
+    const float invDist = maxDelta / std::sqrt(distSq);
+    return {current.x + dx * invDist, current.y, current.z + dz * invDist};
+}
+
+inline float SrgbToLinearChannel(float c) noexcept {
+    const float s = std::max(c, 0.0f);
+    return (s <= 0.04045f) ? (s / 12.92f) : std::pow((s + 0.055f) / 1.055f, 2.4f);
+}
+
+inline Vec3 SrgbToLinearVec3(Vec3 c) noexcept {
+    return {SrgbToLinearChannel(c.x), SrgbToLinearChannel(c.y), SrgbToLinearChannel(c.z)};
 }
 
 // Right-handed orthographic projection with D3D12 depth range [0, 1].

@@ -68,8 +68,9 @@ bool ParseCli(int argc, char** argv, CliOptions& opts) {
         } else if (arg == "--jobs" || arg == "-j") {
             const char* v = nextValue(arg);
             if (!v) return false;
-            const long n = std::strtol(v, nullptr, 10);
-            if (n <= 0 || n > 256) {
+            char* endPtr = nullptr;
+            const long n = std::strtol(v, &endPtr, 10);
+            if (!endPtr || endPtr == v || *endPtr != '\0' || n <= 0 || n > 256) {
                 std::cerr << "Invalid --jobs value: " << v << "\n";
                 return false;
             }
@@ -382,6 +383,13 @@ int main(int argc, char** argv) {
     });
 
     if (stats.errors.load() > 0) {
+        if (!opts.cachePath.empty()) {
+            try {
+                cache.Save(opts.cachePath);
+            } catch (const std::exception& ex) {
+                std::cerr << "[GckCooker] WARNING: failed to save cache: " << ex.what() << "\n";
+            }
+        }
         std::cerr << "[GckCooker] Failed with " << stats.errors.load() << " error(s).\n";
         return 1;
     }
@@ -439,6 +447,7 @@ int main(int argc, char** argv) {
 
         packEntryCount = uniqueOutputs.size();
         if (needPack) {
+            const std::filesystem::path tmpPack = opts.packPath.wstring() + L".tmp";
             try {
                 std::vector<AssetPackFileEntry> entries;
                 entries.reserve(uniqueOutputs.size());
@@ -449,12 +458,13 @@ int main(int argc, char** argv) {
                         .flags = 0u,
                     });
                 }
-                const std::filesystem::path tmpPack = opts.packPath.wstring() + L".tmp";
                 WriteAssetPackFromFiles(tmpPack, entries, kGpackDefaultAlignment);
                 std::filesystem::rename(tmpPack, opts.packPath);
                 cache.Record(kPackManifestKey, manifestHash, {}, {});
                 packRebuilt = true;
             } catch (const std::exception& ex) {
+                std::error_code rmEc;
+                std::filesystem::remove(tmpPack, rmEc);
                 std::cerr << "[GckCooker] ERROR writing .gpack: " << ex.what() << "\n";
                 return 1;
             }

@@ -116,7 +116,8 @@ bool AssetPack::Open(const std::filesystem::path& packPath, std::string* outErro
 
     GpackHeader header{};
     std::memcpy(&header, mappedData_, sizeof(GpackHeader));
-    if (!ValidateAssetHeader(header.common, kGpackMagic, kGpackFormatVersion, sizeof(GpackHeader))) {
+    if (!ValidateAssetHeader(header.common, kGpackMagic, kGpackFormatVersion, sizeof(GpackHeader)) ||
+        header.common.headerSize > mappedSize_) {
         Close();
         SetError(outError, "Invalid .gpack header magic or version");
         return false;
@@ -167,6 +168,12 @@ bool AssetPack::Open(const std::filesystem::path& packPath, std::string* outErro
             stringTable[e.pathOffset + e.pathLength] != '\0') {
             Close();
             SetError(outError, ".gpack entry path exceeds string table bounds");
+            return false;
+        }
+        const std::string_view storedPath(stringTable + e.pathOffset, e.pathLength);
+        if (HashAssetPath(storedPath) != e.pathHash) {
+            Close();
+            SetError(outError, ".gpack entry pathHash mismatch");
             return false;
         }
     }

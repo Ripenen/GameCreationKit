@@ -1,170 +1,52 @@
 #include "mid/SceneRenderer3D.hpp"
 
+#include "core/Math3D.hpp"
 #include "mid/Animation.hpp"
 #include "mid/Shadow.hpp"
 #include "mid/renderer3d/IblBaker.hpp"
 #include "mid/renderer3d/ParticleRenderer3D.hpp"
 #include "mid/renderer3d/PostProcess3D.hpp"
 #include "mid/renderer3d/ShadowMap3D.hpp"
+#include "mid/renderer3d/ShadowSystem3D.hpp"
 #include "mid/renderer3d/SkinningPass3D.hpp"
 #include "mid/renderer3d/TemporalShadowPass.hpp"
 
-#include <Scene3DDepthNormalPS.hpp>
-#include <Scene3DDepthNormalVS.hpp>
 #include <Scene3DDepthVS.hpp>
 #include <Scene3DPS.hpp>
 #include <Scene3DShadowVS.hpp>
 #include <Scene3DSkyboxPS.hpp>
 #include <Scene3DSkyboxVS.hpp>
 #include <Scene3DVS.hpp>
-#include <StylizedCelPS.hpp>
 #ifndef NDEBUG
 #include <Scene3DWireframePS.hpp>
 #include <Scene3DWireframeVS.hpp>
 #endif
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
-#include <cstring>
 #include <limits>
-#include <numeric>
-#include <stdexcept>
 
 namespace gck {
 namespace {
 
 using namespace detail3d;
 
-struct CascadeResult {
-    std::array<Mat4, ShadowMapCount> viewProj{};
-    std::array<float, CascadeCount> splits{};
-    std::array<float, ShadowMapCount> texelWorldSizes{};
-    std::array<Vec3, ShadowMapCount> centers{};
-    std::array<float, ShadowMapCount> radii{};
-    float cascade0ZSpan = 75.0f;
-    float farMaxDistance = 320.0f;
-};
-
-Quat QuatFromUnitVectors(Vec3 from, Vec3 to) noexcept {
-    const float cosTheta = Dot(from, to);
-    if (cosTheta >= 1.0f - 1e-7f) {
-        return QuatIdentity();
-    }
-    if (cosTheta <= -1.0f + 1e-6f) {
-        Vec3 ortho = Cross({1.0f, 0.0f, 0.0f}, from);
-        if (LengthSq(ortho) <= 1e-6f) {
-            ortho = Cross({0.0f, 0.0f, 1.0f}, from);
-        }
-        ortho = Normalize(ortho);
-        return {ortho.x, ortho.y, ortho.z, 0.0f};
-    }
-    const Vec3 axis = Cross(from, to);
-    return QuatNormalize({axis.x, axis.y, axis.z, 1.0f + cosTheta});
-}
-
-Mat4 BuildLightViewMatrix(Vec3 right, Vec3 up, Vec3 forward) noexcept {
-    return {
-        Vec4{right.x, up.x, -forward.x, 0.0f},
-        Vec4{right.y, up.y, -forward.y, 0.0f},
-        Vec4{right.z, up.z, -forward.z, 0.0f},
-        Vec4{0.0f, 0.0f, 0.0f, 1.0f},
+void BuildWorldAndNormal(const Transform3D& t, Mat4& outWorld, Mat4& outNormal) noexcept {
+    const Mat4 rot = Mat4RotationQuat(t.rotation);
+    const auto scaleCol = [](Vec4 c, float s) noexcept -> Vec4 {
+        return {c.x * s, c.y * s, c.z * s, c.w};
     };
-}
+    outWorld.cols[0] = scaleCol(rot.cols[0], t.scale.x);
+    outWorld.cols[1] = scaleCol(rot.cols[1], t.scale.y);
+    outWorld.cols[2] = scaleCol(rot.cols[2], t.scale.z);
+    outWorld.cols[3] = {t.position.x, t.position.y, t.position.z, 1.0f};
 
-// Computes 3 Cascaded Shadow Map matrices using Practical Split Scheme and exact analytical
-// minimum bounding spheres (constant radius independent of camera rotation/position).
-// Light-space texel snapping is enabled when the sun is static to prevent camera-movement shimmer,
-// and disabled while the sun rotates so shadows glide continuously without 1-texel snap lurches.
-CascadeResult ComputeCascades(const Camera3D& camera, float aspect, const GlobalLight& light,
-    const Mat4& lightView, bool snapToTexels, const std::array<std::uint32_t, ShadowMapCount>& shadowMapSizes) noexcept {
-    CascadeResult result{};
-    const float nearZ = std::max(camera.nearPlane, 0.05f);
-    const float maxDist = std::clamp(light.shadowMaxDistance, nearZ + 2.0f, camera.farPlane);
-    const float lambda = std::clamp(light.cascadeSplitLambda, 0.0f, 1.0f);
-    const Vec3 camForward = camera.Forward();
-
-    const float tanHalfY = std::tan(camera.fovYRadians * 0.5f);
-    const float tanHalfX = tanHalfY * aspect;
-    const float frustumK = tanHalfX * tanHalfX + tanHalfY * tanHalfY;
-
-    float prevSplit = nearZ;
-    for (std::uint32_t c = 0; c < CascadeCount; ++c) {
-        const float p = static_cast<float>(c + 1u) / static_cast<float>(CascadeCount);
-        const float logSplit = nearZ * std::pow(maxDist / nearZ, p);
-        const float uniSplit = nearZ + (maxDist - nearZ) * p;
-        const float splitFar = uniSplit + (logSplit - uniSplit) * lambda;
-        result.splits[c] = splitFar;
-
-        // Exact analytical minimum bounding sphere of frustum slice [prevSplit, splitFar].
-        const float sliceCenterDist = std::min(0.5f * (1.0f + frustumK) * (prevSplit + splitFar), splitFar);
-        const float df = splitFar - sliceCenterDist;
-        const float dn = sliceCenterDist - prevSplit;
-        const float rFarSq = df * df + frustumK * splitFar * splitFar;
-        const float rNearSq = dn * dn + frustumK * prevSplit * prevSplit;
-        const float radius = std::sqrt(std::max(rFarSq, rNearSq)) * 1.01f;
-
-        const Vec3 worldCenter = camera.position + camForward * sliceCenterDist;
-        const Vec4 lsCenter4 = lightView * Vec4{worldCenter.x, worldCenter.y, worldCenter.z, 1.0f};
-        float lsX = lsCenter4.x;
-        float lsY = lsCenter4.y;
-        float lsZ = lsCenter4.z;
-        const float zBack = radius + 35.0f;
-        const float zFront = radius + 20.0f;
-        const float zSpan = zBack + zFront;
-        const float texelWorld = (2.0f * radius) / static_cast<float>(shadowMapSizes[c]);
-        if (snapToTexels) {
-            lsX = std::round(lsX / texelWorld) * texelWorld;
-            lsY = std::round(lsY / texelWorld) * texelWorld;
-            const float zQuantStep = zSpan / 65535.0f;
-            lsZ = std::round(lsZ / zQuantStep) * zQuantStep;
-        }
-
-        // Pull near plane back along -lightDir so high/distant casters remain inside the volume.
-        const float orthoNear = -lsZ - zBack;
-        const float orthoFar = -lsZ + zFront;
-        if (c == 0u) {
-            result.cascade0ZSpan = zSpan;
-        }
-        const Mat4 lightProj = Mat4OrthoRH_ZO(lsX - radius, lsX + radius, lsY - radius, lsY + radius,
-            orthoNear, orthoFar);
-
-        result.viewProj[c] = lightProj * lightView;
-        result.texelWorldSizes[c] = texelWorld;
-        result.centers[c] = worldCenter;
-        result.radii[c] = radius;
-        prevSplit = splitFar;
-    }
-
-    // Cached Far Shadow Map covering distant terrain and large casters beyond CSM range.
-    const float farRadius = std::clamp(camera.farPlane * 0.62f, maxDist * 1.5f, 320.0f);
-    const Vec3 farCenter = camera.position;
-    const Vec4 farLsCenter = lightView * Vec4{farCenter.x, farCenter.y, farCenter.z, 1.0f};
-    float farLsX = farLsCenter.x;
-    float farLsY = farLsCenter.y;
-    float farLsZ = farLsCenter.z;
-    const float farZBack = farRadius + 80.0f;
-    const float farZFront = farRadius + 40.0f;
-    const float farZSpan = farZBack + farZFront;
-    const float farTexelWorld = (2.0f * farRadius) / static_cast<float>(shadowMapSizes[FarShadowSlot]);
-    if (snapToTexels) {
-        farLsX = std::round(farLsX / farTexelWorld) * farTexelWorld;
-        farLsY = std::round(farLsY / farTexelWorld) * farTexelWorld;
-        const float farZQuantStep = farZSpan / 65535.0f;
-        farLsZ = std::round(farLsZ / farZQuantStep) * farZQuantStep;
-    }
-    const float farOrthoNear = -farLsZ - farZBack;
-    const float farOrthoFar = -farLsZ + farZFront;
-    const Mat4 farLightProj = Mat4OrthoRH_ZO(
-        farLsX - farRadius, farLsX + farRadius, farLsY - farRadius, farLsY + farRadius,
-        farOrthoNear, farOrthoFar);
-
-    result.viewProj[FarShadowSlot] = farLightProj * lightView;
-    result.texelWorldSizes[FarShadowSlot] = farTexelWorld;
-    result.centers[FarShadowSlot] = farCenter;
-    result.radii[FarShadowSlot] = farRadius;
-    result.farMaxDistance = std::min(camera.farPlane * 0.92f, farRadius * 1.45f);
-
-    return result;
+    const auto safeInv = [](float v) noexcept { return std::abs(v) > 1e-6f ? (1.0f / v) : 0.0f; };
+    outNormal.cols[0] = scaleCol(rot.cols[0], safeInv(t.scale.x));
+    outNormal.cols[1] = scaleCol(rot.cols[1], safeInv(t.scale.y));
+    outNormal.cols[2] = scaleCol(rot.cols[2], safeInv(t.scale.z));
+    outNormal.cols[3] = {0.0f, 0.0f, 0.0f, 1.0f};
 }
 
 } // namespace
@@ -180,30 +62,12 @@ std::unique_ptr<SceneRenderer3D> SceneRenderer3D::Create(GpuContext& gpu, std::u
 
 SceneRenderer3D::~SceneRenderer3D() {
     gpu_.WaitIdle();
-    const auto& core = gpu_.Core();
-    if (instanceIndexMapped_ && instanceIndexBuffer_) {
-        core.UnmapBuffer(*instanceIndexBuffer_);
-        instanceIndexMapped_ = nullptr;
-    }
-    if (objectMapped_ && objectBuffer_) {
-        core.UnmapBuffer(*objectBuffer_);
-        objectMapped_ = nullptr;
-    }
-    if (localLightMapped_ && localLightBuffer_) {
-        core.UnmapBuffer(*localLightBuffer_);
-        localLightMapped_ = nullptr;
-    }
-    if (sceneConstantMapped_ && sceneConstantBuffer_) {
-        core.UnmapBuffer(*sceneConstantBuffer_);
-        sceneConstantMapped_ = nullptr;
-    }
 }
 
 void SceneRenderer3D::Initialize() {
     const auto& core = gpu_.Core();
     const std::uint32_t commonMsaaSupport =
         static_cast<std::uint32_t>(core.GetFormatSupport(gpu_.Device(), HdrFormat)) &
-        static_cast<std::uint32_t>(core.GetFormatSupport(gpu_.Device(), NormalFormat)) &
         static_cast<std::uint32_t>(core.GetFormatSupport(gpu_.Device(), GpuContext::DepthFormat));
     if ((commonMsaaSupport & static_cast<std::uint32_t>(nri::FormatSupportBits::MULTISAMPLE_8X)) != 0u) {
         maxMsaaSamples_ = 8;
@@ -246,14 +110,6 @@ void SceneRenderer3D::Initialize() {
         "Create 3D shadow/depth pipeline layout");
 
     // Main HDR PBR + Skybox pipeline layout:
-    // Set 0 (space0):
-    //   Range 0: b0 SceneConstants CBV
-    //   Range 1: t0 objects StructuredBuffer
-    //   Range 2: t1..t5 textures (shadowMap0, irradiance, prefiltered, brdfLut, ssaoMap)
-    //   Range 3: t6..t7 StructuredBuffers (localLights, instanceIndices)
-    //   Range 4: t8..t11 textures (shadowMap1, shadowMap2, farShadowMap, temporalShadowMap)
-    // Set 1 (space2): t0[256] materialTextures
-    // Root (space1): b0 DrawRootConstants, s0 shadowSampler, s1 materialSampler, s2 iblSampler
     const nri::DescriptorRangeDesc mainSet0Ranges[] = {
         {0, 1, nri::DescriptorType::CONSTANT_BUFFER, nri::StageBits::VERTEX_SHADER | nri::StageBits::FRAGMENT_SHADER},
         {0, 1, nri::DescriptorType::STRUCTURED_BUFFER, nri::StageBits::VERTEX_SHADER | nri::StageBits::FRAGMENT_SHADER},
@@ -319,13 +175,17 @@ void SceneRenderer3D::Initialize() {
     CheckNri(core.CreatePipelineLayout(gpu_.Device(), mainLayoutDesc, mainLayout_.Out(core)),
         "Create 3D main PBR pipeline layout");
 
+    // Single shared descriptor pool for SceneRenderer3D and all 3D sub-passes
+    // (eliminates per-pass D3D12 SetDescriptorHeaps pipeline stalls).
     const nri::DescriptorPoolDesc poolDesc{
-        .descriptorSetMaxNum = GpuContext::FramesInFlight * 6 + 1,
-        .constantBufferMaxNum = GpuContext::FramesInFlight * 6,
-        .textureMaxNum = GpuContext::FramesInFlight * 18 + MaxMaterialTextures,
-        .structuredBufferMaxNum = GpuContext::FramesInFlight * 12,
+        .descriptorSetMaxNum = 96,
+        .constantBufferMaxNum = 32,
+        .textureMaxNum = 448,
+        .storageTextureMaxNum = 16,
+        .structuredBufferMaxNum = 40,
+        .storageStructuredBufferMaxNum = 8,
     };
-    CheckNri(core.CreateDescriptorPool(gpu_.Device(), poolDesc, pool_.Out(core)), "Create 3D scene descriptor pool");
+    CheckNri(core.CreateDescriptorPool(gpu_.Device(), poolDesc, pool_.Out(core)), "Create shared 3D descriptor pool");
 
     CheckNri(core.AllocateDescriptorSets(*pool_, *shadowLayout_, 0, shadowSets_.data(), GpuContext::FramesInFlight, 0),
         "Allocate 3D shadow descriptor sets");
@@ -339,12 +199,12 @@ void SceneRenderer3D::Initialize() {
         "Allocate 3D material texture descriptor set");
 
     shadowMap_ = std::make_unique<ShadowMap3D>(gpu_);
-    temporalShadowPass_ = std::make_unique<TemporalShadowPass>(gpu_);
-    ibl_ = std::make_unique<IblBaker>(gpu_);
-    // Defer initial IBL bake until Warmup() or first frame so the scene's configured atmosphere is baked once.
+    shadowSystem_ = std::make_unique<ShadowSystem3D>();
+    temporalShadowPass_ = std::make_unique<TemporalShadowPass>(gpu_, pool_.Get());
+    ibl_ = std::make_unique<IblBaker>(gpu_, pool_.Get());
     iblDirty_ = true;
     resources_ = std::make_unique<ResourceStore3D>(gpu_, materialTextureSet_);
-    postProcessPass_ = std::make_unique<PostProcess3D>(gpu_);
+    postProcessPass_ = std::make_unique<PostProcess3D>(gpu_, pool_.Get());
     particlePass_ = std::make_unique<ParticleRenderer3D>(gpu_, pool_.Get(), materialTextureSet_);
     viewmodelParticlePass_ = std::make_unique<ParticleRenderer3D>(gpu_, pool_.Get(), materialTextureSet_);
     if (msaaSamples_ != MsaaSamples) {
@@ -353,205 +213,19 @@ void SceneRenderer3D::Initialize() {
         viewmodelParticlePass_->SetMsaaSamples(msaaSamples_);
     }
 
-    CreateConstantAndLightBuffers();
-    EnsureObjectBufferCapacity(reserveCap);
-    EnsureInstanceIndexBufferCapacity(reserveCap * (ShadowMapCount + 1));
+    sceneConstants_.Init(gpu_, "3D scene constant buffer");
+    localLights_.EnsureCapacity(gpu_, MaxLocalLights, MaxLocalLights, "Create 3D local light structured buffer");
+    objects_.EnsureCapacity(gpu_, reserveCap, 64, "Create 3D object structured buffer");
+    instanceIndices_.EnsureCapacity(gpu_, reserveCap * (ShadowMapCount + 1), 256,
+        "Create 3D instance index structured buffer");
+    frameSetsDirty_.fill(true);
+
     CreateShadowPipeline();
     CreateMsaaPipelines();
 }
 
-void SceneRenderer3D::CreateConstantAndLightBuffers() {
-    const auto& core = gpu_.Core();
-    const auto& align = core.GetDeviceDesc(gpu_.Device()).memoryAlignment;
-
-    // Persistently mapped SceneConstants buffer (world + viewmodel per frame in flight)
-    const auto cbAlign = std::max<std::uint64_t>(256, align.constantBufferOffset);
-    sceneConstantStride_ = AlignUp(sizeof(GpuSceneConstants), cbAlign);
-    const std::uint64_t totalCbBytes = sceneConstantStride_ * GpuContext::FramesInFlight * 2;
-    CheckNri(core.CreateCommittedBuffer(gpu_.Device(), nri::MemoryLocation::HOST_UPLOAD, 0.0f,
-        {.size = totalCbBytes, .usage = nri::BufferUsageBits::CONSTANT}, sceneConstantBuffer_.Out(core)),
-        "Create 3D scene constant buffer");
-    sceneConstantMapped_ = static_cast<std::uint8_t*>(core.MapBuffer(*sceneConstantBuffer_, 0, totalCbBytes));
-    if (!sceneConstantMapped_) {
-        throw std::runtime_error("Could not persistently map 3D scene constant buffer");
-    }
-    for (std::uint32_t i = 0; i < GpuContext::FramesInFlight; ++i) {
-        CheckNri(core.CreateBufferView({
-            .buffer = sceneConstantBuffer_.Get(),
-            .type = nri::BufferView::CONSTANT_BUFFER,
-            .offset = sceneConstantStride_ * i,
-            .size = sceneConstantStride_,
-        }, sceneConstantViews_[i].Out(core)), "Create 3D scene constant buffer view");
-        CheckNri(core.CreateBufferView({
-            .buffer = sceneConstantBuffer_.Get(),
-            .type = nri::BufferView::CONSTANT_BUFFER,
-            .offset = sceneConstantStride_ * (GpuContext::FramesInFlight + i),
-            .size = sceneConstantStride_,
-        }, viewmodelSceneConstantViews_[i].Out(core)), "Create 3D viewmodel scene constant buffer view");
-    }
-
-    // Persistently mapped LocalLight structured buffer
-    const std::uint64_t srvAlign = std::max<std::uint64_t>(1, align.bufferShaderResourceOffset);
-    const std::uint64_t lightAlign = std::lcm<std::uint64_t>(sizeof(GpuLocalLight), srvAlign);
-    localLightFrameStride_ = AlignUp(static_cast<std::uint64_t>(MaxLocalLights) * sizeof(GpuLocalLight), lightAlign);
-    const std::uint64_t totalLightBytes = localLightFrameStride_ * GpuContext::FramesInFlight;
-    CheckNri(core.CreateCommittedBuffer(gpu_.Device(), nri::MemoryLocation::HOST_UPLOAD, 0.0f,
-        {
-            .size = totalLightBytes,
-            .structureStride = sizeof(GpuLocalLight),
-            .usage = nri::BufferUsageBits::SHADER_RESOURCE,
-        }, localLightBuffer_.Out(core)), "Create 3D local light structured buffer");
-    localLightMapped_ = static_cast<std::uint8_t*>(core.MapBuffer(*localLightBuffer_, 0, totalLightBytes));
-    if (!localLightMapped_) {
-        throw std::runtime_error("Could not persistently map 3D local light buffer");
-    }
-    for (std::uint32_t i = 0; i < GpuContext::FramesInFlight; ++i) {
-        CheckNri(core.CreateBufferView({
-            .buffer = localLightBuffer_.Get(),
-            .type = nri::BufferView::STRUCTURED_BUFFER,
-            .offset = localLightFrameStride_ * i,
-            .size = static_cast<std::uint64_t>(MaxLocalLights) * sizeof(GpuLocalLight),
-            .structureStride = sizeof(GpuLocalLight),
-        }, localLightViews_[i].Out(core)), "Create 3D local light structured buffer view");
-    }
-}
-
-void SceneRenderer3D::EnsureObjectBufferCapacity(std::uint32_t requiredObjects) {
-    if (requiredObjects <= objectCapacity_) {
-        return;
-    }
-
-    std::uint32_t newCapacity = objectCapacity_ ? objectCapacity_ : 64;
-    while (newCapacity < requiredObjects) {
-        if (newCapacity > std::numeric_limits<std::uint32_t>::max() / 2) {
-            newCapacity = requiredObjects;
-            break;
-        }
-        newCapacity *= 2;
-    }
-
-    const auto& core = gpu_.Core();
-    if (objectBuffer_) {
-        gpu_.WaitIdle();
-    }
-
-    const std::uint64_t srvAlign = std::max<std::uint64_t>(
-        1, core.GetDeviceDesc(gpu_.Device()).memoryAlignment.bufferShaderResourceOffset);
-    const std::uint64_t frameAlign = std::lcm<std::uint64_t>(sizeof(GpuObjectData), srvAlign);
-    const std::uint64_t newFrameStride = AlignUp(
-        static_cast<std::uint64_t>(newCapacity) * sizeof(GpuObjectData), frameAlign);
-    const std::uint64_t totalBytes = newFrameStride * GpuContext::FramesInFlight;
-
-    NriBuffer newBuffer;
-    CheckNri(core.CreateCommittedBuffer(gpu_.Device(), nri::MemoryLocation::HOST_UPLOAD, 0.0f,
-        {
-            .size = totalBytes,
-            .structureStride = sizeof(GpuObjectData),
-            .usage = nri::BufferUsageBits::SHADER_RESOURCE,
-        }, newBuffer.Out(core)), "Create 3D object structured buffer");
-
-    auto* newMapped = static_cast<std::uint8_t*>(core.MapBuffer(*newBuffer, 0, totalBytes));
-    if (!newMapped) {
-        throw std::runtime_error("Could not persistently map 3D object buffer");
-    }
-
-    std::array<NriDescriptor, GpuContext::FramesInFlight> newViews{};
-    try {
-        for (std::uint32_t i = 0; i < GpuContext::FramesInFlight; ++i) {
-            CheckNri(core.CreateBufferView({
-                .buffer = newBuffer.Get(),
-                .type = nri::BufferView::STRUCTURED_BUFFER,
-                .offset = newFrameStride * i,
-                .size = static_cast<std::uint64_t>(newCapacity) * sizeof(GpuObjectData),
-                .structureStride = sizeof(GpuObjectData),
-            }, newViews[i].Out(core)), "Create 3D object structured buffer view");
-        }
-    } catch (...) {
-        core.UnmapBuffer(*newBuffer);
-        throw;
-    }
-
-    if (objectMapped_ && objectBuffer_) {
-        core.UnmapBuffer(*objectBuffer_);
-        objectMapped_ = nullptr;
-    }
-    objectBufferViews_ = std::move(newViews);
-    objectBuffer_ = std::move(newBuffer);
-    objectMapped_ = newMapped;
-    objectCapacity_ = newCapacity;
-    objectFrameStride_ = newFrameStride;
-    UpdateFrameDescriptorSets();
-}
-
-void SceneRenderer3D::EnsureInstanceIndexBufferCapacity(std::uint32_t requiredIndices) {
-    if (requiredIndices <= instanceIndexCapacity_) {
-        return;
-    }
-
-    std::uint32_t newCapacity = instanceIndexCapacity_ ? instanceIndexCapacity_ : 256;
-    while (newCapacity < requiredIndices) {
-        if (newCapacity > std::numeric_limits<std::uint32_t>::max() / 2) {
-            newCapacity = requiredIndices;
-            break;
-        }
-        newCapacity *= 2;
-    }
-
-    const auto& core = gpu_.Core();
-    if (instanceIndexBuffer_) {
-        gpu_.WaitIdle();
-    }
-
-    const std::uint64_t srvAlign = std::max<std::uint64_t>(
-        1, core.GetDeviceDesc(gpu_.Device()).memoryAlignment.bufferShaderResourceOffset);
-    const std::uint64_t frameAlign = std::lcm<std::uint64_t>(sizeof(std::uint32_t), srvAlign);
-    const std::uint64_t newFrameStride = AlignUp(
-        static_cast<std::uint64_t>(newCapacity) * sizeof(std::uint32_t), frameAlign);
-    const std::uint64_t totalBytes = newFrameStride * GpuContext::FramesInFlight;
-
-    NriBuffer newBuffer;
-    CheckNri(core.CreateCommittedBuffer(gpu_.Device(), nri::MemoryLocation::HOST_UPLOAD, 0.0f,
-        {
-            .size = totalBytes,
-            .structureStride = sizeof(std::uint32_t),
-            .usage = nri::BufferUsageBits::SHADER_RESOURCE,
-        }, newBuffer.Out(core)), "Create 3D instance index structured buffer");
-
-    auto* newMapped = static_cast<std::uint8_t*>(core.MapBuffer(*newBuffer, 0, totalBytes));
-    if (!newMapped) {
-        throw std::runtime_error("Could not persistently map 3D instance index buffer");
-    }
-
-    std::array<NriDescriptor, GpuContext::FramesInFlight> newViews{};
-    try {
-        for (std::uint32_t i = 0; i < GpuContext::FramesInFlight; ++i) {
-            CheckNri(core.CreateBufferView({
-                .buffer = newBuffer.Get(),
-                .type = nri::BufferView::STRUCTURED_BUFFER,
-                .offset = newFrameStride * i,
-                .size = static_cast<std::uint64_t>(newCapacity) * sizeof(std::uint32_t),
-                .structureStride = sizeof(std::uint32_t),
-            }, newViews[i].Out(core)), "Create 3D instance index buffer view");
-        }
-    } catch (...) {
-        core.UnmapBuffer(*newBuffer);
-        throw;
-    }
-
-    if (instanceIndexMapped_ && instanceIndexBuffer_) {
-        core.UnmapBuffer(*instanceIndexBuffer_);
-        instanceIndexMapped_ = nullptr;
-    }
-    instanceIndexViews_ = std::move(newViews);
-    instanceIndexBuffer_ = std::move(newBuffer);
-    instanceIndexMapped_ = newMapped;
-    instanceIndexCapacity_ = newCapacity;
-    instanceIndexFrameStride_ = newFrameStride;
-    UpdateFrameDescriptorSets();
-}
-
-void SceneRenderer3D::UpdateFrameDescriptorSets() {
-    if (!objectBufferViews_[0] || !instanceIndexViews_[0]) {
+void SceneRenderer3D::SyncFrameDescriptorSet(std::uint32_t frameSlot) {
+    if (!frameSetsDirty_[frameSlot]) {
         return;
     }
     const auto& core = gpu_.Core();
@@ -566,47 +240,46 @@ void SceneRenderer3D::UpdateFrameDescriptorSets() {
         ssaoDescriptor,
     };
 
-    for (std::uint32_t i = 0; i < GpuContext::FramesInFlight; ++i) {
-        const nri::Descriptor* cbView = sceneConstantViews_[i].Get();
-        const nri::Descriptor* vmCbView = viewmodelSceneConstantViews_[i].Get();
-        const nri::Descriptor* objView = objectBufferViews_[i].Get();
-        const nri::Descriptor* idxView = instanceIndexViews_[i].Get();
-        const nri::Descriptor* mainBuffers[2] = {localLightViews_[i].Get(), idxView};
-        const nri::Descriptor* temporalSrv = (temporalShadowPass_ && temporalShadowPass_->HistorySrv(i))
-            ? temporalShadowPass_->HistorySrv(i)
-            : resources_->DefaultWhiteLinearSrv();
-        const nri::Descriptor* extraShadows[4] = {
-            shadowMap_->CascadeSrv(1),
-            shadowMap_->CascadeSrv(2),
-            shadowMap_->CascadeSrv(FarShadowSlot),
-            temporalSrv,
-        };
-        const nri::UpdateDescriptorRangeDesc updates[] = {
-            {.descriptorSet = shadowSets_[i], .rangeIndex = 0, .descriptors = &cbView, .descriptorNum = 1},
-            {.descriptorSet = shadowSets_[i], .rangeIndex = 1, .descriptors = &objView, .descriptorNum = 1},
-            {.descriptorSet = shadowSets_[i], .rangeIndex = 2, .descriptors = &idxView, .descriptorNum = 1},
-            {.descriptorSet = mainSets_[i], .rangeIndex = 0, .descriptors = &cbView, .descriptorNum = 1},
-            {.descriptorSet = mainSets_[i], .rangeIndex = 1, .descriptors = &objView, .descriptorNum = 1},
-            {.descriptorSet = mainSets_[i], .rangeIndex = 2, .descriptors = sceneTextures, .descriptorNum = 5},
-            {.descriptorSet = mainSets_[i], .rangeIndex = 3, .descriptors = mainBuffers, .descriptorNum = 2},
-            {.descriptorSet = mainSets_[i], .rangeIndex = 4, .descriptors = extraShadows, .descriptorNum = 4},
-            {.descriptorSet = viewmodelShadowSets_[i], .rangeIndex = 0, .descriptors = &vmCbView, .descriptorNum = 1},
-            {.descriptorSet = viewmodelShadowSets_[i], .rangeIndex = 1, .descriptors = &objView, .descriptorNum = 1},
-            {.descriptorSet = viewmodelShadowSets_[i], .rangeIndex = 2, .descriptors = &idxView, .descriptorNum = 1},
-            {.descriptorSet = viewmodelMainSets_[i], .rangeIndex = 0, .descriptors = &vmCbView, .descriptorNum = 1},
-            {.descriptorSet = viewmodelMainSets_[i], .rangeIndex = 1, .descriptors = &objView, .descriptorNum = 1},
-            {.descriptorSet = viewmodelMainSets_[i], .rangeIndex = 2, .descriptors = sceneTextures, .descriptorNum = 5},
-            {.descriptorSet = viewmodelMainSets_[i], .rangeIndex = 3, .descriptors = mainBuffers, .descriptorNum = 2},
-            {.descriptorSet = viewmodelMainSets_[i], .rangeIndex = 4, .descriptors = extraShadows, .descriptorNum = 4},
-        };
-        core.UpdateDescriptorRanges(updates, 16);
-    }
+    const nri::Descriptor* cbView = sceneConstants_.View(frameSlot, 0);
+    const nri::Descriptor* vmCbView = sceneConstants_.View(frameSlot, 1);
+    const nri::Descriptor* objView = objects_.View(frameSlot);
+    const nri::Descriptor* idxView = instanceIndices_.View(frameSlot);
+    const nri::Descriptor* mainBuffers[2] = {localLights_.View(frameSlot), idxView};
+    const nri::Descriptor* temporalSrv = (temporalShadowPass_ && temporalShadowPass_->HistorySrv(frameSlot))
+        ? temporalShadowPass_->HistorySrv(frameSlot)
+        : resources_->DefaultWhiteLinearSrv();
+    const nri::Descriptor* extraShadows[4] = {
+        shadowMap_->CascadeSrv(1),
+        shadowMap_->CascadeSrv(2),
+        shadowMap_->CascadeSrv(FarShadowSlot),
+        temporalSrv,
+    };
+
+    const nri::UpdateDescriptorRangeDesc updates[] = {
+        {.descriptorSet = shadowSets_[frameSlot], .rangeIndex = 0, .descriptors = &cbView, .descriptorNum = 1},
+        {.descriptorSet = shadowSets_[frameSlot], .rangeIndex = 1, .descriptors = &objView, .descriptorNum = 1},
+        {.descriptorSet = shadowSets_[frameSlot], .rangeIndex = 2, .descriptors = &idxView, .descriptorNum = 1},
+        {.descriptorSet = mainSets_[frameSlot], .rangeIndex = 0, .descriptors = &cbView, .descriptorNum = 1},
+        {.descriptorSet = mainSets_[frameSlot], .rangeIndex = 1, .descriptors = &objView, .descriptorNum = 1},
+        {.descriptorSet = mainSets_[frameSlot], .rangeIndex = 2, .descriptors = sceneTextures, .descriptorNum = 5},
+        {.descriptorSet = mainSets_[frameSlot], .rangeIndex = 3, .descriptors = mainBuffers, .descriptorNum = 2},
+        {.descriptorSet = mainSets_[frameSlot], .rangeIndex = 4, .descriptors = extraShadows, .descriptorNum = 4},
+        {.descriptorSet = viewmodelShadowSets_[frameSlot], .rangeIndex = 0, .descriptors = &vmCbView, .descriptorNum = 1},
+        {.descriptorSet = viewmodelShadowSets_[frameSlot], .rangeIndex = 1, .descriptors = &objView, .descriptorNum = 1},
+        {.descriptorSet = viewmodelShadowSets_[frameSlot], .rangeIndex = 2, .descriptors = &idxView, .descriptorNum = 1},
+        {.descriptorSet = viewmodelMainSets_[frameSlot], .rangeIndex = 0, .descriptors = &vmCbView, .descriptorNum = 1},
+        {.descriptorSet = viewmodelMainSets_[frameSlot], .rangeIndex = 1, .descriptors = &objView, .descriptorNum = 1},
+        {.descriptorSet = viewmodelMainSets_[frameSlot], .rangeIndex = 2, .descriptors = sceneTextures, .descriptorNum = 5},
+        {.descriptorSet = viewmodelMainSets_[frameSlot], .rangeIndex = 3, .descriptors = mainBuffers, .descriptorNum = 2},
+        {.descriptorSet = viewmodelMainSets_[frameSlot], .rangeIndex = 4, .descriptors = extraShadows, .descriptorNum = 4},
+    };
+    core.UpdateDescriptorRanges(updates, 16);
+    frameSetsDirty_[frameSlot] = false;
 }
 
 void SceneRenderer3D::CreateShadowPipeline() {
     const auto& core = gpu_.Core();
 
-    // Single-sample D16_UNORM CSM depth-only pipeline with hardware rasterizer depth bias
     const nri::ShaderDesc shader{nri::StageBits::VERTEX_SHADER, Scene3DShadowVS, sizeof(Scene3DShadowVS)};
     const nri::GraphicsPipelineDesc desc{
         .pipelineLayout = shadowLayout_.Get(),
@@ -635,13 +308,11 @@ void SceneRenderer3D::CreateShadowPipeline() {
 
 void SceneRenderer3D::CreateMsaaPipelines() {
     const auto& core = gpu_.Core();
-    depthPrepassPipeline_.Reset();
-    depthNormalPrepassPipeline_.Reset();
-    mainPipeline_.Reset();
-    celPipeline_.Reset();
-    skyboxPipeline_.Reset();
+    if (depthPrepassPipeline_) gpu_.DeferRelease(std::move(depthPrepassPipeline_));
+    if (mainPipeline_) gpu_.DeferRelease(std::move(mainPipeline_));
+    if (skyboxPipeline_) gpu_.DeferRelease(std::move(skyboxPipeline_));
 #ifndef NDEBUG
-    wireframePipeline_.Reset();
+    if (wireframePipeline_) gpu_.DeferRelease(std::move(wireframePipeline_));
 #endif
 
     const nri::MultisampleDesc multisampleDesc{.sampleMask = nri::ALL, .sampleNum = msaaSamples_};
@@ -652,7 +323,6 @@ void SceneRenderer3D::CreateMsaaPipelines() {
         .blendEnabled = false,
     };
 
-    // 2. Depth Pre-pass pipeline (Early-Z + SSAO depth source)
     {
         const nri::ShaderDesc shader{nri::StageBits::VERTEX_SHADER, Scene3DDepthVS, sizeof(Scene3DDepthVS)};
         const nri::GraphicsPipelineDesc desc{
@@ -678,41 +348,6 @@ void SceneRenderer3D::CreateMsaaPipelines() {
             "Create depth pre-pass pipeline");
     }
 
-    // 2b. Depth + View-Normal Pre-pass pipeline (for Borderlands comic outlines)
-    {
-        const nri::ShaderDesc shaders[] = {
-            {nri::StageBits::VERTEX_SHADER, Scene3DDepthNormalVS, sizeof(Scene3DDepthNormalVS)},
-            {nri::StageBits::FRAGMENT_SHADER, Scene3DDepthNormalPS, sizeof(Scene3DDepthNormalPS)},
-        };
-        const nri::ColorAttachmentDesc normalColor{
-            .format = NormalFormat,
-            .colorWriteMask = nri::ColorWriteBits::RGBA,
-            .blendEnabled = false,
-        };
-        const nri::GraphicsPipelineDesc desc{
-            .pipelineLayout = shadowLayout_.Get(),
-            .vertexInput = &Vertex3DInput,
-            .inputAssembly = {.topology = nri::Topology::TRIANGLE_LIST},
-            .rasterization = {
-                .fillMode = nri::FillMode::SOLID,
-                .cullMode = nri::CullMode::BACK,
-                .frontCounterClockwise = true,
-            },
-            .multisample = multisample,
-            .outputMerger = {
-                .colors = &normalColor,
-                .colorNum = 1,
-                .depth = {.compareOp = nri::CompareOp::LESS_EQUAL, .write = true},
-                .depthStencilFormat = GpuContext::DepthFormat,
-            },
-            .shaders = shaders,
-            .shaderNum = 2,
-        };
-        CheckNri(core.CreateGraphicsPipeline(gpu_.Device(), desc, depthNormalPrepassPipeline_.Out(core)),
-            "Create depth+normal pre-pass pipeline");
-    }
-
-    // 3. Main 3D HDR PBR pipeline (Early-Z: LESS_EQUAL, write=false)
     {
         const nri::ShaderDesc shaders[] = {
             {nri::StageBits::VERTEX_SHADER, Scene3DVS, sizeof(Scene3DVS)},
@@ -741,36 +376,6 @@ void SceneRenderer3D::CreateMsaaPipelines() {
             "Create 3D HDR PBR pipeline");
     }
 
-    // 3b. Dedicated Stylized Cel-Shading + Cross-Hatching pipeline
-    {
-        const nri::ShaderDesc shaders[] = {
-            {nri::StageBits::VERTEX_SHADER, Scene3DVS, sizeof(Scene3DVS)},
-            {nri::StageBits::FRAGMENT_SHADER, StylizedCelPS, sizeof(StylizedCelPS)},
-        };
-        const nri::GraphicsPipelineDesc desc{
-            .pipelineLayout = mainLayout_.Get(),
-            .vertexInput = &Vertex3DInput,
-            .inputAssembly = {.topology = nri::Topology::TRIANGLE_LIST},
-            .rasterization = {
-                .fillMode = nri::FillMode::SOLID,
-                .cullMode = nri::CullMode::BACK,
-                .frontCounterClockwise = true,
-            },
-            .multisample = multisample,
-            .outputMerger = {
-                .colors = &hdrColor,
-                .colorNum = 1,
-                .depth = {.compareOp = nri::CompareOp::LESS_EQUAL, .write = false},
-                .depthStencilFormat = GpuContext::DepthFormat,
-            },
-            .shaders = shaders,
-            .shaderNum = 2,
-        };
-        CheckNri(core.CreateGraphicsPipeline(gpu_.Device(), desc, celPipeline_.Out(core)),
-            "Create 3D HDR Stylized Cel pipeline");
-    }
-
-    // 4. Procedural Skybox pipeline
     {
         const nri::ShaderDesc shaders[] = {
             {nri::StageBits::VERTEX_SHADER, Scene3DSkyboxVS, sizeof(Scene3DSkyboxVS)},
@@ -831,7 +436,6 @@ void SceneRenderer3D::SetMsaaMode(MsaaMode mode) {
     if (samples == msaaSamples_) {
         return;
     }
-    gpu_.WaitIdle();
     msaaSamples_ = samples;
     CreateMsaaPipelines();
     postProcessPass_->SetMsaaSamples(samples);
@@ -841,6 +445,7 @@ void SceneRenderer3D::SetMsaaMode(MsaaMode mode) {
         pass->OnMsaaChanged(samples);
     }
     temporalShadowPass_->InvalidateHistory();
+    frameSetsDirty_.fill(true);
     frameRendered_ = false;
 }
 
@@ -864,7 +469,7 @@ void SceneRenderer3D::SetShadowQuality(ShadowQuality quality) {
         return;
     }
     shadowQuality_ = quality;
-    cascadeValid_.fill(false);
+    shadowSystem_->InvalidateAll();
     temporalShadowPass_->InvalidateHistory();
     if (quality != ShadowQuality::Off) {
         if (shadowMap_->Resize(ShadowCascadeResolutions(quality))) {
@@ -875,7 +480,7 @@ void SceneRenderer3D::SetShadowQuality(ShadowQuality quality) {
                 shadowMap_->CascadeSrv(FarShadowSlot),
             };
             temporalShadowPass_->UpdateExternalDescriptors(postProcessPass_->HdrDepthMsaaSrv(), shadowSrvs);
-            UpdateFrameDescriptorSets();
+            frameSetsDirty_.fill(true);
         }
     }
 }
@@ -899,8 +504,16 @@ MeshHandle SceneRenderer3D::RegisterSkinnedMeshWithLods(const Mesh3DData& baseMe
     return resources_->RegisterSkinnedMeshWithLods(baseMesh, weights, extraLods, baseMinScreenSize);
 }
 
+std::vector<MeshHandle> SceneRenderer3D::RegisterMeshesWithLods(std::span<const MeshUploadRequest3D> requests) {
+    return resources_->RegisterMeshesWithLods(requests);
+}
+
 bool SceneRenderer3D::UnregisterMesh(MeshHandle handle) {
     return resources_->UnregisterMesh(handle);
+}
+
+std::uint32_t SceneRenderer3D::UnregisterMeshes(std::span<const MeshHandle> handles) {
+    return resources_->UnregisterMeshes(handles);
 }
 
 TextureHandle SceneRenderer3D::LoadTexture(std::string_view assetPath, bool srgb) {
@@ -928,6 +541,10 @@ bool SceneRenderer3D::UnloadTexture(TextureHandle handle) {
     return resources_->UnloadTexture(handle);
 }
 
+std::uint32_t SceneRenderer3D::UnloadTextures(std::span<const TextureHandle> handles) {
+    return resources_->UnloadTextures(handles);
+}
+
 void SceneRenderer3D::Warmup(WindowSize renderViewport, nri::Format swapChainFormat) {
     if (iblDirty_ || !ibl_->IsInitialized()) {
         const bool alreadyInitialized = ibl_->IsInitialized();
@@ -943,7 +560,7 @@ void SceneRenderer3D::Warmup(WindowSize renderViewport, nri::Format swapChainFor
     }
 
     const bool postTargetsRecreated = postProcessPass_->Warmup(
-        renderViewport, resources_->DefaultWhiteLinearSrv(), swapChainFormat, postProcess_, stylized_);
+        renderViewport, resources_->DefaultWhiteLinearSrv(), swapChainFormat, postProcess_);
     const std::array<nri::Descriptor*, ShadowMapCount> shadowSrvs{
         shadowMap_->CascadeSrv(0),
         shadowMap_->CascadeSrv(1),
@@ -956,8 +573,9 @@ void SceneRenderer3D::Warmup(WindowSize renderViewport, nri::Format swapChainFor
         temporalShadowPass_->UpdateExternalDescriptors(postProcessPass_->HdrDepthMsaaSrv(), shadowSrvs);
     }
     if (postTargetsRecreated || temporalTargetsRecreated) {
-        UpdateFrameDescriptorSets();
+        frameSetsDirty_.fill(true);
     }
+    SyncFrameDescriptorSet(gpu_.FrameSlot());
 }
 
 void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const Camera3D& camera, WindowSize viewport,
@@ -982,12 +600,12 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
         return;
     }
 
+    const auto& core = gpu_.Core();
+    core.CmdSetDescriptorPool(commands, *pool_);
+
     if (iblDirty_ || !ibl_->IsInitialized()) {
         const bool alreadyInitialized = ibl_->IsInitialized();
-        if (alreadyInitialized) {
-            gpu_.WaitIdle();
-        }
-        ibl_->Bake(atmosphere_, !alreadyInitialized);
+        ibl_->RecordBake(commands, atmosphere_, !alreadyInitialized);
         iblDirty_ = false;
     }
 
@@ -1004,114 +622,43 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
         temporalShadowPass_->UpdateExternalDescriptors(postProcessPass_->HdrDepthMsaaSrv(), shadowSrvs);
     }
     if (postTargetsRecreated || temporalTargetsRecreated) {
-        UpdateFrameDescriptorSets();
+        frameSetsDirty_.fill(true);
     }
 
-    const auto& core = gpu_.Core();
     const float aspect = static_cast<float>(viewport.width) / static_cast<float>(viewport.height);
     const Mat4 view = camera.ViewMatrix();
     const Mat4 proj = camera.ProjectionMatrix(aspect);
-    const Mat4 invProj = Mat4Inverse(proj);
     const Mat4 viewProj = proj * view;
     const Mat4 invViewProj = Mat4Inverse(viewProj);
     const FrustumPlanes cameraFrustum = ExtractFrustumPlanes(viewProj);
-    const Vec3 normLightDir = Normalize(light.direction, {0.4f, -1.0f, 0.3f});
-
-    // Keep parallel-transported shadow light basis smooth every frame as the sun orbits,
-    // enabling texel snapping whenever the sun is stationary and disabling it while orbiting
-    // so shadows glide continuously without discrete ticks or 1-texel snap jumps.
-    constexpr float kSunStaticEpsilonSq = 1e-12f;
-    const bool sunMoving = hasShadowLightBasis_ && (LengthSq(normLightDir - shadowLightDir_) > kSunStaticEpsilonSq);
-    const bool shadowSunChanged = !hasShadowLightBasis_ || sunMoving;
-    if (shadowSunChanged) {
-        Vec3 rightVec{};
-        if (!hasShadowLightBasis_) {
-            rightVec = Cross(normLightDir, {0.0f, 1.0f, 0.0f});
-            if (LengthSq(rightVec) <= 1e-8f) {
-                rightVec = Cross(normLightDir, {0.0f, 0.0f, 1.0f});
-            }
-            hasShadowLightBasis_ = true;
-        } else {
-            const Quat deltaQ = QuatFromUnitVectors(shadowLightDir_, normLightDir);
-            rightVec = QuatRotate(deltaQ, shadowLightRight_);
-            rightVec = rightVec - normLightDir * Dot(rightVec, normLightDir);
-        }
-        shadowLightDir_ = normLightDir;
-        shadowLightRight_ = Normalize(rightVec, {1.0f, 0.0f, 0.0f});
-        shadowLightUp_ = Normalize(Cross(shadowLightRight_, shadowLightDir_), {0.0f, 1.0f, 0.0f});
-    }
 
     const bool shadowsEnabled = (shadowQuality_ != ShadowQuality::Off);
     const std::array<std::uint32_t, ShadowMapCount> shadowSizes = shadowMap_->Sizes();
-    CascadeResult cascades{};
-    std::array<FrustumPlanes, ShadowMapCount> cascadeFrustums{};
-    std::array<float, ShadowMapCount> cascadeMinCasterRadius{};
-    std::uint8_t cascadeUpdateMask = 0;
-    if (shadowsEnabled) {
-        const Mat4 lightView = BuildLightViewMatrix(shadowLightRight_, shadowLightUp_, shadowLightDir_);
-        cascades = ComputeCascades(camera, aspect, light, lightView, !sunMoving, shadowSizes);
-        cascadeUpdateMask |= static_cast<std::uint8_t>(1u << 0);
-
-        for (std::uint32_t c = 1; c < CascadeCount; ++c) {
-            const bool scheduleDue = (c == 1u)
-                ? ((shadowFrameIndex_ & 1ull) == 0ull)
-                : ((shadowFrameIndex_ & 3ull) == 1ull);
-            const Vec3 dc = cascades.centers[c] - cachedCascadeCenters_[c];
-            const float maxShift = 0.15f * cascades.radii[c];
-            const bool centerMovedTooFar = Dot(dc, dc) > (maxShift * maxShift);
-            const bool radiusChanged = std::abs(cascades.radii[c] - cachedCascadeRadii_[c]) > (0.05f * cascades.radii[c]);
-            if (!cascadeValid_[c] || shadowSunChanged || scheduleDue || centerMovedTooFar || radiusChanged) {
-                cascadeUpdateMask |= static_cast<std::uint8_t>(1u << c);
-            }
-        }
-
-        // Far Shadow Map (slot 3): cached across frames; refreshes only on init/resize, large camera travel
-        // (>25% of far radius), instant sun jump, or every 4th frame (phase 2) during slow sun orbit.
-        const Vec3 farDc = cascades.centers[FarShadowSlot] - cachedCascadeCenters_[FarShadowSlot];
-        const float farMaxShift = 0.25f * cascades.radii[FarShadowSlot];
-        const bool farMovedTooFar = Dot(farDc, farDc) > (farMaxShift * farMaxShift);
-        const bool farRadiusChanged =
-            std::abs(cascades.radii[FarShadowSlot] - cachedCascadeRadii_[FarShadowSlot]) >
-            (0.05f * cascades.radii[FarShadowSlot]);
-        const bool farSunRefresh = shadowSunChanged && (!sunMoving || (shadowFrameIndex_ & 3ull) == 2ull);
-        if (!cascadeValid_[FarShadowSlot] || farSunRefresh || farMovedTooFar || farRadiusChanged) {
-            cascadeUpdateMask |= static_cast<std::uint8_t>(1u << FarShadowSlot);
-        }
-
-        for (std::uint32_t c = 0; c < ShadowMapCount; ++c) {
-            if ((cascadeUpdateMask & (1u << c)) != 0u) {
-                cachedCascadeViewProj_[c] = cascades.viewProj[c];
-                cachedCascadeTexelSizes_[c] = cascades.texelWorldSizes[c];
-                cachedCascadeCenters_[c] = cascades.centers[c];
-                cachedCascadeRadii_[c] = cascades.radii[c];
-                cascadeValid_[c] = true;
-                cascadeFrustums[c] = ExtractFrustumPlanes(cachedCascadeViewProj_[c]);
-            }
-        }
-        // Cull tiny sub-texel shadow casters in medium, far, and horizon shadow maps.
-        cascadeMinCasterRadius[0] = 0.0f;
-        cascadeMinCasterRadius[1] = cachedCascadeTexelSizes_[1] * 2.5f;
-        cascadeMinCasterRadius[2] = cachedCascadeTexelSizes_[2] * 1.6f;
-        cascadeMinCasterRadius[FarShadowSlot] = cachedCascadeTexelSizes_[FarShadowSlot] * 2.5f;
-    }
-    const Vec3 toLightDir = -normLightDir;
+    const ShadowFrameState shadowState =
+        shadowSystem_->UpdateFrame(camera, aspect, light, shadowsEnabled, shadowSizes);
 
     // 1. Camera + per-cascade CSM frustum culling & direct upload into persistently mapped object buffer.
     const std::size_t maxTotalObjects = objects.size() + viewmodelObjects.size();
     if (maxTotalObjects > 0) {
-        EnsureObjectBufferCapacity(static_cast<std::uint32_t>(maxTotalObjects));
+        if (objects_.EnsureCapacity(gpu_, static_cast<std::uint32_t>(maxTotalObjects), 64,
+            "Create 3D object structured buffer")) {
+            frameSetsDirty_.fill(true);
+        }
     }
-    auto* mappedObjects = reinterpret_cast<GpuObjectData*>(objectMapped_ + objectFrameStride_ * preparedFrameSlot_);
+    GpuObjectData* mappedObjects = objects_.FramePtr(preparedFrameSlot_);
 
-    const auto packObjectData = [&](const Object3D& obj, const Mat4& world, const Material* mat,
-        const Shadow* shadow) noexcept -> GpuObjectData {
-        const Illumination* illum = mat ? mat->GetExtension<Illumination>() : obj.GetExtension<Illumination>();
+    const auto packObjectData = [&](const Object3D& obj, const Mat4& world, const Mat4& normalMat,
+        const Material* mat, const Shadow* shadow) noexcept -> GpuObjectData {
+        const Illumination* illum = obj.GetExtension<Illumination>();
+        if (!illum && mat) {
+            illum = mat->GetExtension<Illumination>();
+        }
         const Color3f matColor = mat ? mat->baseColor : Color3f{1.0f, 1.0f, 1.0f};
-        const Color3f finalColor{
+        const Vec3 linearBase = SrgbToLinearVec3({
             matColor.r * obj.colorTint.r,
             matColor.g * obj.colorTint.g,
             matColor.b * obj.colorTint.b,
-        };
+        });
 
         const bool litEnabled = illum ? illum->enabled : true;
         const float metallic = illum ? illum->metallic : 0.0f;
@@ -1146,8 +693,8 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
 
         return {
             .world = world,
-            .normalMatrix = obj.transform.NormalMatrix(),
-            .baseColorAndLit = {finalColor.r, finalColor.g, finalColor.b, litEnabled ? 1.0f : 0.0f},
+            .normalMatrix = normalMat,
+            .baseColorAndLit = {linearBase.x, linearBase.y, linearBase.z, litEnabled ? 1.0f : 0.0f},
             .pbrParams = {metallic, roughness, ao, normalStrength},
             .shadowParams = {receiveShadow ? 1.0f : 0.0f, bias, normalBias, strength},
             .materialExtra = {emissive, uvScale, slopeNormalStrength, 0.0f},
@@ -1170,7 +717,8 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
     for (const Object3D& obj : objects) {
         const GpuMesh* mesh = resources_->FindMesh(obj.Mesh());
         if (!mesh) {
-            throw std::runtime_error("3D object references an invalid or unregistered MeshHandle");
+            assert(false && "3D object references an invalid or unregistered MeshHandle");
+            continue;
         }
 
         const float maxScale = std::max({std::abs(obj.transform.scale.x), std::abs(obj.transform.scale.y),
@@ -1188,7 +736,9 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
             ? (skin->boundingRadius > 0.0f ? skin->boundingRadius : mesh->boundingRadius * 1.5f)
             : mesh->boundingRadius;
 
-        const Mat4 world = obj.transform.WorldMatrix();
+        Mat4 world{};
+        Mat4 normalMat{};
+        BuildWorldAndNormal(obj.transform, world, normalMat);
         const Vec4 wc = world * Vec4{localCenter.x, localCenter.y, localCenter.z, 1.0f};
         const Vec3 worldCenter{wc.x, wc.y, wc.z};
         const float worldRadius = localRadius * maxScale;
@@ -1196,15 +746,18 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
         const bool visible = SphereIntersectsFrustum(cameraFrustum, worldCenter, worldRadius);
 
         const Material* mat = obj.material.get();
-        const Shadow* shadow = mat ? mat->GetExtension<Shadow>() : obj.GetExtension<Shadow>();
+        const Shadow* shadow = obj.GetExtension<Shadow>();
+        if (!shadow && mat) {
+            shadow = mat->GetExtension<Shadow>();
+        }
         const bool castShadow = shadowsEnabled && shadow && shadow->cast;
 
         std::uint8_t cascadeMask = 0;
         if (castShadow) {
             for (std::uint32_t c = 0; c < ShadowMapCount; ++c) {
-                if ((cascadeUpdateMask & (1u << c)) != 0u &&
-                    worldRadius >= cascadeMinCasterRadius[c] &&
-                    SphereIntersectsShadowFrustum(cascadeFrustums[c], worldCenter, worldRadius)) {
+                if ((shadowState.updateMask & (1u << c)) != 0u &&
+                    worldRadius >= shadowState.minCasterRadius[c] &&
+                    SphereIntersectsShadowFrustum(shadowState.frustums[c], worldCenter, worldRadius)) {
                     cascadeMask |= static_cast<std::uint8_t>(1u << c);
                 }
             }
@@ -1217,17 +770,18 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
         std::uint32_t drawBaseVertex = mesh->baseVertex;
         if (useSkinning) {
             if (!skinningPass_) {
-                skinningPass_ = std::make_unique<SkinningPass3D>(gpu_);
+                skinningPass_ = std::make_unique<SkinningPass3D>(gpu_, pool_.Get());
             }
             drawBaseVertex = skinningPass_->QueueSkinning(*mesh, skin->skinMatrices, skin->jointCount);
         }
 
         const std::uint32_t objIdx = activeObjectCount++;
-        mappedObjects[objIdx] = packObjectData(obj, world, mat, shadow);
+        mappedObjects[objIdx] = packObjectData(obj, world, normalMat, mat, shadow);
 
+        const float centerDistSq = LengthSq(worldCenter - camera.position);
         std::uint32_t lodIdx = 0u;
         if (mesh->lodCount > 1u) {
-            const float dist = std::max(Length(worldCenter - camera.position) - worldRadius * 0.5f, 0.01f);
+            const float dist = std::max(std::sqrt(centerDistSq) - worldRadius * 0.5f, 0.01f);
             const float screenSize = (worldRadius * projScaleY) / dist;
             while (lodIdx + 1u < mesh->lodCount && screenSize < mesh->lods[lodIdx].minScreenSize) {
                 ++lodIdx;
@@ -1237,7 +791,8 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
         if (visible) {
             ++visibleCount;
             const detail3d::MeshLodRange& camLod = mesh->lods[lodIdx];
-            cameraRefs_.push_back({drawBaseVertex, camLod.baseIndex, camLod.indexCount, objIdx, useSkinning});
+            cameraRefs_.push_back(
+                {drawBaseVertex, camLod.baseIndex, camLod.indexCount, objIdx, centerDistSq, useSkinning});
             renderedTriangles += camLod.indexCount / 3u;
         }
         const bool receiveShadow = shadow ? shadow->receive : false;
@@ -1253,28 +808,33 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
                 }
                 const detail3d::MeshLodRange& shadowLod = mesh->lods[shadowLodIdx];
                 cascadeRefs_[c].push_back(
-                    {drawBaseVertex, shadowLod.baseIndex, shadowLod.indexCount, objIdx, useSkinning});
+                    {drawBaseVertex, shadowLod.baseIndex, shadowLod.indexCount, objIdx, 0.0f, useSkinning});
                 shadowTriangles += shadowLod.indexCount / 3u;
             }
         }
     }
 
+    const bool hasAnyViewmodelInput = !viewmodelObjects.empty() || !viewmodelParticles.empty();
+    const float vmNear = std::max(viewmodelSettings.nearPlane, 0.005f);
+    const float vmFar = std::max(viewmodelSettings.farPlane, vmNear + 0.5f);
+    const float vmFov = std::clamp(viewmodelSettings.fovYRadians, 0.25f, 2.2f);
     Mat4 vmProj = proj;
     Mat4 vmViewProj = viewProj;
     Mat4 vmInvViewProj = invViewProj;
-    if (!viewmodelObjects.empty()) {
-        const float vmNear = std::max(viewmodelSettings.nearPlane, 0.005f);
-        const float vmFar = std::max(viewmodelSettings.farPlane, vmNear + 0.5f);
-        const float vmFov = std::clamp(viewmodelSettings.fovYRadians, 0.25f, 2.2f);
+    if (hasAnyViewmodelInput) {
         vmProj = Mat4PerspectiveRH_ZO(vmFov, aspect, vmNear, vmFar);
         vmViewProj = vmProj * view;
         vmInvViewProj = Mat4Inverse(vmViewProj);
+    }
+
+    if (!viewmodelObjects.empty()) {
         const FrustumPlanes vmFrustum = ExtractFrustumPlanes(vmViewProj);
 
         for (const Object3D& obj : viewmodelObjects) {
             const GpuMesh* mesh = resources_->FindMesh(obj.Mesh());
             if (!mesh) {
-                throw std::runtime_error("3D viewmodel object references an invalid or unregistered MeshHandle");
+                assert(false && "3D viewmodel object references an invalid or unregistered MeshHandle");
+                continue;
             }
 
             const float maxScale = std::max({std::abs(obj.transform.scale.x), std::abs(obj.transform.scale.y),
@@ -1292,7 +852,9 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
                 ? (skin->boundingRadius > 0.0f ? skin->boundingRadius : mesh->boundingRadius * 1.5f)
                 : mesh->boundingRadius;
 
-            const Mat4 world = obj.transform.WorldMatrix();
+            Mat4 world{};
+            Mat4 normalMat{};
+            BuildWorldAndNormal(obj.transform, world, normalMat);
             const Vec4 wc = world * Vec4{localCenter.x, localCenter.y, localCenter.z, 1.0f};
             const Vec3 worldCenter{wc.x, wc.y, wc.z};
             const float worldRadius = localRadius * maxScale;
@@ -1303,19 +865,24 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
             std::uint32_t drawBaseVertex = mesh->baseVertex;
             if (useSkinning) {
                 if (!skinningPass_) {
-                    skinningPass_ = std::make_unique<SkinningPass3D>(gpu_);
+                    skinningPass_ = std::make_unique<SkinningPass3D>(gpu_, pool_.Get());
                 }
                 drawBaseVertex = skinningPass_->QueueSkinning(*mesh, skin->skinMatrices, skin->jointCount);
             }
 
             const Material* mat = obj.material.get();
-            const Shadow* shadow = mat ? mat->GetExtension<Shadow>() : obj.GetExtension<Shadow>();
+            const Shadow* shadow = obj.GetExtension<Shadow>();
+            if (!shadow && mat) {
+                shadow = mat->GetExtension<Shadow>();
+            }
             const std::uint32_t objIdx = activeObjectCount++;
-            mappedObjects[objIdx] = packObjectData(obj, world, mat, shadow);
+            mappedObjects[objIdx] = packObjectData(obj, world, normalMat, mat, shadow);
 
             ++visibleCount;
             const detail3d::MeshLodRange& vmLod = mesh->lods[0];
-            viewmodelRefs_.push_back({drawBaseVertex, vmLod.baseIndex, vmLod.indexCount, objIdx, useSkinning});
+            viewmodelRefs_.push_back(
+                {drawBaseVertex, vmLod.baseIndex, vmLod.indexCount, objIdx,
+                 LengthSq(worldCenter - camera.position), useSkinning});
             renderedTriangles += vmLod.indexCount / 3u;
         }
     }
@@ -1326,13 +893,16 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
         totalInstanceEntries += cascadeRefs_[c].size();
     }
     if (totalInstanceEntries > 0) {
-        EnsureInstanceIndexBufferCapacity(static_cast<std::uint32_t>(totalInstanceEntries));
+        if (instanceIndices_.EnsureCapacity(gpu_, static_cast<std::uint32_t>(totalInstanceEntries), 256,
+            "Create 3D instance index structured buffer")) {
+            frameSetsDirty_.fill(true);
+        }
     }
-    auto* mappedIndices = reinterpret_cast<std::uint32_t*>(
-        instanceIndexMapped_ + instanceIndexFrameStride_ * preparedFrameSlot_);
+    std::uint32_t* mappedIndices = instanceIndices_.FramePtr(preparedFrameSlot_);
     std::uint32_t writeCursor = 0;
 
-    const auto buildBatches = [&](std::vector<InstanceRef>& refs, std::vector<InstanceBatch>& outBatches) {
+    const auto buildBatches = [&](std::vector<InstanceRef>& refs, std::vector<InstanceBatch>& outBatches,
+        bool sortFrontToBack) {
         if (refs.empty()) {
             return;
         }
@@ -1352,8 +922,10 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
         while (i < refs.size()) {
             const InstanceRef& key = refs[i];
             const std::uint32_t batchStart = writeCursor;
+            float minDistSq = refs[i].distSq;
             while (i < refs.size() && refs[i].isSkinned == key.isSkinned && refs[i].baseVertex == key.baseVertex &&
                 refs[i].baseIndex == key.baseIndex && refs[i].indexCount == key.indexCount) {
+                minDistSq = std::min(minDistSq, refs[i].distSq);
                 mappedIndices[writeCursor++] = refs[i].objectIndex;
                 ++i;
             }
@@ -1363,152 +935,136 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
                 key.indexCount,
                 batchStart,
                 writeCursor - batchStart,
+                minDistSq,
                 key.isSkinned,
             });
         }
+        if (sortFrontToBack && outBatches.size() > 1u) {
+            std::sort(outBatches.begin(), outBatches.end(),
+                [](const InstanceBatch& a, const InstanceBatch& b) noexcept {
+                    return a.minDistSq < b.minDistSq;
+                });
+        }
     };
 
-    buildBatches(cameraRefs_, cameraBatches_);
-    buildBatches(viewmodelRefs_, viewmodelBatches_);
+    buildBatches(cameraRefs_, cameraBatches_, true);
+    buildBatches(viewmodelRefs_, viewmodelBatches_, true);
     std::uint32_t totalShadowDraws = 0;
     for (std::uint32_t c = 0; c < ShadowMapCount; ++c) {
-        buildBatches(cascadeRefs_[c], cascadeBatches_[c]);
+        buildBatches(cascadeRefs_[c], cascadeBatches_[c], false);
         totalShadowDraws += static_cast<std::uint32_t>(cascadeBatches_[c].size());
     }
 
-    // 3. Upload LocalLights into persistently mapped structured buffer.
-    const auto lightCount = static_cast<std::uint32_t>(std::min<std::size_t>(localLights.size(), MaxLocalLights));
-    if (lightCount > 0) {
-        auto* mappedLights = reinterpret_cast<GpuLocalLight*>(
-            localLightMapped_ + localLightFrameStride_ * preparedFrameSlot_);
-        for (std::uint32_t i = 0; i < lightCount; ++i) {
-            const LocalLight& l = localLights[i];
+    // 3. Frustum-cull and upload visible LocalLights with pre-linearized colors.
+    std::uint32_t lightCount = 0;
+    if (!localLights.empty()) {
+        GpuLocalLight* mappedLights = localLights_.FramePtr(preparedFrameSlot_);
+        for (const LocalLight& l : localLights) {
+            if (lightCount >= MaxLocalLights) {
+                break;
+            }
+            if (l.range <= 0.0f || l.intensity <= 0.0f ||
+                !SphereIntersectsFrustum(cameraFrustum, l.position, l.range)) {
+                continue;
+            }
             const Vec3 dir = Normalize(l.direction, {0.0f, -1.0f, 0.0f});
             const float cosInner = std::cos(std::min(l.innerConeRadians, l.outerConeRadians));
             const float cosOuter = std::cos(std::max(l.innerConeRadians, l.outerConeRadians));
-            mappedLights[i] = {
+            const Vec3 linCol = SrgbToLinearVec3({l.color.r, l.color.g, l.color.b});
+            mappedLights[lightCount++] = {
                 .positionAndRange = {l.position.x, l.position.y, l.position.z, l.range},
-                .colorAndPower = {l.color.r, l.color.g, l.color.b, l.intensity},
+                .colorAndPower = {linCol.x, linCol.y, linCol.z, l.intensity},
                 .dirAndType = {dir.x, dir.y, dir.z, l.type == LightType::Spot ? 1.0f : 0.0f},
                 .coneParams = {cosInner, cosOuter, 0.0f, 0.0f},
             };
         }
     }
 
-    // 4. Upload SceneConstants into persistently mapped constant buffer.
+    // 4. Upload SceneConstants with pre-linearized colors & sun disc cosines.
+    const Vec3 linLightCol = SrgbToLinearVec3({light.color.r, light.color.g, light.color.b});
+    const Vec3 linSkyZenith = SrgbToLinearVec3(
+        {atmosphere_.skyZenithColor.r, atmosphere_.skyZenithColor.g, atmosphere_.skyZenithColor.b});
+    const Vec3 linSkyHorizon = SrgbToLinearVec3(
+        {atmosphere_.skyHorizonColor.r, atmosphere_.skyHorizonColor.g, atmosphere_.skyHorizonColor.b});
+    const Vec3 linGroundHorizon = SrgbToLinearVec3(
+        {atmosphere_.groundHorizonColor.r, atmosphere_.groundHorizonColor.g, atmosphere_.groundHorizonColor.b});
+    const Vec3 linCloudCol = SrgbToLinearVec3(
+        {atmosphere_.cloudColor.r, atmosphere_.cloudColor.g, atmosphere_.cloudColor.b});
+    const Vec3 linCloudShadowCol = SrgbToLinearVec3(
+        {atmosphere_.cloudShadowColor.r, atmosphere_.cloudShadowColor.g, atmosphere_.cloudShadowColor.b});
+    const Vec3 linFogCol = SrgbToLinearVec3(
+        {atmosphere_.fogColor.r, atmosphere_.fogColor.g, atmosphere_.fogColor.b});
+
+    const float sunRadiusRad = std::max(atmosphere_.sunDiscRadius, 0.004f);
+    const float sunDiscCosInner = std::cos(sunRadiusRad);
+    const float sunDiscCosOuter = std::cos(sunRadiusRad * 1.45f);
+
+    GpuSceneConstants sceneData{};
     {
-        GpuSceneConstants sceneData{};
         sceneData.view = view;
         sceneData.viewProj = viewProj;
         sceneData.invViewProj = invViewProj;
         for (std::uint32_t c = 0; c < ShadowMapCount; ++c) {
-            sceneData.cascadeViewProj[c] = cachedCascadeViewProj_[c];
+            sceneData.cascadeViewProj[c] = shadowState.viewProj[c];
         }
         if (shadowsEnabled) {
             sceneData.cascadeSplits = {
-                cascades.splits[0],
-                cascades.splits[1],
-                cascades.splits[2],
+                shadowState.splits[0],
+                shadowState.splits[1],
+                shadowState.splits[2],
                 0.0f,
             };
             sceneData.cascadeTexelSizes = {
-                cachedCascadeTexelSizes_[0],
-                cachedCascadeTexelSizes_[1],
-                cachedCascadeTexelSizes_[2],
+                shadowState.texelWorldSizes[0],
+                shadowState.texelWorldSizes[1],
+                shadowState.texelWorldSizes[2],
                 0.0f,
             };
             sceneData.cascadeInvSizes = {
                 1.0f / static_cast<float>(shadowSizes[0]),
                 1.0f / static_cast<float>(shadowSizes[1]),
                 1.0f / static_cast<float>(shadowSizes[2]),
-                cascades.cascade0ZSpan,
+                shadowState.cascade0ZSpan,
             };
             sceneData.farShadowParams = {
-                cachedCascadeTexelSizes_[FarShadowSlot],
+                shadowState.texelWorldSizes[FarShadowSlot],
                 1.0f / static_cast<float>(shadowSizes[FarShadowSlot]),
-                cascades.farMaxDistance,
+                shadowState.farMaxDistance,
                 1.0f,
             };
-        } else {
-            sceneData.cascadeSplits = {0.0f, 0.0f, 0.0f, 0.0f};
-            sceneData.cascadeTexelSizes = {0.0f, 0.0f, 0.0f, 0.0f};
-            sceneData.cascadeInvSizes = {0.0f, 0.0f, 0.0f, 0.0f};
-            sceneData.farShadowParams = {0.0f, 0.0f, 0.0f, 0.0f};
         }
         sceneData.cameraPosAndLightCount = {
             camera.position.x, camera.position.y, camera.position.z, static_cast<float>(lightCount)};
-        sceneData.lightDirAndPower = {toLightDir.x, toLightDir.y, toLightDir.z, light.intensity};
-        sceneData.lightColorAndSunPower = {light.color.r, light.color.g, light.color.b, atmosphere_.sunDiscIntensity};
+        sceneData.lightDirAndPower = {
+            shadowState.toLightDir.x, shadowState.toLightDir.y, shadowState.toLightDir.z, light.intensity};
+        sceneData.lightColorAndSunPower = {
+            linLightCol.x, linLightCol.y, linLightCol.z, atmosphere_.sunDiscIntensity};
         sceneData.iblParams = {
             light.iblIntensity,
             static_cast<float>(PrefilterMipCount - 1u),
-            atmosphere_.sunDiscRadius,
+            sunDiscCosOuter,
             atmosphere_.fogStart,
         };
         sceneData.skyZenithAndFogDensity = {
-            atmosphere_.skyZenithColor.r, atmosphere_.skyZenithColor.g, atmosphere_.skyZenithColor.b,
-            atmosphere_.fogDensity};
+            linSkyZenith.x, linSkyZenith.y, linSkyZenith.z, atmosphere_.fogDensity};
         sceneData.skyHorizonAndInvW = {
-            atmosphere_.skyHorizonColor.r, atmosphere_.skyHorizonColor.g, atmosphere_.skyHorizonColor.b,
-            1.0f / static_cast<float>(viewport.width)};
+            linSkyHorizon.x, linSkyHorizon.y, linSkyHorizon.z, 1.0f / static_cast<float>(viewport.width)};
         sceneData.groundHorizonAndInvH = {
-            atmosphere_.groundHorizonColor.r, atmosphere_.groundHorizonColor.g, atmosphere_.groundHorizonColor.b,
-            1.0f / static_cast<float>(viewport.height)};
-        const bool celActive = stylized_.IsCelShadingActive();
-        const bool hatchActive = stylized_.IsHatchingActive();
+            linGroundHorizon.x, linGroundHorizon.y, linGroundHorizon.z, 1.0f / static_cast<float>(viewport.height)};
         sceneData.featureFlags = {
             ssao_.enabled ? 1.0f : 0.0f,
-            celActive ? 1.0f : 0.0f,
+            sunDiscCosInner,
             atmosphere_.cloudCoverage,
             atmosphere_.cloudScale,
-        };
-        sceneData.celBands = {
-            stylized_.cel.shadowThreshold,
-            stylized_.cel.midThreshold,
-            stylized_.cel.bandSoftness,
-            stylized_.cel.shadowTintStrength,
-        };
-        sceneData.celShadowTintAndSpec = {
-            stylized_.cel.shadowTint.r,
-            stylized_.cel.shadowTint.g,
-            stylized_.cel.shadowTint.b,
-            stylized_.cel.specularThreshold,
-        };
-        sceneData.celSpecRimHatch = {
-            stylized_.cel.specularIntensity,
-            stylized_.cel.rimIntensity,
-            stylized_.cel.rimPower,
-            hatchActive ? stylized_.hatching.intensity : 0.0f,
-        };
-        sceneData.celRimColorAndHatchScale = {
-            stylized_.cel.rimColor.r,
-            stylized_.cel.rimColor.g,
-            stylized_.cel.rimColor.b,
-            stylized_.hatching.scale,
         };
 #ifndef NDEBUG
         const float debugViewFloat = static_cast<float>(debugView_);
 #else
         constexpr float debugViewFloat = 0.0f;
 #endif
-        sceneData.cloudColorAndPad = {
-            atmosphere_.cloudColor.r,
-            atmosphere_.cloudColor.g,
-            atmosphere_.cloudColor.b,
-            debugViewFloat,
-        };
-        sceneData.cloudShadowColorAndPad = {
-            atmosphere_.cloudShadowColor.r,
-            atmosphere_.cloudShadowColor.g,
-            atmosphere_.cloudShadowColor.b,
-            0.0f,
-        };
-        sceneData.fogColorAndWeight = {
-            atmosphere_.fogColor.r,
-            atmosphere_.fogColor.g,
-            atmosphere_.fogColor.b,
-            atmosphere_.fogColorWeight,
-        };
+        sceneData.cloudColorAndPad = {linCloudCol.x, linCloudCol.y, linCloudCol.z, debugViewFloat};
+        sceneData.cloudShadowColorAndPad = {linCloudShadowCol.x, linCloudShadowCol.y, linCloudShadowCol.z, 0.0f};
+        sceneData.fogColorAndWeight = {linFogCol.x, linFogCol.y, linFogCol.z, atmosphere_.fogColorWeight};
         sceneData.fogRangeAndHeight = {
             atmosphere_.fogEnd,
             atmosphere_.fogMaxOpacity,
@@ -1522,21 +1078,37 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
             0.0f,
         };
 
-        std::memcpy(sceneConstantMapped_ + sceneConstantStride_ * preparedFrameSlot_, &sceneData,
-            sizeof(GpuSceneConstants));
-
-        if (!viewmodelBatches_.empty()) {
-            GpuSceneConstants vmSceneData = sceneData;
-            vmSceneData.viewProj = vmViewProj;
-            vmSceneData.invViewProj = vmInvViewProj;
-            vmSceneData.featureFlags.x = 0.0f; // Disable world-depth SSAO on viewmodel.
-            vmSceneData.cascadeSplits.w = 1.0f; // Bypass world-depth temporal shadow buffer.
-            vmSceneData.skyZenithAndFogDensity.w = 0.0f;
-            vmSceneData.fogRangeAndHeight.y = 0.0f;
-            std::memcpy(sceneConstantMapped_ + sceneConstantStride_ * (GpuContext::FramesInFlight + preparedFrameSlot_),
-                &vmSceneData, sizeof(GpuSceneConstants));
-        }
+        sceneConstants_.Write(preparedFrameSlot_, sceneData, 0);
     }
+
+    if (!viewmodelParticles.empty()) {
+        Camera3D vmCamera = camera;
+        vmCamera.fovYRadians = vmFov;
+        vmCamera.nearPlane = vmNear;
+        vmCamera.farPlane = vmFar;
+        AtmosphereSettings vmAtmo = atmosphere_;
+        vmAtmo.fogDensity = 0.0f;
+        vmAtmo.fogMaxOpacity = 0.0f;
+        viewmodelParticlePass_->PrepareFrame(preparedFrameSlot_, vmCamera, vmViewProj, vmAtmo, *resources_,
+            viewmodelParticles);
+    } else {
+        viewmodelParticlePass_->PrepareFrame(preparedFrameSlot_, camera, vmViewProj, atmosphere_, *resources_, {});
+    }
+
+    const bool hasViewmodelParticles = (viewmodelParticlePass_->ActiveCount() > 0u);
+    const bool hasViewmodelRender = !viewmodelBatches_.empty() || hasViewmodelParticles;
+    if (hasViewmodelRender) {
+        GpuSceneConstants vmSceneData = sceneData;
+        vmSceneData.viewProj = vmViewProj;
+        vmSceneData.invViewProj = vmInvViewProj;
+        vmSceneData.featureFlags.x = 0.0f; // Disable world-depth SSAO on viewmodel.
+        vmSceneData.cascadeSplits.w = 1.0f; // Bypass world-depth temporal shadow buffer.
+        vmSceneData.skyZenithAndFogDensity.w = 0.0f;
+        vmSceneData.fogRangeAndHeight.y = 0.0f;
+        sceneConstants_.Write(preparedFrameSlot_, vmSceneData, 1);
+    }
+
+    SyncFrameDescriptorSet(preparedFrameSlot_);
 
     const HdrPassContext hdrCtx{
         .frameSlot = preparedFrameSlot_,
@@ -1549,25 +1121,12 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
         .viewmodelViewProj = vmViewProj,
         .light = &light,
         .atmosphere = &atmosphere_,
-        .celEnabled = stylized_.IsCelShadingActive(),
-        .hasViewmodel = !viewmodelBatches_.empty(),
+        .hasViewmodel = hasViewmodelRender,
     };
     for (IHdrRenderPass3D* pass : customHdrPasses_) {
         pass->PrepareFrame(hdrCtx);
     }
     particlePass_->PrepareFrame(preparedFrameSlot_, camera, viewProj, atmosphere_, *resources_, particles);
-    if (!viewmodelParticles.empty()) {
-        Camera3D vmCamera = camera;
-        vmCamera.fovYRadians = viewmodelSettings.fovYRadians > 0.05f ? viewmodelSettings.fovYRadians : camera.fovYRadians;
-        vmCamera.nearPlane = std::max(viewmodelSettings.nearPlane, 0.005f);
-        vmCamera.farPlane = std::max(viewmodelSettings.farPlane, vmCamera.nearPlane + 1.0f);
-        AtmosphereSettings vmAtmo = atmosphere_;
-        vmAtmo.fogDensity = 0.0f;
-        viewmodelParticlePass_->PrepareFrame(preparedFrameSlot_, vmCamera, vmViewProj, vmAtmo, *resources_,
-            viewmodelParticles);
-    } else {
-        viewmodelParticlePass_->PrepareFrame(preparedFrameSlot_, camera, vmViewProj, atmosphere_, *resources_, {});
-    }
 
     lastStats_ = {
         .totalObjects = static_cast<std::uint32_t>(objects.size() + viewmodelObjects.size()),
@@ -1622,15 +1181,14 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
     // =========================================================================
     // Pass 1: 3-Cascade CSM + Cached Far Shadow Map (D16_UNORM Depth-Only)
     // =========================================================================
-    if (shadowsEnabled && cascadeUpdateMask != 0u) {
-        shadowMap_->BeginCascades(commands, cascadeUpdateMask);
+    if (shadowsEnabled && shadowState.updateMask != 0u) {
+        shadowMap_->BeginCascades(commands, shadowState.updateMask);
         for (std::uint32_t c = 0; c < ShadowMapCount; ++c) {
-            if ((cascadeUpdateMask & (1u << c)) == 0u) {
+            if ((shadowState.updateMask & (1u << c)) == 0u) {
                 continue;
             }
             shadowMap_->BeginCascadePass(commands, c);
             if (!cascadeBatches_[c].empty()) {
-                core.CmdSetDescriptorPool(commands, *pool_);
                 core.CmdSetPipelineLayout(commands, nri::BindPoint::GRAPHICS, *shadowLayout_);
                 core.CmdSetPipeline(commands, *shadowPipeline_);
                 core.CmdSetDescriptorSet(commands, {.setIndex = 0, .descriptorSet = shadowSets_[preparedFrameSlot_]});
@@ -1638,39 +1196,18 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
             }
             shadowMap_->EndCascadePass(commands);
         }
-        shadowMap_->EndCascades(commands, cascadeUpdateMask);
-        ++shadowFrameIndex_;
+        shadowMap_->EndCascades(commands, shadowState.updateMask);
     } else {
         shadowMap_->EnsureShaderReadState(commands);
     }
 
-    const bool celActive = stylized_.IsCelShadingActive();
-#ifndef NDEBUG
-    const bool writeOutlines = stylized_.IsOutlineActive() && (debugView_ == DebugViewMode::Final);
-#else
-    const bool writeOutlines = stylized_.IsOutlineActive();
-#endif
-    if (writeOutlines) {
-        postProcessPass_->EnsureStylizedNormalTarget();
-    }
-
     // =========================================================================
-    // Pass 2: 4x MSAA Depth (+ optional View-Normal) Pre-pass (Early-Z + SSAO/Outlines)
+    // Pass 2: MSAA Depth Pre-pass (Early-Z + SSAO)
     // =========================================================================
     {
-        postProcessPass_->TransitionDepthForPrepass(commands, writeOutlines);
-
-        nri::AttachmentDesc normalColor{};
-        normalColor.descriptor = postProcessPass_->NormalMsaaRtv();
-        normalColor.clearValue.color.f = {0.0f, 0.0f, 0.0f, 0.0f};
-        normalColor.loadOp = nri::LoadOp::CLEAR;
-        normalColor.storeOp = nri::StoreOp::STORE;
+        postProcessPass_->TransitionDepthForPrepass(commands);
 
         nri::RenderingDesc depthPass{};
-        if (writeOutlines) {
-            depthPass.colors = &normalColor;
-            depthPass.colorNum = 1;
-        }
         depthPass.depth.descriptor = postProcessPass_->HdrDepthMsaaDsv();
         depthPass.depth.clearValue.depthStencil.depth = 1.0f;
         depthPass.depth.loadOp = nri::LoadOp::CLEAR;
@@ -1690,9 +1227,8 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
         core.CmdSetScissors(commands, &scissor, 1);
 
         if (!cameraBatches_.empty()) {
-            core.CmdSetDescriptorPool(commands, *pool_);
             core.CmdSetPipelineLayout(commands, nri::BindPoint::GRAPHICS, *shadowLayout_);
-            core.CmdSetPipeline(commands, writeOutlines ? *depthNormalPrepassPipeline_ : *depthPrepassPipeline_);
+            core.CmdSetPipeline(commands, *depthPrepassPipeline_);
             core.CmdSetDescriptorSet(commands, {.setIndex = 0, .descriptorSet = shadowSets_[preparedFrameSlot_]});
             drawBatches(cameraBatches_, 0u);
         }
@@ -1703,7 +1239,7 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
     // =========================================================================
     // Pass 3: Half-Res SSAO + Separable Bilateral Blur (skipped when disabled)
     // =========================================================================
-    postProcessPass_->ExecuteSsao(commands, preparedFrameSlot_, proj, invProj, ssao_);
+    postProcessPass_->ExecuteSsao(commands, preparedFrameSlot_, proj, ssao_);
 
     // =========================================================================
     // Pass 3b: Full-Res Screen-Space Temporal Shadow Filtering (Raw + Resolve)
@@ -1715,41 +1251,41 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
         tsInput.invView = Mat4Inverse(view);
         tsInput.proj = proj;
         tsInput.viewProj = viewProj;
-        tsInput.cascadeViewProj = cachedCascadeViewProj_;
+        tsInput.cascadeViewProj = shadowState.viewProj;
         tsInput.cascadeSplits = {
-            cascades.splits[0],
-            cascades.splits[1],
-            cascades.splits[2],
+            shadowState.splits[0],
+            shadowState.splits[1],
+            shadowState.splits[2],
             0.0f,
         };
         tsInput.cascadeTexelSizes = {
-            cachedCascadeTexelSizes_[0],
-            cachedCascadeTexelSizes_[1],
-            cachedCascadeTexelSizes_[2],
+            shadowState.texelWorldSizes[0],
+            shadowState.texelWorldSizes[1],
+            shadowState.texelWorldSizes[2],
             0.0f,
         };
         tsInput.cascadeInvSizes = {
             1.0f / static_cast<float>(shadowSizes[0]),
             1.0f / static_cast<float>(shadowSizes[1]),
             1.0f / static_cast<float>(shadowSizes[2]),
-            cascades.cascade0ZSpan,
+            shadowState.cascade0ZSpan,
         };
         tsInput.farShadowParams = {
-            cachedCascadeTexelSizes_[FarShadowSlot],
+            shadowState.texelWorldSizes[FarShadowSlot],
             1.0f / static_cast<float>(shadowSizes[FarShadowSlot]),
-            cascades.farMaxDistance,
+            shadowState.farMaxDistance,
             1.0f,
         };
-        tsInput.toLightDir = toLightDir;
+        tsInput.toLightDir = shadowState.toLightDir;
         tsInput.cameraPos = camera.position;
-        tsInput.sunMoving = sunMoving;
+        tsInput.sunMoving = shadowState.sunMoving;
         temporalShadowPass_->Execute(commands, preparedFrameSlot_, msaaSamples_ == 1, tsInput);
     } else {
         temporalShadowPass_->EnsureShaderReadState(commands);
     }
 
     // =========================================================================
-    // Pass 4: HDR 4x MSAA PBR + LocalLights + SSAO + Skybox (+ Debug Wireframe)
+    // Pass 4: HDR MSAA PBR + LocalLights + SSAO + Skybox (+ Debug Wireframe)
     // =========================================================================
     {
         postProcessPass_->TransitionForHdrPass(commands);
@@ -1780,13 +1316,12 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
         core.CmdSetViewports(commands, &vp, 1);
         core.CmdSetScissors(commands, &scissor, 1);
 
-        core.CmdSetDescriptorPool(commands, *pool_);
         core.CmdSetPipelineLayout(commands, nri::BindPoint::GRAPHICS, *mainLayout_);
         core.CmdSetDescriptorSet(commands, {.setIndex = 0, .descriptorSet = mainSets_[preparedFrameSlot_]});
         core.CmdSetDescriptorSet(commands, {.setIndex = 1, .descriptorSet = materialTextureSet_});
 
         if (!cameraBatches_.empty()) {
-            core.CmdSetPipeline(commands, celActive ? *celPipeline_ : *mainPipeline_);
+            core.CmdSetPipeline(commands, *mainPipeline_);
             drawBatches(cameraBatches_, 0u);
         }
 
@@ -1814,7 +1349,7 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
     // =========================================================================
     // Pass 4b & 4c: Dedicated First-Person Viewmodel Depth Pre-pass + HDR Pass
     // =========================================================================
-    if (!viewmodelBatches_.empty()) {
+    if (hasViewmodelRender) {
         const nri::Viewport vp{
             .width = static_cast<float>(viewport.width),
             .height = static_cast<float>(viewport.height),
@@ -1825,20 +1360,11 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
             .height = static_cast<nri::Dim_t>(viewport.height),
         };
 
-        // Pass 4b: Clear depth to 1.0 (preserving existing HDR color & world view-normals)
-        {
+        const bool hasVmBatches = !viewmodelBatches_.empty();
+        if (hasVmBatches) {
             postProcessPass_->TransitionForViewmodelPrepass(commands);
 
-            nri::AttachmentDesc normalColor{};
-            normalColor.descriptor = postProcessPass_->NormalMsaaRtv();
-            normalColor.loadOp = nri::LoadOp::LOAD;
-            normalColor.storeOp = nri::StoreOp::STORE;
-
             nri::RenderingDesc vmDepthPass{};
-            if (writeOutlines) {
-                vmDepthPass.colors = &normalColor;
-                vmDepthPass.colorNum = 1;
-            }
             vmDepthPass.depth.descriptor = postProcessPass_->HdrDepthMsaaDsv();
             vmDepthPass.depth.clearValue.depthStencil.depth = 1.0f;
             vmDepthPass.depth.loadOp = nri::LoadOp::CLEAR;
@@ -1847,9 +1373,8 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
 
             core.CmdSetViewports(commands, &vp, 1);
             core.CmdSetScissors(commands, &scissor, 1);
-            core.CmdSetDescriptorPool(commands, *pool_);
             core.CmdSetPipelineLayout(commands, nri::BindPoint::GRAPHICS, *shadowLayout_);
-            core.CmdSetPipeline(commands, writeOutlines ? *depthNormalPrepassPipeline_ : *depthPrepassPipeline_);
+            core.CmdSetPipeline(commands, *depthPrepassPipeline_);
             core.CmdSetDescriptorSet(commands,
                 {.setIndex = 0, .descriptorSet = viewmodelShadowSets_[preparedFrameSlot_]});
             drawBatches(viewmodelBatches_, 0u);
@@ -1857,9 +1382,9 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
             core.CmdEndRendering(commands);
         }
 
-        // Pass 4c: Viewmodel HDR PBR / Cel-Shading (+ Debug Wireframe)
+        // Pass 4c: Viewmodel HDR PBR (+ Debug Wireframe) + Viewmodel Particles
         {
-            postProcessPass_->TransitionForViewmodelHdr(commands);
+            postProcessPass_->TransitionForViewmodelHdr(commands, hasVmBatches);
 
             nri::AttachmentDesc hdrColor{};
             hdrColor.descriptor = postProcessPass_->HdrMsaaRtv();
@@ -1870,26 +1395,33 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
             vmHdrPass.colors = &hdrColor;
             vmHdrPass.colorNum = 1;
             vmHdrPass.depth.descriptor = postProcessPass_->HdrDepthMsaaDsv();
-            vmHdrPass.depth.loadOp = nri::LoadOp::LOAD;
+            if (hasVmBatches) {
+                vmHdrPass.depth.loadOp = nri::LoadOp::LOAD;
+            } else {
+                vmHdrPass.depth.clearValue.depthStencil.depth = 1.0f;
+                vmHdrPass.depth.loadOp = nri::LoadOp::CLEAR;
+            }
             vmHdrPass.depth.storeOp = nri::StoreOp::STORE;
             core.CmdBeginRendering(commands, vmHdrPass);
 
             core.CmdSetViewports(commands, &vp, 1);
             core.CmdSetScissors(commands, &scissor, 1);
-            core.CmdSetDescriptorPool(commands, *pool_);
-            core.CmdSetPipelineLayout(commands, nri::BindPoint::GRAPHICS, *mainLayout_);
-            core.CmdSetDescriptorSet(commands,
-                {.setIndex = 0, .descriptorSet = viewmodelMainSets_[preparedFrameSlot_]});
-            core.CmdSetDescriptorSet(commands, {.setIndex = 1, .descriptorSet = materialTextureSet_});
-            core.CmdSetPipeline(commands, celActive ? *celPipeline_ : *mainPipeline_);
-            drawBatches(viewmodelBatches_, 0u);
+
+            if (hasVmBatches) {
+                core.CmdSetPipelineLayout(commands, nri::BindPoint::GRAPHICS, *mainLayout_);
+                core.CmdSetDescriptorSet(commands,
+                    {.setIndex = 0, .descriptorSet = viewmodelMainSets_[preparedFrameSlot_]});
+                core.CmdSetDescriptorSet(commands, {.setIndex = 1, .descriptorSet = materialTextureSet_});
+                core.CmdSetPipeline(commands, *mainPipeline_);
+                drawBatches(viewmodelBatches_, 0u);
 
 #ifndef NDEBUG
-            if (debugWireframe_) {
-                core.CmdSetPipeline(commands, *wireframePipeline_);
-                drawBatches(viewmodelBatches_, 0u);
-            }
+                if (debugWireframe_) {
+                    core.CmdSetPipeline(commands, *wireframePipeline_);
+                    drawBatches(viewmodelBatches_, 0u);
+                }
 #endif
+            }
 
             if (!customHdrPasses_.empty()) {
                 HdrPassContext vmHdrCtx = hdrCtx;
@@ -1907,10 +1439,9 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
     }
 
     // =========================================================================
-    // Pass 5, 6, 7: Optional Karis Resolve + Bloom + ToneMap/Stylized Outlines
+    // Pass 5, 6, 7: Optional Karis Resolve + Bloom + ToneMap
     // =========================================================================
-    postProcessPass_->ExecuteResolveAndBloom(commands, preparedFrameSlot_, proj, atmosphere_, postProcess_, stylized_,
-        writeOutlines);
+    postProcessPass_->ExecuteResolveAndBloom(commands, preparedFrameSlot_, postProcess_);
     frameRendered_ = true;
 }
 
@@ -1918,6 +1449,7 @@ void SceneRenderer3D::Draw(nri::CommandBuffer& commands, nri::Format colorFormat
     if (!frameRendered_) {
         return;
     }
+    gpu_.Core().CmdSetDescriptorPool(commands, *pool_);
     postProcessPass_->DrawComposite(commands, preparedFrameSlot_, colorFormat);
 }
 

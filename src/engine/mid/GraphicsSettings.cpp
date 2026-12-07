@@ -1,11 +1,11 @@
 #include "mid/GraphicsSettings.hpp"
 
-#include <Windows.h>
+#include "core/AssetPath.hpp"
 
 #include <algorithm>
-#include <charconv>
 #include <cctype>
-#include <cstdio>
+#include <charconv>
+#include <cmath>
 #include <fstream>
 #include <string>
 #include <string_view>
@@ -62,14 +62,40 @@ bool ParseUint(std::string_view value, std::uint32_t& out) noexcept {
 bool ParseFloat(std::string_view value, float& out) noexcept {
     float parsed = 0.0f;
     const auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), parsed);
-    if (ec == std::errc{} && ptr == value.data() + value.size()) {
+    if (ec == std::errc{} && ptr == value.data() + value.size() && std::isfinite(parsed)) {
         out = parsed;
         return true;
     }
     return false;
 }
 
-const char* PresetName(GraphicsPreset preset) noexcept {
+bool ParseKeyValueLine(std::string_view line, std::string_view& outKey, std::string_view& outVal) noexcept {
+    const std::string_view view = Trim(line);
+    if (view.empty() || view.front() == '#' || view.front() == ';' || view.front() == '[') {
+        return false;
+    }
+    const std::size_t eq = view.find('=');
+    if (eq == std::string_view::npos) {
+        return false;
+    }
+    outKey = Trim(view.substr(0, eq));
+    outVal = Trim(view.substr(eq + 1));
+    return !outKey.empty() && !outVal.empty();
+}
+
+void WriteFixed2(std::ostream& out, float value) {
+    char buf[32]{};
+    const auto res = std::to_chars(buf, buf + sizeof(buf), value, std::chars_format::fixed, 2);
+    if (res.ec == std::errc{}) {
+        out.write(buf, res.ptr - buf);
+    } else {
+        out << "1.00";
+    }
+}
+
+} // namespace
+
+const char* GraphicsPresetToString(GraphicsPreset preset) noexcept {
     switch (preset) {
     case GraphicsPreset::Low: return "low";
     case GraphicsPreset::Medium: return "medium";
@@ -80,7 +106,7 @@ const char* PresetName(GraphicsPreset preset) noexcept {
     }
 }
 
-const char* MsaaName(MsaaMode mode) noexcept {
+const char* MsaaModeToString(MsaaMode mode) noexcept {
     switch (mode) {
     case MsaaMode::Off: return "off";
     case MsaaMode::X2: return "2x";
@@ -90,7 +116,7 @@ const char* MsaaName(MsaaMode mode) noexcept {
     }
 }
 
-const char* PostAaName(PostAaMode mode) noexcept {
+const char* PostAaModeToString(PostAaMode mode) noexcept {
     switch (mode) {
     case PostAaMode::Off: return "off";
     case PostAaMode::Fxaa: return "fxaa";
@@ -100,7 +126,7 @@ const char* PostAaName(PostAaMode mode) noexcept {
     }
 }
 
-const char* ShadowQualityName(ShadowQuality quality) noexcept {
+const char* ShadowQualityToString(ShadowQuality quality) noexcept {
     switch (quality) {
     case ShadowQuality::Off: return "off";
     case ShadowQuality::Low: return "low";
@@ -110,7 +136,7 @@ const char* ShadowQualityName(ShadowQuality quality) noexcept {
     }
 }
 
-const char* LodQualityName(LodQuality quality) noexcept {
+const char* LodQualityToString(LodQuality quality) noexcept {
     switch (quality) {
     case LodQuality::Low: return "low";
     case LodQuality::Medium: return "medium";
@@ -120,7 +146,64 @@ const char* LodQualityName(LodQuality quality) noexcept {
     }
 }
 
-} // namespace
+bool TryParseGraphicsPreset(std::string_view text, GraphicsPreset& out) noexcept {
+    if (EqualsIgnoreCase(text, "low")) { out = GraphicsPreset::Low; return true; }
+    if (EqualsIgnoreCase(text, "medium")) { out = GraphicsPreset::Medium; return true; }
+    if (EqualsIgnoreCase(text, "high")) { out = GraphicsPreset::High; return true; }
+    if (EqualsIgnoreCase(text, "ultra")) { out = GraphicsPreset::Ultra; return true; }
+    if (EqualsIgnoreCase(text, "custom")) { out = GraphicsPreset::Custom; return true; }
+    return false;
+}
+
+bool TryParseMsaaMode(std::string_view text, MsaaMode& out) noexcept {
+    if (EqualsIgnoreCase(text, "off") || EqualsIgnoreCase(text, "1") || EqualsIgnoreCase(text, "1x")) {
+        out = MsaaMode::Off;
+        return true;
+    }
+    if (EqualsIgnoreCase(text, "2") || EqualsIgnoreCase(text, "2x")) {
+        out = MsaaMode::X2;
+        return true;
+    }
+    if (EqualsIgnoreCase(text, "4") || EqualsIgnoreCase(text, "4x")) {
+        out = MsaaMode::X4;
+        return true;
+    }
+    if (EqualsIgnoreCase(text, "8") || EqualsIgnoreCase(text, "8x")) {
+        out = MsaaMode::X8;
+        return true;
+    }
+    return false;
+}
+
+bool TryParsePostAaMode(std::string_view text, PostAaMode& out) noexcept {
+    if (EqualsIgnoreCase(text, "off")) { out = PostAaMode::Off; return true; }
+    if (EqualsIgnoreCase(text, "fxaa")) { out = PostAaMode::Fxaa; return true; }
+    if (EqualsIgnoreCase(text, "fxaa_high") || EqualsIgnoreCase(text, "fxaa+")) {
+        out = PostAaMode::FxaaHigh;
+        return true;
+    }
+    if (EqualsIgnoreCase(text, "smaa")) { out = PostAaMode::Smaa; return true; }
+    return false;
+}
+
+bool TryParseShadowQuality(std::string_view text, ShadowQuality& out) noexcept {
+    if (EqualsIgnoreCase(text, "off") || EqualsIgnoreCase(text, "0")) { out = ShadowQuality::Off; return true; }
+    if (EqualsIgnoreCase(text, "low") || EqualsIgnoreCase(text, "512")) { out = ShadowQuality::Low; return true; }
+    if (EqualsIgnoreCase(text, "medium") || EqualsIgnoreCase(text, "1024")) { out = ShadowQuality::Medium; return true; }
+    if (EqualsIgnoreCase(text, "high") || EqualsIgnoreCase(text, "2048") || EqualsIgnoreCase(text, "4096")) {
+        out = ShadowQuality::High;
+        return true;
+    }
+    return false;
+}
+
+bool TryParseLodQuality(std::string_view text, LodQuality& out) noexcept {
+    if (EqualsIgnoreCase(text, "low")) { out = LodQuality::Low; return true; }
+    if (EqualsIgnoreCase(text, "medium")) { out = LodQuality::Medium; return true; }
+    if (EqualsIgnoreCase(text, "high")) { out = LodQuality::High; return true; }
+    if (EqualsIgnoreCase(text, "ultra")) { out = LodQuality::Ultra; return true; }
+    return false;
+}
 
 GraphicsSettings GraphicsSettings::FromPreset(GraphicsPreset preset, const GraphicsSettings& base) noexcept {
     GraphicsSettings out = base;
@@ -184,10 +267,9 @@ GraphicsPreset DetectGraphicsPreset(const GraphicsSettings& settings) noexcept {
 }
 
 std::filesystem::path DefaultSettingsPath() {
-    wchar_t modulePath[MAX_PATH]{};
-    const DWORD len = GetModuleFileNameW(nullptr, modulePath, MAX_PATH);
-    if (len > 0 && len < MAX_PATH) {
-        return std::filesystem::path(modulePath).parent_path() / "settings.ini";
+    const std::filesystem::path& exeDir = ExecutableDirectory();
+    if (!exeDir.empty()) {
+        return exeDir / "settings.ini";
     }
     return std::filesystem::current_path() / "settings.ini";
 }
@@ -201,29 +283,38 @@ bool LoadGraphicsSettings(GraphicsSettings& settings, const std::filesystem::pat
 
     std::string line;
     bool sawAny = false;
+
+    // Pass 1: apply preset baseline first so subsequent explicit keys override it cleanly.
     while (std::getline(in, line)) {
-        const std::string_view view = Trim(line);
-        if (view.empty() || view.front() == '#' || view.front() == ';' || view.front() == '[') {
+        std::string_view key;
+        std::string_view val;
+        if (!ParseKeyValueLine(line, key, val)) {
             continue;
         }
-        const std::size_t eq = view.find('=');
-        if (eq == std::string_view::npos) {
-            continue;
+        if (EqualsIgnoreCase(key, "preset")) {
+            GraphicsPreset parsedPreset = GraphicsPreset::Custom;
+            if (TryParseGraphicsPreset(val, parsedPreset)) {
+                if (parsedPreset != GraphicsPreset::Custom) {
+                    settings = GraphicsSettings::FromPreset(parsedPreset, settings);
+                } else {
+                    settings.preset = GraphicsPreset::Custom;
+                }
+                sawAny = true;
+            }
         }
-        const std::string_view key = Trim(view.substr(0, eq));
-        const std::string_view val = Trim(view.substr(eq + 1));
-        if (key.empty() || val.empty()) {
+    }
+
+    // Pass 2: apply explicit overrides.
+    in.clear();
+    in.seekg(0);
+    while (std::getline(in, line)) {
+        std::string_view key;
+        std::string_view val;
+        if (!ParseKeyValueLine(line, key, val)) {
             continue;
         }
 
-        if (EqualsIgnoreCase(key, "preset")) {
-            if (EqualsIgnoreCase(val, "low")) settings.preset = GraphicsPreset::Low;
-            else if (EqualsIgnoreCase(val, "medium")) settings.preset = GraphicsPreset::Medium;
-            else if (EqualsIgnoreCase(val, "high")) settings.preset = GraphicsPreset::High;
-            else if (EqualsIgnoreCase(val, "ultra")) settings.preset = GraphicsPreset::Ultra;
-            else settings.preset = GraphicsPreset::Custom;
-            sawAny = true;
-        } else if (EqualsIgnoreCase(key, "resolution_width")) {
+        if (EqualsIgnoreCase(key, "resolution_width")) {
             std::uint32_t w = 0;
             if (ParseUint(val, w)) {
                 settings.resolutionWidth = std::clamp(w, 640u, 7680u);
@@ -242,44 +333,17 @@ bool LoadGraphicsSettings(GraphicsSettings& settings, const std::filesystem::pat
                 sawAny = true;
             }
         } else if (EqualsIgnoreCase(key, "msaa")) {
-            if (EqualsIgnoreCase(val, "off") || EqualsIgnoreCase(val, "1") || EqualsIgnoreCase(val, "1x")) {
-                settings.msaa = MsaaMode::Off;
-            } else if (EqualsIgnoreCase(val, "2") || EqualsIgnoreCase(val, "2x")) {
-                settings.msaa = MsaaMode::X2;
-            } else if (EqualsIgnoreCase(val, "4") || EqualsIgnoreCase(val, "4x")) {
-                settings.msaa = MsaaMode::X4;
-            } else if (EqualsIgnoreCase(val, "8") || EqualsIgnoreCase(val, "8x")) {
-                settings.msaa = MsaaMode::X8;
-            }
-            sawAny = true;
+            sawAny |= TryParseMsaaMode(val, settings.msaa);
         } else if (EqualsIgnoreCase(key, "post_aa")) {
-            if (EqualsIgnoreCase(val, "off")) settings.postAa = PostAaMode::Off;
-            else if (EqualsIgnoreCase(val, "fxaa")) settings.postAa = PostAaMode::Fxaa;
-            else if (EqualsIgnoreCase(val, "fxaa_high") || EqualsIgnoreCase(val, "fxaa+")) settings.postAa = PostAaMode::FxaaHigh;
-            else if (EqualsIgnoreCase(val, "smaa")) settings.postAa = PostAaMode::Smaa;
-            sawAny = true;
+            sawAny |= TryParsePostAaMode(val, settings.postAa);
         } else if (EqualsIgnoreCase(key, "shadows")) {
-            if (EqualsIgnoreCase(val, "off") || EqualsIgnoreCase(val, "0")) settings.shadows = ShadowQuality::Off;
-            else if (EqualsIgnoreCase(val, "low") || EqualsIgnoreCase(val, "512")) settings.shadows = ShadowQuality::Low;
-            else if (EqualsIgnoreCase(val, "medium") || EqualsIgnoreCase(val, "1024")) settings.shadows = ShadowQuality::Medium;
-            else if (EqualsIgnoreCase(val, "high") || EqualsIgnoreCase(val, "2048") || EqualsIgnoreCase(val, "4096")) settings.shadows = ShadowQuality::High;
-            sawAny = true;
+            sawAny |= TryParseShadowQuality(val, settings.shadows);
         } else if (EqualsIgnoreCase(key, "lod_quality")) {
-            if (EqualsIgnoreCase(val, "low")) settings.lodQuality = LodQuality::Low;
-            else if (EqualsIgnoreCase(val, "medium")) settings.lodQuality = LodQuality::Medium;
-            else if (EqualsIgnoreCase(val, "high")) settings.lodQuality = LodQuality::High;
-            else if (EqualsIgnoreCase(val, "ultra")) settings.lodQuality = LodQuality::Ultra;
-            sawAny = true;
+            sawAny |= TryParseLodQuality(val, settings.lodQuality);
         } else if (EqualsIgnoreCase(key, "ssao")) {
             sawAny |= ParseBool(val, settings.ssaoEnabled);
         } else if (EqualsIgnoreCase(key, "bloom")) {
             sawAny |= ParseBool(val, settings.bloomEnabled);
-        } else if (EqualsIgnoreCase(key, "cel_shading")) {
-            sawAny |= ParseBool(val, settings.celEnabled);
-        } else if (EqualsIgnoreCase(key, "outline")) {
-            sawAny |= ParseBool(val, settings.outlineEnabled);
-        } else if (EqualsIgnoreCase(key, "hatching")) {
-            sawAny |= ParseBool(val, settings.hatchingEnabled);
         } else if (EqualsIgnoreCase(key, "master_volume")) {
             float vol = 1.0f;
             if (ParseFloat(val, vol)) {
@@ -304,32 +368,28 @@ bool SaveGraphicsSettings(const GraphicsSettings& settings, const std::filesyste
         return false;
     }
 
-    char floatBuf[32]{};
     const GraphicsPreset effectivePreset = DetectGraphicsPreset(settings);
 
     out << "[Display]\n";
     out << "resolution_width=" << settings.resolutionWidth << "\n";
     out << "resolution_height=" << settings.resolutionHeight << "\n";
-    std::snprintf(floatBuf, sizeof(floatBuf), "%.2f", static_cast<double>(settings.renderScale));
-    out << "render_scale=" << floatBuf << "\n\n";
+    out << "render_scale=";
+    WriteFixed2(out, settings.renderScale);
+    out << "\n\n";
 
     out << "[Graphics]\n";
-    out << "preset=" << PresetName(effectivePreset) << "\n";
-    out << "msaa=" << MsaaName(settings.msaa) << "\n";
-    out << "post_aa=" << PostAaName(settings.postAa) << "\n";
-    out << "shadows=" << ShadowQualityName(settings.shadows) << "\n";
-    out << "lod_quality=" << LodQualityName(settings.lodQuality) << "\n";
+    out << "preset=" << GraphicsPresetToString(effectivePreset) << "\n";
+    out << "msaa=" << MsaaModeToString(settings.msaa) << "\n";
+    out << "post_aa=" << PostAaModeToString(settings.postAa) << "\n";
+    out << "shadows=" << ShadowQualityToString(settings.shadows) << "\n";
+    out << "lod_quality=" << LodQualityToString(settings.lodQuality) << "\n";
     out << "ssao=" << (settings.ssaoEnabled ? 1 : 0) << "\n";
     out << "bloom=" << (settings.bloomEnabled ? 1 : 0) << "\n\n";
 
-    out << "[Style]\n";
-    out << "cel_shading=" << (settings.celEnabled ? 1 : 0) << "\n";
-    out << "outline=" << (settings.outlineEnabled ? 1 : 0) << "\n";
-    out << "hatching=" << (settings.hatchingEnabled ? 1 : 0) << "\n\n";
-
     out << "[Audio]\n";
-    std::snprintf(floatBuf, sizeof(floatBuf), "%.2f", static_cast<double>(std::clamp(settings.masterVolume, 0.0f, 1.0f)));
-    out << "master_volume=" << floatBuf << "\n";
+    out << "master_volume=";
+    WriteFixed2(out, std::clamp(settings.masterVolume, 0.0f, 1.0f));
+    out << "\n";
     out << "audio_muted=" << (settings.audioMuted ? 1 : 0) << "\n";
 
     return out.good();

@@ -4,8 +4,6 @@
 #include "core/AssetPath.hpp"
 
 #pragma warning(push, 0)
-#define MA_NO_ENCODING
-#define MINIAUDIO_IMPLEMENTATION
 #include <miniaudio.h>
 #pragma warning(pop)
 
@@ -448,12 +446,11 @@ struct Audio::Impl {
                 }
                 subGroupInitialized[i] = true;
             }
+            voices = std::make_unique<VoiceSlot[]>(voiceCapacity);
         } catch (...) {
             Shutdown();
             throw;
         }
-
-        voices = std::make_unique<VoiceSlot[]>(voiceCapacity);
 
         ma_engine_listener_set_world_up(&engine, 0, 0.0f, 1.0f, 0.0f);
         ma_engine_listener_set_direction(&engine, 0, 0.0f, 0.0f, -1.0f);
@@ -516,9 +513,7 @@ struct Audio::Impl {
         }
         const std::size_t idx = BusIndex(bus);
         const float effectiveGain = busMuted[idx] ? 0.0f : busVolumes[idx];
-        if (bus == AudioBus::Master) {
-            ma_engine_set_volume(&engine, effectiveGain);
-        } else if (ma_sound_group* group = ResolveTargetGroup(bus)) {
+        if (ma_sound_group* group = ResolveTargetGroup(bus)) {
             ma_sound_group_set_volume(group, effectiveGain);
         }
     }
@@ -880,7 +875,11 @@ float Audio::ClipBaseVolume(std::string_view assetPath) const noexcept {
     if (!impl_) {
         return 1.0f;
     }
-    return impl_->LookupClipBaseVolume(NormalizeClipVolumeKey(assetPath));
+    try {
+        return impl_->LookupClipBaseVolume(NormalizeClipVolumeKey(assetPath));
+    } catch (...) {
+        return 1.0f;
+    }
 }
 
 void Audio::ClearClipBaseVolumes() noexcept {
@@ -999,6 +998,9 @@ AudioClipHandle Audio::LoadClip(std::string_view assetPath, const AudioClipOptio
         }
     }
 
+    impl_->clipCache.reserve(impl_->clipCache.size() + 1u);
+    impl_->freeClipSlots.reserve(impl_->clips.size() + 1u);
+
     std::uint32_t slotIndex = 0;
     if (!impl_->freeClipSlots.empty()) {
         slotIndex = impl_->freeClipSlots.back();
@@ -1052,6 +1054,8 @@ AudioClipHandle Audio::CreateClipFromPcm(std::span<const float> pcmSamples, std:
     if (impl_->normalizeClips) {
         NormalizePcmBuffer(newSlot.pcmData);
     }
+
+    impl_->freeClipSlots.reserve(impl_->clips.size() + 1u);
 
     std::uint32_t slotIndex = 0;
     if (!impl_->freeClipSlots.empty()) {

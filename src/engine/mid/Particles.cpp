@@ -7,10 +7,6 @@
 namespace gck {
 namespace {
 
-float Lerp(float a, float b, float t) noexcept {
-    return a + (b - a) * t;
-}
-
 ParticleColor LerpColor(const ParticleColor& a, const ParticleColor& b, float t) noexcept {
     return {
         Lerp(a.r, b.r, t),
@@ -67,7 +63,7 @@ void ParticleSystem::Emit(const ParticleSpawnDesc& desc) {
             desc.velocity.z + desc.velocityJitter.z * NextSigned01(),
         },
         .acceleration = desc.acceleration,
-        .drag = std::max(desc.drag, 0.0f),
+        .drag = std::isfinite(desc.drag) ? std::max(desc.drag, 0.0f) : 0.0f,
         .age = 0.0f,
         .lifetime = lifetime,
         .startSize = std::max(desc.startSize + sizeOffset, 0.001f),
@@ -99,29 +95,90 @@ void ParticleSystem::Clear() noexcept {
     renderData_.clear();
 }
 
-std::size_t ParticleSystem::AddEmitter(const ParticleEmitter& emitter) {
-    emitters_.push_back(emitter);
-    return emitters_.size() - 1;
+ParticleEmitterHandle ParticleSystem::AddEmitter(const ParticleEmitter& emitter) {
+    if (!freeEmitterSlots_.empty()) {
+        const std::uint32_t idx = freeEmitterSlots_.back();
+        freeEmitterSlots_.pop_back();
+        EmitterSlot& slot = emitters_[idx];
+        if (slot.generation == 0) {
+            slot.generation = 1;
+        }
+        slot.emitter = emitter;
+        slot.occupied = true;
+        return ParticleEmitterHandle{idx, slot.generation};
+    }
+
+    const std::uint32_t idx = static_cast<std::uint32_t>(emitters_.size());
+    emitters_.push_back(EmitterSlot{
+        .emitter = emitter,
+        .generation = 1u,
+        .occupied = true,
+    });
+    return ParticleEmitterHandle{idx, 1u};
 }
 
-void ParticleSystem::RemoveEmitter(std::size_t index) {
-    if (index >= emitters_.size()) {
-        throw std::out_of_range("ParticleEmitter index out of range");
+void ParticleSystem::RemoveEmitter(ParticleEmitterHandle handle) noexcept {
+    if (!handle.IsValid() || handle.index >= emitters_.size()) {
+        return;
     }
-    emitters_.erase(emitters_.begin() + static_cast<std::ptrdiff_t>(index));
+    EmitterSlot& slot = emitters_[handle.index];
+    if (!slot.occupied || slot.generation != handle.generation) {
+        return;
+    }
+    slot.occupied = false;
+    slot.emitter = {};
+    ++slot.generation;
+    if (slot.generation == 0) {
+        slot.generation = 1;
+    }
+    freeEmitterSlots_.push_back(handle.index);
 }
 
 void ParticleSystem::ClearEmitters() noexcept {
-    emitters_.clear();
+    freeEmitterSlots_.clear();
+    freeEmitterSlots_.reserve(emitters_.size());
+    for (std::size_t i = 0; i < emitters_.size(); ++i) {
+        EmitterSlot& slot = emitters_[i];
+        slot.occupied = false;
+        slot.emitter = {};
+        ++slot.generation;
+        if (slot.generation == 0) {
+            slot.generation = 1;
+        }
+        freeEmitterSlots_.push_back(static_cast<std::uint32_t>(i));
+    }
+}
+
+ParticleEmitter* ParticleSystem::Emitter(ParticleEmitterHandle handle) noexcept {
+    if (!handle.IsValid() || handle.index >= emitters_.size()) {
+        return nullptr;
+    }
+    EmitterSlot& slot = emitters_[handle.index];
+    return (slot.occupied && slot.generation == handle.generation) ? &slot.emitter : nullptr;
+}
+
+const ParticleEmitter* ParticleSystem::Emitter(ParticleEmitterHandle handle) const noexcept {
+    if (!handle.IsValid() || handle.index >= emitters_.size()) {
+        return nullptr;
+    }
+    const EmitterSlot& slot = emitters_[handle.index];
+    return (slot.occupied && slot.generation == handle.generation) ? &slot.emitter : nullptr;
 }
 
 void ParticleSystem::Update(float deltaTime) {
-    const float dt = std::clamp(deltaTime, 0.0f, 0.1f);
+    const float dt = (std::isfinite(deltaTime) && deltaTime > 0.0f) ? std::min(deltaTime, 0.1f) : 0.0f;
 
     if (dt > 0.0f) {
-        for (ParticleEmitter& emitter : emitters_) {
-            if (!emitter.enabled || emitter.rate <= 0.0f) {
+        for (EmitterSlot& slot : emitters_) {
+            if (!slot.occupied) {
                 continue;
+            }
+            ParticleEmitter& emitter = slot.emitter;
+            if (!emitter.enabled || !std::isfinite(emitter.rate) || emitter.rate <= 0.0f) {
+                continue;
+            }
+            if (!std::isfinite(emitter.accumulator)) {
+                emitter.accumulator = 0.0f;
             }
             emitter.accumulator += emitter.rate * dt;
             while (emitter.accumulator >= 1.0f) {
@@ -135,6 +192,7 @@ void ParticleSystem::Update(float deltaTime) {
         }
     }
 
+    renderData_.clear();
     std::size_t i = 0;
     while (i < particles_.size()) {
         Particle& p = particles_[i];
@@ -148,19 +206,14 @@ void ParticleSystem::Update(float deltaTime) {
         if (dt > 0.0f) {
             p.velocity += p.acceleration * dt;
             if (p.drag > 0.0f) {
-                p.velocity = p.velocity * std::max(0.0f, 1.0f - p.drag * dt);
+                p.velocity = p.velocity * std::exp(-p.drag * dt);
             }
             p.position += p.velocity * dt;
             p.rotation += p.angularVelocity * dt;
         }
-        ++i;
-    }
 
-    renderData_.resize(particles_.size());
-    for (std::size_t idx = 0; idx < particles_.size(); ++idx) {
-        const Particle& p = particles_[idx];
         const float t = std::clamp(p.age / p.lifetime, 0.0f, 1.0f);
-        renderData_[idx] = ParticleRenderData{
+        renderData_.push_back(ParticleRenderData{
             .position = p.position,
             .size = Lerp(p.startSize, p.endSize, t),
             .velocity = p.velocity,
@@ -174,7 +227,8 @@ void ParticleSystem::Update(float deltaTime) {
             .shape = p.shape,
             .flipbookCols = p.flipbookCols,
             .flipbookRows = p.flipbookRows,
-        };
+        });
+        ++i;
     }
 }
 

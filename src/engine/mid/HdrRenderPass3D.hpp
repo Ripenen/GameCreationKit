@@ -22,7 +22,6 @@ struct HdrPassContext {
     Mat4 viewmodelViewProj{};
     const GlobalLight* light = nullptr;
     const AtmosphereSettings* atmosphere = nullptr;
-    bool celEnabled = false;
     bool hasViewmodel = false;
 };
 

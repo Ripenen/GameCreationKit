@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <string_view>
 
 namespace gck {
 
@@ -97,9 +98,6 @@ struct GraphicsSettings {
     LodQuality lodQuality = LodQuality::High;
     bool ssaoEnabled = true;
     bool bloomEnabled = true;
-    bool celEnabled = true;
-    bool outlineEnabled = true;
-    bool hatchingEnabled = true;
     float masterVolume = 1.0f;
     bool audioMuted = false;
 
@@ -111,5 +109,16 @@ struct GraphicsSettings {
 [[nodiscard]] GCK_ENGINE_API std::filesystem::path DefaultSettingsPath();
 GCK_ENGINE_API bool LoadGraphicsSettings(GraphicsSettings& settings, const std::filesystem::path& path = {});
 GCK_ENGINE_API bool SaveGraphicsSettings(const GraphicsSettings& settings, const std::filesystem::path& path = {});
+
+[[nodiscard]] GCK_ENGINE_API const char* GraphicsPresetToString(GraphicsPreset preset) noexcept;
+[[nodiscard]] GCK_ENGINE_API const char* MsaaModeToString(MsaaMode mode) noexcept;
+[[nodiscard]] GCK_ENGINE_API const char* PostAaModeToString(PostAaMode mode) noexcept;
+[[nodiscard]] GCK_ENGINE_API const char* ShadowQualityToString(ShadowQuality quality) noexcept;
+[[nodiscard]] GCK_ENGINE_API const char* LodQualityToString(LodQuality quality) noexcept;
+[[nodiscard]] GCK_ENGINE_API bool TryParseGraphicsPreset(std::string_view text, GraphicsPreset& out) noexcept;
+[[nodiscard]] GCK_ENGINE_API bool TryParseMsaaMode(std::string_view text, MsaaMode& out) noexcept;
+[[nodiscard]] GCK_ENGINE_API bool TryParsePostAaMode(std::string_view text, PostAaMode& out) noexcept;
+[[nodiscard]] GCK_ENGINE_API bool TryParseShadowQuality(std::string_view text, ShadowQuality& out) noexcept;
+[[nodiscard]] GCK_ENGINE_API bool TryParseLodQuality(std::string_view text, LodQuality& out) noexcept;
 
 } // namespace gck

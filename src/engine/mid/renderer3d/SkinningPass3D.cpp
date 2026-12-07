@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
-#include <numeric>
 #include <stdexcept>
 
 namespace gck::detail3d {
@@ -24,7 +23,7 @@ static_assert(sizeof(SkinDispatchConstants) == 24, "SkinDispatchConstants must m
 
 } // namespace
 
-SkinningPass3D::SkinningPass3D(GpuContext& gpu) : gpu_(gpu) {
+SkinningPass3D::SkinningPass3D(GpuContext& gpu, nri::DescriptorPool* sharedPool) : gpu_(gpu) {
     const auto& core = gpu_.Core();
 
     const nri::DescriptorRangeDesc ranges[] = {
@@ -49,47 +48,31 @@ SkinningPass3D::SkinningPass3D(GpuContext& gpu) : gpu_(gpu) {
         .shader = {nri::StageBits::COMPUTE_SHADER, SkinningCS, sizeof(SkinningCS)},
     }, pipeline_.Out(core)), "Create compute skinning pipeline");
 
-    const nri::DescriptorPoolDesc poolDesc{
-        .descriptorSetMaxNum = GpuContext::FramesInFlight,
-        .structuredBufferMaxNum = GpuContext::FramesInFlight * 3,
-        .storageStructuredBufferMaxNum = GpuContext::FramesInFlight,
-    };
-    CheckNri(core.CreateDescriptorPool(gpu_.Device(), poolDesc, pool_.Out(core)),
-        "Create compute skinning descriptor pool");
-    CheckNri(core.AllocateDescriptorSets(*pool_, *layout_, 0, sets_.data(), GpuContext::FramesInFlight, 0),
+    CheckNri(core.AllocateDescriptorSets(*sharedPool, *layout_, 0, sets_.data(), GpuContext::FramesInFlight, 0),
         "Allocate compute skinning descriptor sets");
 
     dispatches_.reserve(32);
     boneUploads_.reserve(16);
-}
-
-SkinningPass3D::~SkinningPass3D() {
-    if (boneMapped_ && boneBuffer_) {
-        gpu_.Core().UnmapBuffer(*boneBuffer_);
-        boneMapped_ = nullptr;
-    }
+    boneLookup_.reserve(32);
 }
 
 void SkinningPass3D::ResetFrame() noexcept {
     dispatches_.clear();
     boneUploads_.clear();
+    boneLookup_.clear();
     totalOutputVertices_ = 0;
     totalBoneCount_ = 0;
 }
 
 std::uint32_t SkinningPass3D::QueueSkinning(const GpuMesh& mesh, const Mat4* skinMatrices,
     std::uint32_t jointCount) {
+    const BonePaletteKey key{skinMatrices, jointCount};
     std::uint32_t boneOffset = 0;
-    bool found = false;
-    for (const BoneUploadEntry& existing : boneUploads_) {
-        if (existing.srcMatrices == skinMatrices && existing.jointCount == jointCount) {
-            boneOffset = existing.boneOffset;
-            found = true;
-            break;
-        }
-    }
-    if (!found) {
+    if (const auto it = boneLookup_.find(key); it != boneLookup_.end()) {
+        boneOffset = it->second;
+    } else {
         boneOffset = totalBoneCount_;
+        boneLookup_.emplace(key, boneOffset);
         boneUploads_.push_back({skinMatrices, jointCount, boneOffset});
         totalBoneCount_ += jointCount;
     }
@@ -108,76 +91,14 @@ std::uint32_t SkinningPass3D::QueueSkinning(const GpuMesh& mesh, const Mat4* ski
 }
 
 void SkinningPass3D::EnsureBoneCapacity(std::uint32_t requiredBones) {
-    if (requiredBones <= boneCapacity_) {
-        return;
+    if (boneRing_.EnsureCapacity(gpu_, requiredBones, 256, "Create compute skinning bone buffer")) {
+        descriptorsDirty_.fill(true);
     }
-    if (boneBuffer_) {
-        gpu_.WaitIdle();
-    }
-
-    std::uint32_t newCapacity = boneCapacity_ ? boneCapacity_ : 256;
-    while (newCapacity < requiredBones) {
-        if (newCapacity > std::numeric_limits<std::uint32_t>::max() / 2) {
-            newCapacity = requiredBones;
-            break;
-        }
-        newCapacity *= 2;
-    }
-
-    const auto& core = gpu_.Core();
-    const std::uint64_t srvAlign = std::max<std::uint64_t>(
-        1, core.GetDeviceDesc(gpu_.Device()).memoryAlignment.bufferShaderResourceOffset);
-    const std::uint64_t frameAlign = std::lcm<std::uint64_t>(sizeof(Mat4), srvAlign);
-    const std::uint64_t newFrameStride = AlignUp(static_cast<std::uint64_t>(newCapacity) * sizeof(Mat4), frameAlign);
-    const std::uint64_t totalBytes = newFrameStride * GpuContext::FramesInFlight;
-
-    NriBuffer newBuffer;
-    CheckNri(core.CreateCommittedBuffer(gpu_.Device(), nri::MemoryLocation::HOST_UPLOAD, 0.0f,
-        {
-            .size = totalBytes,
-            .structureStride = sizeof(Mat4),
-            .usage = nri::BufferUsageBits::SHADER_RESOURCE,
-        }, newBuffer.Out(core)), "Create compute skinning bone buffer");
-
-    auto* newMapped = static_cast<std::uint8_t*>(core.MapBuffer(*newBuffer, 0, totalBytes));
-    if (!newMapped) {
-        throw std::runtime_error("Could not persistently map compute skinning bone buffer");
-    }
-
-    std::array<NriDescriptor, GpuContext::FramesInFlight> newViews{};
-    try {
-        for (std::uint32_t i = 0; i < GpuContext::FramesInFlight; ++i) {
-            CheckNri(core.CreateBufferView({
-                .buffer = newBuffer.Get(),
-                .type = nri::BufferView::STRUCTURED_BUFFER,
-                .offset = newFrameStride * i,
-                .size = static_cast<std::uint64_t>(newCapacity) * sizeof(Mat4),
-                .structureStride = sizeof(Mat4),
-            }, newViews[i].Out(core)), "Create compute skinning bone buffer view");
-        }
-    } catch (...) {
-        core.UnmapBuffer(*newBuffer);
-        throw;
-    }
-
-    if (boneMapped_ && boneBuffer_) {
-        core.UnmapBuffer(*boneBuffer_);
-        boneMapped_ = nullptr;
-    }
-    boneViews_ = std::move(newViews);
-    boneBuffer_ = std::move(newBuffer);
-    boneMapped_ = newMapped;
-    boneCapacity_ = newCapacity;
-    boneFrameStride_ = newFrameStride;
-    descriptorsDirty_.fill(true);
 }
 
 void SkinningPass3D::EnsureOutputVertexCapacity(std::uint32_t frameSlot, std::uint32_t requiredVertices) {
     if (requiredVertices <= outputVertexCapacity_[frameSlot]) {
         return;
-    }
-    if (outputVertexBuffers_[frameSlot]) {
-        gpu_.WaitIdle();
     }
 
     std::uint32_t newCapacity = outputVertexCapacity_[frameSlot] ? outputVertexCapacity_[frameSlot] : 4096;
@@ -208,6 +129,13 @@ void SkinningPass3D::EnsureOutputVertexCapacity(std::uint32_t frameSlot, std::ui
         .structureStride = sizeof(Vertex3D),
     }, newUav.Out(core)), "Create compute skinning output vertex UAV");
 
+    if (outputVertexUavs_[frameSlot]) {
+        gpu_.DeferRelease(std::move(outputVertexUavs_[frameSlot]));
+    }
+    if (outputVertexBuffers_[frameSlot]) {
+        gpu_.DeferRelease(std::move(outputVertexBuffers_[frameSlot]));
+    }
+
     outputVertexUavs_[frameSlot] = std::move(newUav);
     outputVertexBuffers_[frameSlot] = std::move(newBuffer);
     outputVertexCapacity_[frameSlot] = newCapacity;
@@ -224,7 +152,7 @@ void SkinningPass3D::UploadAndDispatch(nri::CommandBuffer& commands, std::uint32
     EnsureBoneCapacity(totalBoneCount_);
     EnsureOutputVertexCapacity(frameSlot, totalOutputVertices_);
 
-    auto* dstBones = reinterpret_cast<Mat4*>(boneMapped_ + boneFrameStride_ * frameSlot);
+    Mat4* dstBones = boneRing_.FramePtr(frameSlot);
     for (const BoneUploadEntry& upload : boneUploads_) {
         std::memcpy(dstBones + upload.boneOffset, upload.srcMatrices,
             static_cast<std::size_t>(upload.jointCount) * sizeof(Mat4));
@@ -236,7 +164,7 @@ void SkinningPass3D::UploadAndDispatch(nri::CommandBuffer& commands, std::uint32
         const nri::Descriptor* srvs[3] = {
             resources.VertexBufferSrv(),
             resources.SkinWeightBufferSrv(),
-            boneViews_[frameSlot].Get(),
+            boneRing_.View(frameSlot),
         };
         const nri::Descriptor* uav = outputVertexUavs_[frameSlot].Get();
         const nri::UpdateDescriptorRangeDesc updates[] = {
@@ -258,7 +186,6 @@ void SkinningPass3D::UploadAndDispatch(nri::CommandBuffer& commands, std::uint32
     };
     core.CmdBarrier(commands, {.buffers = &preBarrier, .bufferNum = 1});
 
-    core.CmdSetDescriptorPool(commands, *pool_);
     core.CmdSetPipelineLayout(commands, nri::BindPoint::COMPUTE, *layout_);
     core.CmdSetPipeline(commands, *pipeline_);
     core.CmdSetDescriptorSet(commands, {

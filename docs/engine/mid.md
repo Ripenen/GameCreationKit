@@ -33,7 +33,7 @@
 
 ## `src/engine/mid/ecs/EcsSystems.cpp`
 
-**Назначение:** Реализация встроенных систем движка: синхронизация Jolt (`PhysicsSyncSystem` в `PhasePhysics`), автоматическое управление и очистка динамических препятствий Detour (`NavObstacleSystem` в `PhasePhysics` + observer `NavObstacleCleanup` по `flecs::OnRemove`), орбита солнца (`SunOrbitSystem` в `PhaseGameplay`), параллельное обновление аниматоров через `JobSystem` (`AnimatorUpdateSystem` в `PhaseAnimation`), каскадное распространение `LocalTransform` → `WorldTransform` по `flecs::ChildOf` (`TransformHierarchySystem` в `PhaseTransform`) и zero-allocation экстракция в `RenderExtractState` (`RenderExtractSystem` в `PhaseRenderExtract`).  
+**Назначение:** Реализация встроенных систем движка: синхронизация Jolt (`PhysicsSyncSystem` в `PhasePhysics`), автоматическое управление и очистка динамических препятствий Detour (`NavObstacleSystem` в `PhasePhysics` + observer `NavObstacleCleanup` по `flecs::OnRemove` с проверкой `ecs_is_fini`), орбита солнца (`SunOrbitSystem` в `PhaseGameplay`), параллельное обновление аниматоров через `JobSystem` (`AnimatorUpdateSystem` в `PhaseAnimation`), каскадное распространение `LocalTransform` → `WorldTransform` по `flecs::ChildOf` (`TransformHierarchySystem` в `PhaseTransform`) и zero-allocation экстракция в `RenderExtractState` (`RenderExtractSystem` в `PhaseRenderExtract`).  
 **Пространство имён:** `gck::ecs`  
 **Ключевые внутренние сущности:** `AnimatorScratchState` (переиспользуемый буфер указателей `Animator*` без аллокаций в кадре), `(anon) void ExtractObjectList(const WorldTransform&, const MeshRenderer&, const SkinnedMeshComponent*, std::vector<Object3D>&)`.
 
@@ -189,8 +189,9 @@
 - `(anon) ozz::math::Float4x4 ToOzzFloat4x4(const Mat4& m) noexcept` / `Mat4 FromOzzFloat4x4(const ozz::math::Float4x4& m) noexcept` — конвертация SIMD-матриц `4x4`.
 - `(anon) ozz::math::SimdFloat4 ToOzzSimdVector(Vec3 v, float w = 0.0f) noexcept` — загрузка `Vec3` в `SimdFloat4`.
 - `(anon) void ApplyJointRotationCorrectionInSoa(ozz::span<ozz::math::SoaTransform> locals, int jointIndex, const ozz::math::SimdQuaternion& correction) noexcept` — применяет IK-коррекцию кватерниона к конкретной кости внутри SoA-упаковки `ozz` (4 кости на блок).
-- `(anon) void CollectEventsInInterval(std::span<const AnimationEvent> events, float startTime, float endTime, std::uint32_t layerIndex, std::vector<FiredAnimationEvent>& outEvents)` и `EmitBoundaryEndEvent(...)` — выборка событий анимации на полуинтервале `[startTime, endTime)` и на границе длительности клипа.
-- `(anon) LayerSlot`, `ActiveAimIk`, `ActiveTwoBoneIk`, а также `SkeletonAsset::Impl`, `AnimationClipAsset::Impl`, `AnimationMask::Impl`, `Animator::Impl` (включая метод `Animator::Impl::RebuildSkinAndBounds()`, буфер снимка перетекания `fadeSnapshotLocals` и буферы `baseLocalFromParent`/`baseModelScale`/`drivenIndexMap`) — PIMPL-состояние с предвыделенными буферами для zero-allocation `Update()`, `CrossFadeFromCurrentPose()` и `ApplyExternalJointPoses()`.
+- `(anon) bool PrepareLayerClip(const ozz::animation::Skeleton* skel, LayerSlot& slot, const std::shared_ptr<AnimationClipAsset>& clip) noexcept` и `bool HasModifiedAncestor(...) noexcept` — валидация числа треков при назначении клипа (исключающая аллокации контекста внутри `Update()`) и батчинг пересчёта `LocalToModelJob` для независимых цепочек Two-Bone IK.
+- `(anon) void CollectEventsInInterval(std::span<const AnimationEvent> events, float startTime, float endTime, bool inclusiveEnd, std::uint32_t layerIndex, std::vector<FiredAnimationEvent>& outEvents)` и `void CollectEventsInReverseInterval(...)` — выборка событий при прямом и обратном воспроизведении с поддержкой множественных циклов без дублирования на границе `duration`.
+- `(anon) LayerSlot`, `ActiveAimIk`, `ActiveTwoBoneIk`, а также `SkeletonAsset::Impl`, `AnimationClipAsset::Impl`, `AnimationMask::Impl`, `Animator::Impl` (включая метод `Animator::Impl::RebuildSkinAndBounds()`, буфер `fadeSnapshotLocals`, предварительно выделенный `ikDirtyJoints` и буферы `baseLocalFromParent`/`baseModelScale`/`drivenIndexMap`) — PIMPL-состояние для zero-allocation `Update()` (включая `batchSize = 1` в `UpdateAnimatorsParallel`), `CrossFadeFromCurrentPose()` и `ApplyExternalJointPoses()`.
 
 ---
 
@@ -220,7 +221,7 @@
 
 ### Ключевые внутренние функции и вспомогательные сущности
 
-- `AsyncLoader::Impl` — хранит `waves` (с атомарным счётчиком `remaining`), `mainSteps`, тривиальный 16-байтный `WorkerDispatch` для `JobSystem::MakeJob`, а также `SubmitWaveLocked`, `ExecuteWorkerStep`, `RecordWorkerFailure` и `FinalizeStoppedLocked`.
+- `AsyncLoader::Impl` — хранит `waves` (с атомарным счётчиком `remaining`), `mainSteps`, тривиальный 16-байтный `WorkerDispatch` для `JobSystem::MakeJob`, а также `SubmitWaveLocked` (выносит `SubmitBatchRaw` за пределы мьютекса), `ExecuteWorkerStep`, `RecordWorkerFailure` и `FinalizeStoppedLocked`; перемещающее присваивание корректно отменяет активные задачи до замены `impl_`.
 
 ---
 
@@ -272,7 +273,14 @@
 - `(anon) struct ScopedDecoder` — RAII-обёртка над `ma_decoder`.
 - `(anon) struct ClipSlot` и `struct VoiceSlot` — слоты кэша клипов (с `volumeKey` и `baseVolume`) и пула голосов (`ma_sound`, `ma_audio_buffer_ref`, `CustomStreamDataSource`, `requestedVolume`).
 - `(anon) struct CustomStreamDataSource` и функции vtable `kCustomStreamVtable`: `CustomStreamOnRead`, `CustomStreamOnSeek`, `CustomStreamOnGetDataFormat`, `CustomStreamOnGetCursor`, `CustomStreamOnGetLength`, `CustomStreamOnSetLooping` — адаптер `ma_data_source_base`, использующий атомарный битовый счётчик `state` (`kCustomStreamStoppingBit`) для безопасного освобождения колбэка без гонок с аудиопотоком.
-- `struct Audio::Impl` — хранит `ma_engine`, `ma_sound_group` подшин, `clipCache`, `clipBaseVolumes`, пул `voices`; ключевые методы: `Shutdown()`, `ResolveTargetGroup(AudioBus)`, `ApplyBusGain(AudioBus)`, `LookupClipBaseVolume(...)`, `ApplyClipVolumeToActiveVoices(...)`, `ReleaseVoiceSlot(VoiceSlot&)`, `IsSlotFinished(const VoiceSlot&)`, `ReclaimFinishedUnmanagedVoices()`, `AcquireVoiceSlot()`, `ResolveClip(AudioClipHandle)`, `ResolveVoice(AudioVoiceHandle)`, `ConfigureSpatial(ma_sound&, const AudioPlayDesc&)`, `StartVoice(...)`, `StartCustomStream(...)`.
+- `struct Audio::Impl` — хранит `ma_engine`, `ma_sound_group` (`masterGroup` и подшины, маршрутизирующие громкость `Master` через `masterGroup` перед `masterLimiter`), `clipCache`, `clipBaseVolumes`, пул `voices` (инициализируемый внутри `try/catch` конструктора) с резервированием `clipCache`/`freeClipSlots`; ключевые методы: `Shutdown()`, `ResolveTargetGroup(AudioBus)`, `ApplyBusGain(AudioBus)`, `LookupClipBaseVolume(...)`, `ApplyClipVolumeToActiveVoices(...)`, `ReleaseVoiceSlot(VoiceSlot&)`, `IsSlotFinished(const VoiceSlot&)`, `ReclaimFinishedUnmanagedVoices()`, `AcquireVoiceSlot()`, `ResolveClip(AudioClipHandle)`, `ResolveVoice(AudioVoiceHandle)`, `ConfigureSpatial(ma_sound&, const AudioPlayDesc&)`, `StartVoice(...)`, `StartCustomStream(...)`.
+
+---
+
+## `src/engine/mid/MiniaudioImpl.cpp`
+
+**Назначение:** Выделенная единица трансляции, определяющая `MINIAUDIO_IMPLEMENTATION` (`#define MA_NO_ENCODING`) для изоляции тяжёлой реализации `miniaudio.h` от `Audio.cpp`.  
+**Пространство имён:** глобальное (`miniaudio` C-API)
 
 ---
 
@@ -321,8 +329,8 @@
 
 ### Реализуемые сущности и ключевые внутренние функции
 
-- Реализует конструктор и методы `CharacterController` (`Teleport`, `HorizontalSpeed`, `UpdateInput`, `FixedUpdate`, `SyncCamera`).
-- `(anon) Vec3 MoveTowardsXZ(Vec3 current, Vec3 target, float maxDelta) noexcept` — линейно сдвигает горизонтальные компоненты `(x, z)` вектора `current` к `target` с ограничением максимального шага `maxDelta`, не изменяя `y`.
+- Реализует конструктор и методы `CharacterController` (`Teleport` — предварительно переводит позу в стоячую до телепортации, `HorizontalSpeed`, `UpdateInput`, `FixedUpdate`, `SyncCamera`), используя `Math3D::MoveTowardsXZ` и `std::numbers::pi_v<float>`.
+- `(anon) float WrapAnglePi(float radians) noexcept` — нормализует угол в диапазон `[-π, π)`.
 
 ---
 
@@ -349,19 +357,20 @@
 
 ### Реализуемые сущности и ключевые внутренние функции
 
-- Реализует `BakeAssetFont` и `BakeAssetFontSizes` (читает TTF через `ReadAssetBytesOrThrow` с поддержкой `assets/` и `assets.gpack`).
+- Реализует `BakeAssetFont` и `BakeAssetFontSizes` (читает TTF через `ReadAssetBytesOrThrow` и проверяет SFNT/TTC заголовки и границы таблиц перед вызовом `stbtt_InitFont`).
+- `(anon) std::uint16_t ReadBe16(...) noexcept`, `std::uint32_t ReadBe32(...) noexcept`, `bool ValidateTtfBufferBounds(std::span<const std::uint8_t> bytes, int fontOffset) noexcept` — проверка целостности SFNT/TTC-заголовков и всех смещений/длин таблиц в памяти.
 - `(anon) std::vector<std::uint8_t> DownsampleR8Box2x2(const std::vector<std::uint8_t>& src, std::uint16_t srcW, std::uint16_t srcH)` — строит следующий мип-уровень R8-атласа усреднением блоков `2x2`.
-- `(anon) BakedFontAtlas BakeFontFromMemory(const std::vector<std::uint8_t>& ttfBytes, const stbtt_fontinfo& fontInfo, std::string_view resourceName, float pixelHeight)` — подбирает размер атласа (`512`/`1024`/`2048`), упаковывает диапазоны символов, генерирует мип-уровни и заполняет `FontGlyphTable`.
+- `(anon) BakedFontAtlas BakeFontFromMemory(const std::vector<std::uint8_t>& ttfBytes, const stbtt_fontinfo& fontInfo, std::string_view resourceName, float pixelHeight)` — проверяет конечность/положительность `pixelHeight`, подбирает размер атласа (`512`/`1024`/`2048`), упаковывает диапазоны символов, генерирует мип-уровни и заполняет `FontGlyphTable`.
 
 ---
 
 ## `src/engine/mid/GraphicsSettings.hpp`
 
-**Назначение:** Настройки графики/стилизации/звука времени выполнения, пресеты качества и сохранение/загрузка `settings.ini`.  
+**Назначение:** Настройки графики и звука времени выполнения, пресеты качества, парсеры/форматтеры перечислений и сохранение/загрузка `settings.ini`.  
 **Пространство имён:** `gck`  
 **Ключевые типы / макросы:**
 - Перечисления: `GraphicsPreset` (`Low`, `Medium`, `High`, `Ultra`, `Custom`), `MsaaMode` (`Off=1`, `X2=2`, `X4=4`, `X8=8`), `ShadowQuality` (`Off`, `Low`, `Medium`, `High`), `LodQuality` (`Low`, `Medium`, `High`, `Ultra`).
-- `GraphicsSettings` — структура всех графических и аудио-настроек (разрешение, `renderScale`, MSAA, `PostAaMode`, тени, LOD, SSAO, Bloom, cel/outline/hatching, громкость).
+- `GraphicsSettings` — структура всех графических и аудио-настроек (разрешение, `renderScale`, MSAA, `PostAaMode`, тени, LOD, SSAO, Bloom, громкость).
 
 ### Inline-хелперы и функции
 
@@ -373,21 +382,21 @@
 - `[[nodiscard]] GCK_ENGINE_API static GraphicsSettings GraphicsSettings::FromPreset(GraphicsPreset preset, const GraphicsSettings& base = {}) noexcept` — применяет параметры выбранного пресета поверх `base`.
 - `[[nodiscard]] GCK_ENGINE_API GraphicsPreset DetectGraphicsPreset(const GraphicsSettings& settings) noexcept` — определяет, какому пресету соответствуют текущие настройки (или `Custom`).
 - `[[nodiscard]] GCK_ENGINE_API std::filesystem::path DefaultSettingsPath()` — возвращает путь `<exe_dir>/settings.ini` (с фолбэком на текущий каталог).
-- `GCK_ENGINE_API bool LoadGraphicsSettings(GraphicsSettings& settings, const std::filesystem::path& path = {})` — парсит `settings.ini` с валидацией и пересчитывает `preset`.
-- `GCK_ENGINE_API bool SaveGraphicsSettings(const GraphicsSettings& settings, const std::filesystem::path& path = {})` — записывает настройки в INI-файл по секциям `[Display]`, `[Graphics]`, `[Style]`, `[Audio]`.
+- `GCK_ENGINE_API bool LoadGraphicsSettings(GraphicsSettings& settings, const std::filesystem::path& path = {})` — парсит `settings.ini` (в локаль-независимом виде) с проверкой конечности и пересчитывает `preset`.
+- `GCK_ENGINE_API bool SaveGraphicsSettings(const GraphicsSettings& settings, const std::filesystem::path& path = {})` — записывает настройки в INI-файл по секциям `[Display]`, `[Graphics]`, `[Audio]`.
+- `GraphicsPresetToString`, `MsaaModeToString`, `PostAaModeToString`, `ShadowQualityToString`, `LodQualityToString` и `TryParseGraphicsPreset`, `TryParseMsaaMode`, `TryParsePostAaMode`, `TryParseShadowQuality`, `TryParseLodQuality` — общие `GCK_ENGINE_API` форматтеры и парсеры перечислений (используются в INI-сериализации и `McpServer`).
 
 ---
 
 ## `src/engine/mid/GraphicsSettings.cpp`
 
-**Назначение:** Реализация пресетов, автоопределения пресета и INI-сериализации из `GraphicsSettings.hpp`.  
+**Назначение:** Реализация пресетов, автоопределения пресета, строковых конвертеров перечислений и локаль-независимой INI-сериализации из `GraphicsSettings.hpp`.  
 **Пространство имён:** `gck`
 
 ### Ключевые внутренние функции
 
 - `(anon) std::string_view Trim(std::string_view s) noexcept` и `bool EqualsIgnoreCase(std::string_view a, std::string_view b) noexcept` — разбор строк INI.
-- `(anon) bool ParseBool(std::string_view value, bool& out) noexcept`, `ParseUint(...)`, `ParseFloat(...)` — безопасный парсинг значений через `std::from_chars` без исключений и аллокаций.
-- `(anon) const char* PresetName(GraphicsPreset)`, `MsaaName(MsaaMode)`, `PostAaName(PostAaMode)`, `ShadowQualityName(ShadowQuality)`, `LodQualityName(LodQuality)` — строковые представления перечислений при сохранении `settings.ini`.
+- `(anon) bool ParseBool(std::string_view value, bool& out) noexcept`, `ParseUint(...)`, `ParseFloat(...)` — безопасный парсинг значений через `std::from_chars` с проверкой `std::isfinite` и без аллокаций.
 
 ---
 
@@ -396,7 +405,7 @@
 **Назначение:** Расширяемый интерфейс игровых MSAA HDR рендер-проходов, подключаемых в `SceneRenderer3D` (`AddHdrPass`/`RemoveHdrPass`).  
 **Пространство имён:** `gck`  
 **Ключевые типы / макросы:**
-- `HdrPassContext` — контекст кадра (`frameSlot`, `viewport`, `camera`, `view`, `proj`, `viewProj`, `viewmodelProj`, `viewmodelViewProj`, `light`, `atmosphere`, `celEnabled`, `hasViewmodel`).
+- `HdrPassContext` — контекст кадра (`frameSlot`, `viewport`, `camera`, `view`, `proj`, `viewProj`, `viewmodelProj`, `viewmodelViewProj`, `light`, `atmosphere`, `hasViewmodel`).
 - `IHdrRenderPass3D` — абстрактный интерфейс с методами `OnMsaaChanged(std::uint8_t)`, `PrepareFrame(const HdrPassContext&)`, `DrawHdr(nri::CommandBuffer&, const HdrPassContext&)`, `DrawViewmodelHdr(nri::CommandBuffer&, const HdrPassContext&)` (опциональный коллбэк для viewmodel-слоя).
 
 ---
@@ -443,7 +452,7 @@
 **Пространство имён:** `gck`  
 **Ключевые типы / макросы:**
 - `McpCameraCommand` (`Mode::Keep/Free/Player/Vehicle`, опциональные `position`, `yawRadians`, `pitchRadians`, `lookAt`, `fovYRadians`).
-- `McpSettingsCommand` — опциональные переопределения `preset`, `msaa`, `postAa`, `shadows`, `lodQuality`, `renderScale`, эффектов, `wireframe`, `debugView`, `showPerfWindow`, `cursorLocked` и флага `saveToDisk`.
+- `McpSettingsCommand` — опциональные переопределения `preset`, `msaa`, `postAa`, `shadows`, `lodQuality`, `renderScale`, `ssaoEnabled`, `bloomEnabled`, `wireframe`, `debugView`, `showPerfWindow`, `cursorLocked` и флага `saveToDisk`.
 - `McpSunCommand` — опциональные `angleRadians` и `orbitEnabled`.
 - `McpGameState` — полный снимок состояния игры: `PerfSnapshot`, статистика min/max/p99, `RenderStats3D`, размеры окна/рендера, `GraphicsSettings`, камера, игрок, транспорт и солнце.
 
@@ -472,8 +481,9 @@
 ### Ключевые внутренние функции и вспомогательные сущности
 
 - `struct McpServer::Impl` — хранит синхронизацию с главным потоком; методы:
-  - `void RunOnMainThread(std::stop_token stop, std::function<void(EngineContextView, IGame&)> fn)` — синхронно выполняет задачу на главном потоке с перебросом исключений.
-  - `void WaitFrames(std::stop_token stop, std::uint32_t count)` — детерминированно ждёт завершения `count` кадров.
+  - `void RunOnMainThread(std::stop_token stop, std::function<void(EngineContextView, IGame&)> fn)` — синхронно выполняет задачу на главном потоке с ограниченным ожиданием (и `WM_NULL` при зависании цикла сообщений) и перебросом исключений.
+  - `void WaitFrames(std::stop_token stop, std::uint32_t count)` — детерминированно ждёт завершения `count` кадров с ограниченным таймаутом.
+  - Декомпозированные обработчики инструментов (`HandleToolCall` → `HandleCaptureFrame`, `HandlePressKey`, `HandleMouseInput`, `HandleSetCamera`, `HandleSetSettings`, `HandleSetSun`) с использованием парсеров `TryParse*` из `GraphicsSettings.hpp`.
   - `nlohmann::json HandleRequest(std::string_view line, std::stop_token stop, bool& initialized)` — диспетчер JSON-RPC (`server/discover`, `initialize`, `ping`, `tools/list`, `tools/call`).
   - `void Serve(HANDLE input, HANDLE output, std::stop_token stop)` — цикл чтения построчного JSON из Win32 pipe.
 - `(anon) std::optional<UINT> ParseVirtualKey(std::string_view key) noexcept` и `void PostKeyEvent(HWND window, UINT vk, std::string_view action)` — маппинг имён клавиш и отправка `WM_KEYDOWN`/`WM_KEYUP` окну.
@@ -549,7 +559,7 @@
 
 ## `src/engine/mid/Model3D.cpp`
 
-**Назначение:** Реализация бинарного загрузчика `.gmdl` (без `cgltf`, `ufbx`, `tinyobjloader` и `ozz_animation_offline`): валидация заголовка и секций `GmdlHeader`, пакетная дедуплицированная загрузка `.gtex`, декодирование `meshopt_decodeVertexBuffer`/`meshopt_decodeIndexBuffer` (или raw), регистрация предзапечённых LOD0–LOD3 через `RegisterMeshWithLods`/`RegisterSkinnedMeshWithLods` и загрузка `.gskel`/`.ganim`.  
+**Назначение:** Реализация бинарного загрузчика `.gmdl` (без `cgltf`, `ufbx`, `tinyobjloader` и `ozz_animation_offline`): валидация заголовка и секций `GmdlHeader`, пакетная дедуплицированная загрузка `.gtex`, декодирование `meshopt_decodeVertexBuffer`/`meshopt_decodeIndexBuffer` (или raw), пакетная регистрация предзапечённых LOD0–LOD3 через `RegisterMeshesWithLods`, массовая выгрузка в `Unload()` через `UnregisterMeshes`/`UnloadTextures` и загрузка `.gskel`/`.ganim`.  
 **Пространство имён:** `gck`
 
 ### Ключевые внутренние функции и вспомогательные сущности
@@ -567,7 +577,8 @@
 
 ### Хендлы `NavObstacleId` / `NavAgentId`
 
-- `constexpr bool IsValid() const noexcept` — проверка валидности хендла препятствия (`value != 0`) или агента (`value >= 0`).
+- `NavObstacleId` — `{ uint32_t value = 0; }`, `IsValid() const noexcept`.
+- `NavAgentId` — `{ int32_t value = Invalid; uint32_t generation = 0; }`, `IsValid() const noexcept` (`value >= 0 && generation != 0`).
 - `constexpr bool operator==(const NavObstacleId&) const noexcept = default` / `operator==(const NavAgentId&) const noexcept = default`.
 
 ### Класс `NavMeshGeometry`
@@ -603,16 +614,17 @@
 
 ## `src/engine/mid/Navigation.cpp`
 
-**Назначение:** Реализация `NavMeshGeometry` и `NavMesh` поверх `Recast`, `Detour`, `DetourTileCache` и `DetourCrowd`: пространственное распределение треугольников по тайлам при запекании, линейный арена-аллокатор тайлов без аллокаций в кадре и RVO-обход препятствий.  
+**Назначение:** Реализация `NavMeshGeometry` и `NavMesh` поверх `Recast`, `Detour`, `DetourTileCache` и `DetourCrowd`: пространственное распределение треугольников по тайлам при запекании, линейный арена-аллокатор тайлов без аллокаций в кадре, поколенческие агенты, потокобезопасный пул `dtNavMeshQuery` и O(N) RVO-обход препятствий.  
 **Пространство имён:** `gck`
 
 ### Ключевые внутренние функции и вспомогательные сущности
 
-- `(anon) struct LinearTileCacheAlloc final : dtTileCacheAlloc` — переиспользуемый линейный буфер памяти для `DetourTileCache` без аллокаций на горячем пути.
+- `(anon) struct LinearTileCacheAlloc final : dtTileCacheAlloc` — переиспользуемый линейный буфер памяти для `DetourTileCache` с UB-безопасной проверкой принадлежности указателя через `std::less<>`.
 - `(anon) struct PassthroughCompressor final : dtTileCacheCompressor` — копирующий in-memory компрессор слоёв тайлов без внешних зависимостей.
 - `(anon) struct DefaultTileCacheMeshProcess final : dtTileCacheMeshProcess` — помечает проходимые полигоны флагом `kWalkableFlag` при сборке тайлов.
 - `(anon) dtCrowdAgentParams BuildCrowdParams(const NavAgentDesc& desc) noexcept` — заполнение параметров агента `DetourCrowd` с флагами сглаживания пути и RVO-сепарации.
-- `NavMesh::Impl` — хранит RAII-обёртки `dtNavMesh`, `dtNavMeshQuery`, `dtTileCache`, `dtCrowd`, таблицу стабильных слотов агентов и pre-allocated буферы `polyScratch_`/`bestCorridor_`/`candCorridor_`/`leg1Scratch_`/`leg2Scratch_`/`straightScratch_` для `FindPath` и кратчайшего обхода в `SetAgentTarget` без аллокаций на горячем пути (в `NavMesh::Build` автоматически согласует `walkableClimb` с `agentMaxSlopeDegrees`, чтобы гладкие крутые склоны не отбрасывались воксельной квантизацией как уступы).
+- `NavMeshGeometry::AddHeightfield` добавляет `origin.y` к высотам и триангулирует по диагонали `(0,0)-(1,1)`; `NavMeshGeometry::AddMesh` проверяет границы индексов и инвертирует обход вершин при отрицательном определителе матрицы трансформации.
+- `NavMesh::Impl` — хранит RAII-обёртки `dtNavMesh`, `dtNavMeshQuery`, `dtTileCache`, `dtCrowd`, поколенческие слоты агентов (`ResolveAgent`), множество `activeObstacles`, защищённый мьютексом пул `queryPool` для потокобезопасных `FindPath`/`FindNearestPoint`, а также стек/таблицу O(N)-схлопывания петель коридора в `SetAgentTarget` без аллокаций на горячем пути (в `NavMesh::Build` проверяет 14-битный лимит тайлов и согласует `walkableClimb` с `agentMaxSlopeDegrees`).
 
 ---
 
@@ -643,33 +655,32 @@
 **Пространство имён:** `gck`  
 **Ключевые типы / макросы:**
 - `ParticleBlendMode` (`Alpha = 0`, `Additive = 1`), `ParticleShape` (`SoftDisc = 0`, `Spark = 1`, `Ring = 2`, `CloudPuff = 3`).
-- `ParticleColor` (`r`, `g`, `b`, `a`), `ParticleSpawnDesc`, `ParticleEmitter`, `ParticleRenderData`.
+- `ParticleColor` (`r`, `g`, `b`, `a`), `ParticleSpawnDesc`, `ParticleEmitter`, `ParticleEmitterHandle` (`index`, `generation`, `IsValid()`), `ParticleRenderData`.
 - `ParticleSystem` — класс управления эмиттерами и частицами.
 
 ### Класс `ParticleSystem`
 
 - `GCK_ENGINE_API explicit ParticleSystem(std::size_t maxParticles = 4096, std::uint32_t seed = 0x5EED1234u)` — предвыделяет буферы `particles_` и `renderData_` под `maxParticles` и инициализирует xorshift32-ГПСЧ.
-- `GCK_ENGINE_API void Update(float deltaTime)` — обновляет эмиттеры, интегрирует физику частиц, удаляет истёкшие через swap-and-pop и заполняет `renderData_`.
+- `GCK_ENGINE_API void Update(float deltaTime)` — проверяет конечность `deltaTime` и `rate`, обновляет эмиттеры, в одном проходе интегрирует физику (с экспоненциальным затуханием `std::exp(-drag * dt)`), удаляет истёкшие через swap-and-pop и заполняет `renderData_`.
 - `GCK_ENGINE_API void Emit(const ParticleSpawnDesc& desc)` — создаёт одну частицу со случайным разбросом из `desc` (если пул не заполнен).
 - `GCK_ENGINE_API void EmitBurst(const ParticleSpawnDesc& desc, std::uint32_t count)` — залповый выпуск до `count` частиц в пределах свободной ёмкости пула.
 - `GCK_ENGINE_API void Clear() noexcept` — удаляет все активные частицы и очищает `renderData_`.
-- `GCK_ENGINE_API std::size_t AddEmitter(const ParticleEmitter& emitter)` — добавляет эмиттер и возвращает его индекс.
-- `GCK_ENGINE_API void RemoveEmitter(std::size_t index)` — удаляет эмиттер по индексу (при выходе за границы бросает `std::out_of_range`).
-- `GCK_ENGINE_API void ClearEmitters() noexcept` — удаляет все эмиттеры.
-- `ParticleEmitter& Emitter(std::size_t index)` / `const ParticleEmitter& Emitter(std::size_t index) const` — доступ к эмиттеру с проверкой границ.
-- `std::span<ParticleEmitter> Emitters() noexcept` / `std::span<const ParticleEmitter> Emitters() const noexcept` — диапазон всех эмиттеров.
+- `GCK_ENGINE_API ParticleEmitterHandle AddEmitter(const ParticleEmitter& emitter)` — добавляет эмиттер (переиспользуя свободные слоты) и возвращает его поколенческий дескриптор.
+- `GCK_ENGINE_API void RemoveEmitter(ParticleEmitterHandle handle) noexcept` — удаляет эмиттер по поколенческому дескриптору с увеличением поколения слота.
+- `GCK_ENGINE_API void ClearEmitters() noexcept` — деактивирует все эмиттеры с инвалидацией существующих хендлов.
+- `GCK_ENGINE_API ParticleEmitter* Emitter(ParticleEmitterHandle handle) noexcept` / `GCK_ENGINE_API const ParticleEmitter* Emitter(ParticleEmitterHandle handle) const noexcept` — O(1) доступ к эмиттеру с проверкой поколения.
 - `std::size_t ActiveCount() const noexcept`, `std::size_t MaxParticles() const noexcept`, `std::span<const ParticleRenderData> RenderData() const noexcept` — счётчики и готовый буфер данных для `SceneRenderer3D`.
 
 ---
 
 ## `src/engine/mid/Particles.cpp`
 
-**Назначение:** Реализация `ParticleSystem` (xorshift32-рандомизация, интеграция скорости/drag, swap-and-pop и интерполяция `ParticleRenderData`).  
+**Назначение:** Реализация `ParticleSystem` (xorshift32-рандомизация, интеграция скорости с экспоненциальным затуханием, однопроходный swap-and-pop и интерполяция `ParticleRenderData` через `Math3D::Lerp`).  
 **Пространство имён:** `gck`
 
 ### Ключевые внутренние функции
 
-- `(anon) float Lerp(float a, float b, float t) noexcept` и `ParticleColor LerpColor(const ParticleColor& a, const ParticleColor& b, float t) noexcept` — линейная интерполяция размера и HDR-цвета частицы по нормализованному возрасту.
+- `(anon) ParticleColor LerpColor(const ParticleColor& a, const ParticleColor& b, float t) noexcept` — линейная интерполяция HDR-цвета частицы через `Math3D::Lerp`.
 - Приватные методы `ParticleSystem`: `float NextFloat01() noexcept`, `float NextSigned01() noexcept`, `float RangeFloat(float a, float b) noexcept` — быстрый xorshift32-генератор без обращений к стандартным распределениям.
 
 ---
@@ -683,7 +694,7 @@
 - `RigidBody` — расширение `Object3D` (`bodyId`, `motionType`, `colliderOffset`, `syncTransform`).
 - Описания коллайдеров и запросов: `BoxColliderDesc` (с полем `ColliderLayer layer`), `SphereColliderDesc` (с полем `ColliderLayer layer`), `HeightFieldColliderDesc`, `RaycastHit`.
 - Персонаж: `CharacterGroundState` (`OnGround`, `OnSteepGround`, `InAir`), `CharacterPhysicsDesc`, `CharacterPhysicsState`, `PhysicsCharacter`.
-- Транспорт: `VehicleDesc`, `VehicleWheelContact`, `VehicleCollisionImpact`, `VehicleTelemetry`, `PhysicsVehicle`.
+- Транспорт: `VehicleDesc` (чистая физическая модель шасси/подвески/шин без аркадных помощников), `VehicleWheelContact`, `VehicleCollisionImpact`, `VehicleTelemetry`, `PhysicsVehicle`.
 - Рэгдолл: `RagdollJointType` (`SwingTwist`, `Hinge`), `RagdollPartDesc` (поддерживает асимметричные конусы `parentTwistAxis`/`parentPlaneAxis` и шарнирные пределы `hingeMinRadians`/`hingeMaxRadians`), `RagdollDesc`, `PhysicsRagdoll`.
 - Настройки и мир: `PhysicsSettings`, `Physics`.
 
@@ -743,69 +754,81 @@
 
 ---
 
+## `src/engine/mid/PhysicsInternal.hpp`
+
+**Назначение:** Общий внутренний заголовок подсистемы физики: слои/фильтры Jolt (`ObjectLayers`, `BroadPhaseLayers`), адаптер `JoltJobSystemAdapter` (поверх `gck::JobSystem` без strict-aliasing нарушений), отслеживание `BodyId` по поколениям слотов (`DynamicBodySlot`), а также определения `Physics::Impl`, `PhysicsCharacter::Impl`, `PhysicsVehicle::Impl` и `PhysicsRagdoll::Impl`.  
+**Пространство имён:** `gck::detail_phys`, `gck`
+
+---
+
 ## `src/engine/mid/Physics.cpp`
 
-**Назначение:** Реализация `Physics`, `PhysicsCharacter`, `PhysicsVehicle` и `PhysicsRagdoll` поверх Jolt Physics v5.7.0 (общий пул задач через `JoltJobSystemAdapter`, фильтрация склонов колёс, аркадный yaw/grip assist, отслеживание столкновений, рэгдоллы и интерполяция динамических тел).  
+**Назначение:** Реализация ядра `Physics` поверх Jolt Physics v5.7.0 (`JoltRuntimeLease`, `TempAllocatorImplWithMallocFallback`, твёрдые тела с проверкой `BodyId` и повёрнутым `colliderOffset`, проверка `EPhysicsUpdateError`, контакты шасси/сфер, raycast и интерполяция активных тел без обновления спящих).  
 **Пространство имён:** `gck`
 
-### Ключевые внутренние функции и вспомогательные сущности
+---
 
-- `(anon)` слои и фильтры Jolt: `ObjectLayers::{NonMoving, Moving, Sensor, CharacterOnly, Ragdoll}`, `BroadPhaseLayerInterfaceImpl`, `ObjectVsBroadPhaseLayerFilterImpl`, `ObjectLayerPairFilterImpl`, `ExcludeSensorObjectLayerFilter`, `DefaultRaycastObjectLayerFilter`, `CharacterObjectLayerFilter` (`Sensor` принимает только `Raycast`; `CharacterOnly` твёрд для `PhysicsCharacter` и `Raycast`, но не сталкивается с динамическими телами/автомобилями; `Ragdoll` сталкивается с землёй/машинами/телами, не блокирует `PhysicsCharacter` и лучи `Raycast` и обнуляет отдачу тяжёлого транспорта).
-- `(anon) class JoltRuntimeLease` — подсчёт ссылок на глобальную инициализацию `JPH::Factory` и регистрацию типов Jolt под мьютексом.
-- `(anon)` конвертеры и математика: `ToJolt(...)`, `FromJolt(...)`, `LerpVec3(...)`, `NlerpQuat(...)`, `ToJoltMotionType(...)`, `FromJoltMotionType(...)`, `FromJoltGroundState(...)`, `BuildFeetOriginCapsule(...)`.
-- `(anon) class JoltJobSystemAdapter final : public JPH::JobSystemWithBarrier` и `CreateJoltJobSystem(gck::JobSystem* sharedJobs)` — мост заданий Jolt поверх `gck::JobSystem` с `FixedSizeFreeList` без аллокаций в куче.
-- `(anon) BodyId AddShapeBody(...)` — общая фабрика добавления `BoxShape`/`SphereShape` и привязки `RigidBody`.
-- `(anon) class CharacterContactListenerImpl final : public JPH::CharacterContactListener` — подавление паразитных импульсов при стоянии на гранях/сферах.
-- `(anon) class SlopeFilteredWheelTester final : public JPH::VehicleCollisionTesterCastSphere` — sphere-cast тестер колёс, отбрасывающий крутые стенки, лёгкие динамические объекты и слои `Ragdoll`.
-- `Physics::Impl::VehicleContactListener::OnContactAdded(...)` — фиксация сильных столкновений шасси (`impactSpeed >= 1.5f`) и безударный таран тел `ObjectLayers::Ragdoll` тяжёлыми машинами.
-- `Physics::Impl`, `PhysicsCharacter::Impl`, `PhysicsVehicle::Impl`, `PhysicsRagdoll::Impl` — содержат настройки 4-колёсного AWD-дифференциала, кривые продольного/поперечного трения, `SetCombineFriction` (ручник/дрифт), `SetPostStepCallback` (анти-переворот, гравитация в воздухе, yaw assist, ограничение пробуксовки), `JPH::RagdollSettings` (`JPH::SwingTwistConstraintSettings`, `JPH::HingeConstraintSettings`, `DisableParentChildCollisions`, `Stabilize`, `CalculateConstraintPriorities`), `SnapshotPose()` и `CapturePose()`.
+## `src/engine/mid/PhysicsCharacter.cpp`
+
+**Назначение:** Реализация виртуального контроллера персонажа `PhysicsCharacter` поверх `JPH::CharacterVirtual` (`CharacterContactListenerImpl`, обновление с учётом `CharacterPhysicsDesc::mass`, присед, телепорт и интерполяция позиции).  
+**Пространство имён:** `gck`
+
+---
+
+## `src/engine/mid/PhysicsVehicle.cpp`
+
+**Назначение:** Реализация физической 4-колёсной модели транспорта `PhysicsVehicle` поверх Jolt `WheeledVehicleController` и `SlopeFilteredWheelTester` (честная симуляция подвески, дифференциала и трения шин без аркадных оверрайдов).  
+**Пространство имён:** `gck`
+
+---
+
+## `src/engine/mid/PhysicsRagdoll.cpp`
+
+**Назначение:** Реализация сочленённых рэгдоллов `PhysicsRagdoll` поверх `JPH::Ragdoll` (`SwingTwist`/`Hinge` ограничения, стабилизация масс/инерций, импульсы и zero-allocation интерполяция поз).  
+**Пространство имён:** `gck`
 
 ---
 
 ## `src/engine/mid/SceneRenderer3D.hpp`
 
-**Назначение:** Фасад 3D-рендерера сцены: управление ресурсами (`MeshHandle`/`TextureHandle`), качеством MSAA/теней/LOD, атмосферой, SSAO, стилизацией и оркестрация всех offscreen-проходов и финальной композиции в swapchain.  
+**Назначение:** Фасад 3D-рендерера сцены: управление ресурсами (`MeshHandle`/`TextureHandle`), качеством MSAA/теней/LOD, атмосферой, SSAO и оркестрация всех offscreen-проходов (включая единый общий пул дескрипторов и отложенное освобождение) и финальной композиции в swapchain.  
 **Пространство имён:** `gck`  
 **Ключевые типы / макросы:**
-- `TextureCreateRequest3D` (`detail3d::TextureCreateRequest`), `ViewmodelRenderSettings`, `RenderStats3D`.
+- `TextureCreateRequest3D` (`detail3d::TextureCreateRequest`), `MeshUploadRequest3D` (`detail3d::MeshUploadRequest`), `ViewmodelRenderSettings`, `RenderStats3D`.
 - `#ifndef NDEBUG` `DebugViewMode` (`Final`, `ShadowMask`, `Ssao`, `Normals`, `Depth`).
 - `SceneRenderer3D` (константы: `ShadowMapSize`, `CascadeCount`, `ShadowMapCount`, `MsaaSamples`, `HdrFormat`, `BloomMipCount`, `MaxMaterialTextures`, `MaxLocalLights`).
 
 ### Класс `SceneRenderer3D`
 
 - `GCK_ENGINE_API static std::unique_ptr<SceneRenderer3D> Create(GpuContext& gpu, std::uint32_t initialObjectCapacity = 64)` — создаёт и инициализирует рендерер и все внутренние проходы.
-- `GCK_ENGINE_API ~SceneRenderer3D()` — ждёт простоя GPU (`WaitIdle`) и снимает постоянные отображения буферов.
-- `GCK_ENGINE_API MeshHandle RegisterMesh(const Mesh3DData& data, bool generateLods = false)` — регистрирует статический меш.
-- `GCK_ENGINE_API MeshHandle RegisterMeshWithLods(const Mesh3DData& baseMesh, std::span<const MeshLodLevel> extraLods, float baseMinScreenSize = 0.0f)` — регистрирует меш с явно заданными предзапечёнными уровнями LOD.
-- `GCK_ENGINE_API MeshHandle RegisterSkinnedMesh(const Mesh3DData& data, std::span<const SkinVertexWeights> weights, bool generateLods = false)` — регистрирует меш с весами скиннинга.
-- `GCK_ENGINE_API MeshHandle RegisterSkinnedMeshWithLods(const Mesh3DData& baseMesh, std::span<const SkinVertexWeights> weights, std::span<const MeshLodLevel> extraLods, float baseMinScreenSize = 0.0f)` — регистрирует скиннинговый меш с предзапечёнными уровнями LOD.
-- `GCK_ENGINE_API bool UnregisterMesh(MeshHandle handle)` — освобождает слот меша и его диапазоны в GPU-буферах.
-- `GCK_ENGINE_API TextureHandle LoadTexture(std::string_view assetPath, bool srgb = true)` / `GCK_ENGINE_API std::vector<TextureHandle> LoadTextures(std::span<const std::string_view> assetPaths)` / `GCK_ENGINE_API std::vector<TextureHandle> UploadPreparedTextures(std::span<const PreparedTextureUpload> items)` / `CreateTexture(...)` / `CreateTextures(...)` / `UnloadTexture(...)` — нативная загрузка `.gtex`, отправка на GPU подготовленных в фоне `LoadedGtex`, создание процедурных RGBA8-текстур и выгрузка из `materialTextureSet_`.
-- `void SetAtmosphere(const AtmosphereSettings& atmosphere) noexcept` / `const AtmosphereSettings& Atmosphere() const noexcept` — настройка неба/тумана/облаков; при изменении цветов неба/земли помечает IBL для перепекания.
+- `GCK_ENGINE_API ~SceneRenderer3D()` — ждёт простоя GPU (`WaitIdle`) и освобождает все ресурсы через `NriUnique` и `GpuRingBuffer`.
+- `GCK_ENGINE_API MeshHandle RegisterMesh(...)` / `RegisterMeshWithLods(...)` / `RegisterSkinnedMesh(...)` / `RegisterSkinnedMeshWithLods(...)` / `RegisterMeshesWithLods(std::span<const MeshUploadRequest3D>)` — одиночная и пакетная регистрация статических и скиннинговых мешей (с предзапечёнными уровнями LOD).
+- `GCK_ENGINE_API bool UnregisterMesh(MeshHandle handle)` / `GCK_ENGINE_API std::uint32_t UnregisterMeshes(std::span<const MeshHandle> handles)` — отложенное освобождение слотов мешей и их диапазонов в GPU-буферах.
+- `GCK_ENGINE_API TextureHandle LoadTexture(...)` / `LoadTextures(...)` / `UploadPreparedTextures(...)` / `CreateTexture(...)` / `CreateTextures(...)` / `UnloadTexture(...)` / `UnloadTextures(...)` — нативная загрузка `.gtex`, отправка на GPU подготовленных в фоне `LoadedGtex`, создание процедурных RGBA8-текстур и отложенная выгрузка из `materialTextureSet_`.
+- `void SetAtmosphere(const AtmosphereSettings& atmosphere) noexcept` / `const AtmosphereSettings& Atmosphere() const noexcept` — настройка неба/тумана/облаков; при изменении цветов неба/земли помечает IBL для inline-перепекания.
 - `GCK_ENGINE_API void Warmup(WindowSize renderViewport, nri::Format swapChainFormat)` — заранее запекает IBL и создаёт offscreen-таргеты/PSO до первого кадра.
-- `void SetSsao(...)` / `Ssao()`, `SetPostProcess(...)` / `PostProcess()`, `SetStylizedEffects(...)` / `StylizedEffects()`, `SetLodBias(...)` / `LodBias()`, `LastFrameStats()` — inline-геттеры и сеттеры параметров проходов и статистики.
+- `void SetSsao(...)` / `Ssao()`, `SetPostProcess(...)` / `PostProcess()`, `SetLodBias(...)` / `LodBias()`, `LastFrameStats()` — inline-геттеры и сеттеры параметров проходов и статистики.
 - `GCK_ENGINE_API void SetMsaaMode(MsaaMode mode)` / `GetMsaaMode()` / `ActiveMsaaSamples()` / `MaxSupportedMsaaMode()` / `Gpu()` — смена уровня MSAA с пересозданием MSAA PSO и таргетов, доступ к числу сэмплов и `GpuContext`.
 - `GCK_ENGINE_API void AddHdrPass(IHdrRenderPass3D* pass)` / `RemoveHdrPass(IHdrRenderPass3D* pass) noexcept` — регистрация и удаление пользовательских игровых проходов, исполняемых в MSAA HDR-проходе.
 - `GCK_ENGINE_API void SetShadowQuality(ShadowQuality quality)` / `GetShadowQuality()` — смена разрешения каскадов CSM и Far Shadow Map.
 - `#ifndef NDEBUG`: `SetDebugWireframe(bool)`, `DebugWireframe()`, `SetDebugView(DebugViewMode)`, `DebugView()` — отладочный каркас и режимы визуализации буферов.
-- `GCK_ENGINE_API void RenderOffscreenPasses(...)` — выполняет compute-скиннинг, CSM + Far Shadow Map, MSAA Depth+Normal Pre-pass, SSAO, Temporal Shadow Filtering, HDR PBR/Cel + Skybox + зарегистрированные `IHdrRenderPass3D` (`DrawHdr`) + частицы, отдельный проход viewmodel (включая `DrawViewmodelHdr` и частицы viewmodel) и Resolve + Bloom + Stylized Outline.
+- `GCK_ENGINE_API void RenderOffscreenPasses(...)` — выполняет compute-скиннинг, inline IBL-перепекание, CSM + Far Shadow Map, MSAA Depth Pre-pass, SSAO, Temporal Shadow Filtering, HDR PBR + Skybox + `IHdrRenderPass3D` (`DrawHdr`) + частицы, проход viewmodel (включая `DrawViewmodelHdr` и независимую отрисовку viewmodel-частиц с `fogMaxOpacity = 0`) и Resolve + Bloom + AA pre-passes.
 - `GCK_ENGINE_API void Draw(nri::CommandBuffer& commands, nri::Format colorFormat)` — выводит итоговую композицию пост-обработки в swapchain.
 
 ---
 
 ## `src/engine/mid/SceneRenderer3D.cpp`
 
-**Назначение:** Реализация `SceneRenderer3D`: каскадные матрицы CSM со сферическим биндингом и staggered time-slicing, frustum-culling, экранный выбор LOD, инстансированное батчирование и запись всех проходов рендера.  
+**Назначение:** Реализация `SceneRenderer3D`: единый общий пул дескрипторов, `ShadowSystem3D`, frustum-culling объектов и локальных источников света, экранный выбор LOD, front-to-back сортировка батчей, `GpuRingBuffer` для констант/инстансов/огней и запись всех проходов рендера.  
 **Пространство имён:** `gck`
 
 ### Ключевые внутренние функции и вспомогательные сущности
 
-- `(anon) struct CascadeResult`, `Quat QuatFromUnitVectors(Vec3 from, Vec3 to) noexcept`, `Mat4 BuildLightViewMatrix(Vec3 right, Vec3 up, Vec3 forward) noexcept` — параллельный перенос базиса солнца и построение light-space матрицы вида.
-- `(anon) CascadeResult ComputeCascades(...) noexcept` — расчёт 3 CSM-каскадов по Practical Split Scheme с аналитической минимальной сферой среза, опциональным тексельным снапом и матрицей кэшированного Far Shadow Map.
+- `(anon) void BuildWorldAndNormal(const Transform3D& t, Mat4& outWorld, Mat4& outNormal) noexcept` — вычисление матриц мира и нормалей за одно преобразование кватерниона в матрицу.
 - Приватные методы `SceneRenderer3D`:
-  - `Initialize()` — проверка аппаратной поддержки MSAA, создание pipeline layout, пула дескрипторов и подсистем (`ShadowMap3D`, `TemporalShadowPass`, `IblBaker`, `ResourceStore3D`, `PostProcess3D`, `ParticleRenderer3D`).
-  - `CreateConstantAndLightBuffers()`, `EnsureObjectBufferCapacity(std::uint32_t)`, `EnsureInstanceIndexBufferCapacity(std::uint32_t)` — управление персистентно замапленными буферами по слотам `FramesInFlight`.
-  - `UpdateFrameDescriptorSets()`, `CreateShadowPipeline()`, `CreateMsaaPipelines()` — обновление биндингов и создание PSO (`shadow`, `depthPrepass`, `depthNormalPrepass`, `main`, `cel`, `skybox`, `wireframe`).
+  - `Initialize()` — проверка аппаратной поддержки MSAA, создание pipeline layout, единого общего пула дескрипторов и подсистем (`ShadowSystem3D`, `ShadowMap3D`, `TemporalShadowPass`, `IblBaker`, `ResourceStore3D`, `PostProcess3D`, `ParticleRenderer3D`).
+  - `SyncFrameDescriptorSet(std::uint32_t frameSlot)` — обновление дескрипторов кадра только при реальной смене ресурсов/буферов.
+  - `CreateShadowPipeline()`, `CreateMsaaPipelines()` — создание PSO (`shadow`, `depthPrepass`, `main`, `skybox`, `wireframe`).
 
 ---
 
@@ -870,41 +893,26 @@
 ### Класс `SpriteRenderer`
 
 - `GCK_ENGINE_API static std::unique_ptr<SpriteRenderer> Create(GpuContext& gpu, std::uint32_t textureCapacity, SpriteFilter filter = SpriteFilter::Nearest, std::uint32_t initialInstanceCapacity = 256)` — создаёт рендерер, pipeline layout, пул дескрипторов и начальные буферы.
-- `GCK_ENGINE_API ~SpriteRenderer()` — ожидает `WaitIdle()` и освобождает буферы, пайплайны, дескрипторы и текстуры.
+- `GCK_ENGINE_API ~SpriteRenderer()` — ожидает `WaitIdle()`, снимает постоянное отображение `instanceBuffer_` и освобождает `NriUnique` ресурсы.
 - `GCK_ENGINE_API void LoadTexture(std::string_view resourceName, const SpriteMeshOptions& meshOptions = {})` — загружает одну текстуру из `assets/` и строит её меш.
-- `GCK_ENGINE_API void LoadTextures(std::span<const SpriteTextureLoadRequest> requests)` — пакетно декодирует текстуры, строит меши и загружает всё на GPU за один `UploadResources`.
+- `GCK_ENGINE_API void LoadTextures(std::span<const SpriteTextureLoadRequest> requests)` — пакетно декодирует текстуры, строит меши и загружает всё на GPU за один `UploadResources` с транзакционным откатом при ошибке.
 - `GCK_ENGINE_API void CreateTexture(std::string_view resourceName, std::uint16_t width, std::uint16_t height, std::span<const std::uint8_t> rgba, const SpriteMeshOptions& meshOptions = {})` — создаёт спрайт-текстуру из RGBA8-буфера в памяти.
-- `GCK_ENGINE_API bool UnloadTexture(std::string_view resourceName)` — выгружает текстуру и возвращает её диапазоны вершин/индексов в `RangeAllocator` и дескрипторный набор в пул.
+- `GCK_ENGINE_API bool UnloadTexture(std::string_view resourceName)` — выгружает текстуру с отложенным освобождением через `GpuContext::DeferRelease`, возвращая диапазоны вершин/индексов в `RangeAllocator` и дескрипторный набор в очередь `retiredDescriptorSets_`.
 - `GCK_ENGINE_API SpriteMeshStats TextureMeshStats(std::string_view resourceName) const` — возвращает число вершин и треугольников меша указанной текстуры.
 - `#ifndef NDEBUG` `void SetDebugWireframe(bool enabled) noexcept` / `bool DebugWireframe() const noexcept` — включение отладочного wireframe-прохода поверх спрайтов.
-- `GCK_ENGINE_API void Draw(nri::CommandBuffer& commands, WindowSize viewport, nri::Format format, std::span<const Sprite> sprites)` — батчирует спрайты по текстуре, заполняет буфер инстансов для текущего кадра и рисует.
+- `GCK_ENGINE_API void Draw(nri::CommandBuffer& commands, WindowSize viewport, nri::Format format, std::span<const Sprite> sprites)` — проверяет ненулевой `viewport`, батчирует спрайты по текстуре и пишет в персистентно замапленный `instanceBuffer_` с покадровым bump-курсором `frameInstanceCursor_`.
 
 ---
 
 ## `src/engine/mid/SpriteRenderer.cpp`
 
-**Назначение:** Реализация `SpriteRenderer` (динамически расширяемые общие vertex/index буферы через `CopyBufferRegion`, инстансинг и кэширование текстурных батчей).  
+**Назначение:** Реализация `SpriteRenderer` (`NriUnique`, отложенное освобождение через `DeferRelease`, персистентное отображение буфера инстансов и покадровый bump-курсор).  
 **Пространство имён:** `gck`
 
 ### Ключевые внутренние функции и вспомогательные сущности
 
 - `(anon) SpriteInstance MakeSpriteInstance(...) noexcept` — вычисляет NDC-центр и 2×2 базисные векторы спрайта с учётом аспекта экрана и поворота.
-- `SpriteRenderer::GpuTexture::~GpuTexture()` — освобождает `nri::Descriptor` и `nri::Texture`.
 - Приватные методы `SpriteRenderer`: `Initialize()`, `AcquireDescriptorSet()`, `EnsureMeshBufferCapacity(std::uint32_t, std::uint32_t)`, `EnsureInstanceCapacity(std::uint32_t)`, `BuildPipeline(nri::Format, bool)`, `CreatePipeline(nri::Format)`, `#ifndef NDEBUG CreateWireframePipeline(nri::Format)`.
-
----
-
-## `src/engine/mid/StylizedEffects.hpp`
-
-**Назначение:** Модульный пакет настроек стилизованного рендеринга (cel-shading, трипланарная штриховка, MSAA-обводка и Neutral tone mapping).  
-**Пространство имён:** `gck`  
-**Ключевые типы / макросы:** `StylizedCelSettings`, `StylizedHatchingSettings`, `StylizedOutlineSettings`, `StylizedPostEffects`.
-
-### Структура `StylizedPostEffects`
-
-- `bool IsCelShadingActive() const noexcept` — активен ли cel-shading (`enabled && cel.enabled`).
-- `bool IsHatchingActive() const noexcept` — активна ли штриховка (`enabled && cel.enabled && hatching.enabled && hatching.intensity > 0.001f`).
-- `bool IsOutlineActive() const noexcept` — активна ли контурная обводка (`enabled && outline.enabled`).
 
 ---
 
@@ -933,9 +941,9 @@
 ### Ключевые внутренние функции
 
 - `(anon) Vec4 ComputeTerrainTangent(...) noexcept` и `std::vector<Vec3> ComputeGridNormals(...)` — расчёт нормалей центральными разностями и тангентов по сетке высот.
-- `(anon) void AppendTransitionRing(...)`, `std::vector<std::uint32_t> BuildChunkIndicesForStep(...)`, `TerrainChunkMeshData BuildChunkMeshWithLods(...)` — построение индексных буферов для шагов 1, 2 и 4 с кольцами переходов по краям чанка (предотвращение T-junction трещин).
-- `(anon) TerrainCellSample SampleTerrainCell(...) noexcept` и `struct PreparedTerrainChunk` — выборка 4 вершин ячейки для `SampleHeight`/`SampleNormal` и подготовленные чанки в `PreparedTerrain::Data`.
-- `Terrain::PrepareCpu`, `Terrain::BuildFromPrepared`, `void Terrain::ReleaseResources() noexcept` — фоновая подготовка LOD-мешей чанков, создание коллайдера `Physics` + регистрация чанков в `SceneRenderer3D`/`EcsWorld` и освобождение ресурсов.
+- `(anon) void AppendTransitionRing(...)`, `std::vector<std::uint32_t> BuildChunkIndicesForStep(...)`, `TerrainChunkMeshData BuildChunkMeshWithLods(...)` — построение индексных буферов (с кешированием по `(quadsX, quadsZ)` в `PrepareCpu`) для шагов 1, 2 и 4 с кольцами переходов и смещением вершин на `origin.y`.
+- `(anon) TerrainCellSample SampleTerrainCell(...) noexcept` и `struct PreparedTerrainChunk` — выборка 4 вершин ячейки с проверкой `std::isfinite` и `origin.y` в `SampleHeight`.
+- `Terrain::PrepareCpu`, `Terrain::BuildFromPrepared` (с откатом `ReleaseResources()` при исключении и дочерне-именованными Flecs-чанками), `void Terrain::ReleaseResources() noexcept`.
 
 ---
 
@@ -967,24 +975,23 @@
 - `GCK_ENGINE_API ~TextRenderer()` — ожидает `WaitIdle()`, снимает отображение вершинного буфера и уничтожает ресурсы.
 - `GCK_ENGINE_API void LoadFont(std::string_view resourceName, float bakedPixelHeight = 64.0f)` — загружает и запекает один размер шрифта.
 - `GCK_ENGINE_API void LoadFontSizes(std::string_view resourceName, std::span<const float> bakedPixelHeights)` — запекает несколько размеров шрифта в `R8_UNORM` текстуры с мип-уровнями и сортирует варианты семейства.
-- `GCK_ENGINE_API bool UnloadFont(std::string_view resourceName)` — выгружает все варианты шрифта и возвращает дескрипторные наборы в пул.
+- `GCK_ENGINE_API bool UnloadFont(std::string_view resourceName)` — выгружает все варианты шрифта через `DeferRelease` и возвращает дескрипторные наборы в очередь `retiredDescriptorSets_`.
 - `#ifndef NDEBUG` `void SetDebugWireframe(bool enabled) noexcept` / `bool DebugWireframe() const noexcept` — включение отладочного wireframe для текстовых квадов.
 - `GCK_ENGINE_API void Warmup(nri::Format format)` — заранее создаёт графический пайплайн под формат `format`.
-- `GCK_ENGINE_API float MeasureTextWidth(std::string_view resourceName, std::string_view text, float fontSizePixels) const noexcept` — измеряет максимальную ширину строки (в пикселях) без аллокаций с тем же подбором варианта атласа, что и в `Draw`.
-- `GCK_ENGINE_API void Draw(nri::CommandBuffer& commands, WindowSize viewport, nri::Format format, std::span<const Text> texts)` — декодирует UTF-8, раскладывает глифы с pixel-snapping (при отсутствии поворота) и рисует батчи по шрифтам.
+- `GCK_ENGINE_API float MeasureTextWidth(std::string_view resourceName, std::string_view text, float fontSizePixels) const noexcept` — измеряет максимальную ширину строки (в пикселях) с поддержкой `\t` и проверкой `std::isfinite` без аллокаций с тем же подбором варианта атласа, что и в `Draw`.
+- `GCK_ENGINE_API void Draw(nri::CommandBuffer& commands, WindowSize viewport, nri::Format format, std::span<const Text> texts)` — строгий UTF-8 декодер, покадровый bump-курсор `frameQuadCursor_`, раскладка глифов и табуляции с pixel-snapping и отрисовка батчей по шрифтам.
 
 ---
 
 ## `src/engine/mid/TextRenderer.cpp`
 
-**Назначение:** Реализация `TextRenderer` (UTF-8 декодирование, выравнивание строк, выбор варианта атласа, динамическое расширение квадов).  
+**Назначение:** Реализация `TextRenderer` (`NriUnique`, отложенное освобождение через `DeferRelease`, строгий UTF-8, табуляция, покадровый bump-курсор квадов и контроль 32-битного индекса).  
 **Пространство имён:** `gck`
 
 ### Ключевые внутренние функции и вспомогательные сущности
 
-- `(anon) std::uint32_t DecodeUtf8(std::string_view text, std::size_t& pos) noexcept` — пошаговое декодирование 1–4-байтного UTF-8 (с фолбэком `U+FFFD`).
-- `(anon) float MeasureLineWidth(std::string_view line, const FontGlyphTable& table, float scaleX) noexcept` — измерение ширины строки для `Center`/`Right` выравнивания.
-- `TextRenderer::GpuFont::~GpuFont()` — уничтожение `view` и `atlas`.
+- `(anon) std::uint32_t DecodeUtf8(std::string_view text, std::size_t& pos) noexcept` — строгое 1–4-байтное декодирование UTF-8 с отклонением overlong-последовательностей и UTF-16 суррогатов (фолбэк `U+FFFD`).
+- `(anon) float MeasureLineWidth(std::string_view line, const FontGlyphTable& table, float scaleX) noexcept` — измерение ширины строки (с 4-пробельной табуляцией `\t`) для `Center`/`Right` выравнивания.
 - `const TextRenderer::GpuFont* TextRenderer::FontFamily::SelectVariant(float desiredPixelHeight) const noexcept` — подбор ближайшего варианта атласа ≥ `0.94 * desiredPixelHeight`.
 - Приватные методы `TextRenderer`: `Initialize()`, `AcquireDescriptorSet()`, `EnsureGeometryCapacity(std::uint32_t)`, `BuildPipeline(nri::Format, bool)`, `CreatePipeline(nri::Format)`, `#ifndef NDEBUG CreateWireframePipeline(nri::Format)`.
 
@@ -1000,7 +1007,7 @@
 
 - `GCK_ENGINE_API void LoadedImage::Deleter::operator()(std::uint8_t* pixels) const noexcept` — освобождает буфер через `delete[]`.
 - `std::span<const std::uint8_t> LoadedImage::Rgba() const noexcept` — представление буфера пикселей длиной `width * height * 4`.
-- `std::span<const std::uint8_t> LoadedGtex::MipData(std::uint32_t mip, std::uint32_t layer = 0) const noexcept` — возвращает срез байт указанного мип-уровня и слоя.
+- `std::span<const std::uint8_t> LoadedGtex::MipData(std::uint32_t mip, std::uint32_t layer = 0) const noexcept` — возвращает срез байт указанного мип-уровня и слоя с проверкой `mip < header.mipCount && layer < header.arrayLayers`; `MipWidth(std::uint32_t mip) const noexcept` и `MipHeight(std::uint32_t mip) const noexcept` возвращают размеры мип-уровня.
 - `GCK_ENGINE_API LoadedGtex LoadAssetGtex(std::string_view resourceName)` — загружает `.gtex` через VFS (`ReadAssetBytes`, прозрачно отображая `.png/.jpg/.jpeg/.tga/.bmp` через `MapSourceToCookedPath`).
 - `GCK_ENGINE_API LoadedGtex LoadGtexFromMemory(std::span<const std::uint8_t> bytes, std::string_view debugName = {})` — парсит и валидирует `.gtex` (`GtexHeader`, `GtexMipDesc`, границы и шаги строк) из памяти.
 - `GCK_ENGINE_API LoadedImage LoadAssetImage(std::string_view resourceName)` / `LoadImageFromFile(...)` / `LoadImageFromMemory(...)` — извлекает mip 0 несжатого `RGBA8_SRGB`/`RGBA8_UNORM` `.gtex` для CPU-доступа (например, контура альфы `SpriteMesh`).
@@ -1052,7 +1059,7 @@
 
 - Приватные методы `UiContext`:
   - `Initialize()` — создание pipeline layout, descriptor pool/sets и начального `rectBuffer_`.
-  - `EnsureRectBufferCapacity(std::uint32_t requiredRects)` — экспоненциальное расширение персистентно замапленного `HOST_UPLOAD` буфера `GpuUiRect` для всех `FramesInFlight`.
-  - `CreatePipeline(nri::Format colorFormat)` — создание альфа-блендинг пайплайна `UiVS`/`UiPS`.
+  - `EnsureRectBufferCapacity(std::uint32_t requiredRects)` — экспоненциальное расширение персистентно замапленного `HOST_UPLOAD` буфера `GpuUiRect` с отложенным освобождением старых буферов/view через `GpuContext::DeferRelease`.
+  - `CreatePipeline(nri::Format colorFormat)` — создание альфа-блендинг пайплайна `UiVS`/`UiPS` (с отложенным освобождением прежнего PSO).
   - `bool IsHovered(UiRect rect) const noexcept` — проверка попадания логического курсора в прямоугольник при `interactive_`.
   - `bool DrawButtonRect(UiRect rect, std::string_view label, float fontSize, float cornerRadius)` — общая отрисовка и обработка клика для `Button` и стрелок `Selector`.

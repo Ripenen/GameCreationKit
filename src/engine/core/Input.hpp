@@ -45,7 +45,6 @@ struct MousePosition {
     float y = 0.0f;
 };
 
-#ifdef GCK_ENABLE_MCP
 struct SyntheticMouseEvent {
     bool hasDelta = false;
     float dx = 0.0f;
@@ -58,7 +57,6 @@ struct SyntheticMouseEvent {
     bool buttonDown = false;
     float wheel = 0.0f;
 };
-#endif
 
 class InputState final {
 public:
@@ -131,18 +129,30 @@ public:
         mouseWheelDelta_ = 0.0f;
     }
 
-    bool IsDown(Key key) const noexcept { return down_.test(static_cast<std::size_t>(key)); }
-    bool WasPressed(Key key) const noexcept { return pressed_.test(static_cast<std::size_t>(key)); }
-    bool WasReleased(Key key) const noexcept { return released_.test(static_cast<std::size_t>(key)); }
+    bool IsDown(Key key) const noexcept {
+        const auto idx = static_cast<std::size_t>(key);
+        return idx < kKeyCount && down_[idx];
+    }
+    bool WasPressed(Key key) const noexcept {
+        const auto idx = static_cast<std::size_t>(key);
+        return idx < kKeyCount && pressed_[idx];
+    }
+    bool WasReleased(Key key) const noexcept {
+        const auto idx = static_cast<std::size_t>(key);
+        return idx < kKeyCount && released_[idx];
+    }
 
     bool IsMouseDown(MouseButton button) const noexcept {
-        return mouseDown_.test(static_cast<std::size_t>(button));
+        const auto idx = static_cast<std::size_t>(button);
+        return idx < kMouseButtonCount && mouseDown_[idx];
     }
     bool WasMousePressed(MouseButton button) const noexcept {
-        return mousePressed_.test(static_cast<std::size_t>(button));
+        const auto idx = static_cast<std::size_t>(button);
+        return idx < kMouseButtonCount && mousePressed_[idx];
     }
     bool WasMouseReleased(MouseButton button) const noexcept {
-        return mouseReleased_.test(static_cast<std::size_t>(button));
+        const auto idx = static_cast<std::size_t>(button);
+        return idx < kMouseButtonCount && mouseReleased_[idx];
     }
 
     MousePosition CursorPosition() const noexcept { return mousePosition_; }

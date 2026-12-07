@@ -35,8 +35,9 @@ struct NavObstacleId {
 struct NavAgentId {
     static constexpr std::int32_t Invalid = -1;
     std::int32_t value = Invalid;
+    std::uint32_t generation = 0;
 
-    constexpr bool IsValid() const noexcept { return value >= 0; }
+    constexpr bool IsValid() const noexcept { return value >= 0 && generation != 0; }
     constexpr bool operator==(const NavAgentId&) const noexcept = default;
 };
 

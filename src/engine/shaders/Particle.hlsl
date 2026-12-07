@@ -1,3 +1,6 @@
+#include "CommonMath.hlsli"
+#include "FogCommon.hlsli"
+
 static const uint INVALID_TEXTURE_SLOT = 0xFFFFFFFFu;
 
 cbuffer ParticleConstants : register(b0, space0) {
@@ -74,7 +77,7 @@ VertexOutput VertexMain(uint vertexId : SV_VertexID, uint instanceId : SV_Instan
     if (stretch > 0.0 && speedSq > 1e-6) {
         float speed = sqrt(speedSq);
         float3 dir = p.velAndRotation.xyz / speed;
-        float3 toCam = normalize(cameraPosAndFogStart.xyz - worldCenter);
+        float3 toCam = SafeNormalize(cameraPosAndFogStart.xyz - worldCenter, float3(0.0, 0.0, 1.0));
         float3 side = cross(toCam, dir);
         float sideLenSq = dot(side, side);
         axisY = dir;
@@ -171,32 +174,12 @@ float4 PixelMain(VertexOutput input) : SV_Target0 {
 
     clip(color.a - 0.002);
 
-    float fogMaxOpacity = saturate(fogRangeAndOpacity.y);
-    float fogDensity = fogColorAndDensity.w;
-    if (fogMaxOpacity > 0.0001 && (fogDensity > 0.0 || fogRangeAndOpacity.x > cameraPosAndFogStart.w || fogHeightAndScatter.x > 0.0)) {
+    if (fogRangeAndOpacity.y > 0.0001) {
         float dist = length(input.worldPos - cameraPosAndFogStart.xyz);
-        float d = max(dist - cameraPosAndFogStart.w, 0.0);
-        float expFactor = (fogDensity > 0.0) ? (1.0 - exp(-(d * fogDensity) * (d * fogDensity))) : 0.0;
-        float distFactor = expFactor;
-        if (fogRangeAndOpacity.x > cameraPosAndFogStart.w) {
-            float rangeT = saturate(d / (fogRangeAndOpacity.x - cameraPosAndFogStart.w));
-            float rangeFactor = rangeT * rangeT * (3.0 - 2.0 * rangeT);
-            distFactor = 1.0 - (1.0 - expFactor) * (1.0 - rangeFactor);
-        }
-        float groundFog = 0.0;
-        float heightFalloff = fogRangeAndOpacity.w;
-        float heightDensity = fogHeightAndScatter.x;
-        if (heightDensity > 0.0 && heightFalloff > 0.0) {
-            float h0 = max(cameraPosAndFogStart.y - fogRangeAndOpacity.z, 0.0);
-            float h1 = max(input.worldPos.y - fogRangeAndOpacity.z, 0.0);
-            float dh = h1 - h0;
-            float heightInt = (abs(dh) < 0.01)
-                ? exp(-heightFalloff * 0.5 * (h0 + h1))
-                : ((exp(-heightFalloff * h0) - exp(-heightFalloff * h1)) / (heightFalloff * dh));
-            float effectiveDist = max(dist - cameraPosAndFogStart.w * 0.45, 0.0);
-            groundFog = 1.0 - exp(-effectiveDist * heightDensity * max(heightInt, 0.0));
-        }
-        float fogFactor = saturate(1.0 - (1.0 - distFactor) * (1.0 - groundFog)) * fogMaxOpacity;
+        float fogFactor = ComputeAtmosphericFogFactor(
+            cameraPosAndFogStart.xyz, input.worldPos, dist,
+            cameraPosAndFogStart.w, fogRangeAndOpacity.x, fogColorAndDensity.w, fogRangeAndOpacity.y,
+            fogRangeAndOpacity.z, fogRangeAndOpacity.w, fogHeightAndScatter.x);
         if (input.blendMode == 0u) {
             color.rgb = lerp(color.rgb, fogColorAndDensity.rgb, fogFactor);
         } else {

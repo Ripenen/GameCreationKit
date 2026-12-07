@@ -55,7 +55,6 @@ target_compile_options(ufbx PRIVATE "$<$<C_COMPILER_ID:MSVC>:/W0>")
 add_library(bc7enc_rdo STATIC
     bc7enc_rdo/bc7enc.cpp
     bc7enc_rdo/rgbcx.cpp
-    bc7enc_rdo/bc7decomp.cpp
 )
 target_compile_features(bc7enc_rdo PUBLIC cxx_std_20)
 target_include_directories(bc7enc_rdo SYSTEM PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/bc7enc_rdo")
@@ -113,7 +112,8 @@ target_include_directories(RecastNav SYSTEM PUBLIC
 )
 target_compile_options(RecastNav PRIVATE "$<$<CXX_COMPILER_ID:MSVC>:/W0>")
 
-if(GCK_ENABLE_MCP)
+string(TOUPPER "${CMAKE_BUILD_TYPE}" gck_build_type)
+if(GCK_ENABLE_MCP AND (CMAKE_CONFIGURATION_TYPES OR gck_build_type STREQUAL "DEBUG"))
     include(FetchContent)
     FetchContent_Declare(nlohmann_json
         URL https://github.com/nlohmann/json/releases/download/v3.12.0/json.tar.xz

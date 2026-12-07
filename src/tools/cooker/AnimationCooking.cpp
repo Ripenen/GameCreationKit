@@ -417,6 +417,9 @@ CookedSkeleton LoadCookedSkeletonFromGskel(const std::filesystem::path& gskelPat
     }
     auto ozzSkel = ozz::make_unique<ozz::animation::Skeleton>();
     archive >> *ozzSkel;
+    if (ozzSkel->num_joints() <= 0) {
+        throw std::runtime_error("Skeleton archive inside .gskel has zero joints: " + WideToUtf8(gskelPath.wstring()));
+    }
 
     CookedSkeleton result;
     result.skeletonHash = hdr.skeletonHash != 0 ? hdr.skeletonHash : ComputeOzzSkeletonHash(*ozzSkel);
@@ -426,8 +429,10 @@ CookedSkeleton LoadCookedSkeletonFromGskel(const std::filesystem::path& gskelPat
     const std::uint64_t skinBytes = static_cast<std::uint64_t>(hdr.skinJointCount) * sizeof(std::int32_t);
     const std::uint64_t ibmBytes = static_cast<std::uint64_t>(hdr.skinJointCount) * sizeof(Mat4);
     if (hdr.skinJointCount > 0 &&
-        hdr.skinJointIndicesOffset + skinBytes <= bytes.size() &&
-        hdr.inverseBindMatricesOffset + ibmBytes <= bytes.size()) {
+        hdr.skinJointIndicesOffset <= bytes.size() &&
+        skinBytes <= bytes.size() - hdr.skinJointIndicesOffset &&
+        hdr.inverseBindMatricesOffset <= bytes.size() &&
+        ibmBytes <= bytes.size() - hdr.inverseBindMatricesOffset) {
         result.skinJointToOzzJoint.resize(hdr.skinJointCount);
         std::memcpy(result.skinJointToOzzJoint.data(), bytes.data() + hdr.skinJointIndicesOffset,
             static_cast<std::size_t>(skinBytes));

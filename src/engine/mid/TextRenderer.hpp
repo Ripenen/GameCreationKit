@@ -3,6 +3,7 @@
 #include "Export.hpp"
 #include "core/StringHash.hpp"
 #include "low/GpuContext.hpp"
+#include "low/NriUnique.hpp"
 #include "mid/FontLoader.hpp"
 #include "mid/Text.hpp"
 
@@ -39,19 +40,20 @@ public:
 
 private:
     struct GpuFont final {
-        explicit GpuFont(const nri::CoreInterface& core) : core(core) {}
-        ~GpuFont();
-        GpuFont(const GpuFont&) = delete;
-        GpuFont& operator=(const GpuFont&) = delete;
+        GpuFont() = default;
 
-        const nri::CoreInterface& core;
         float pixelHeight = 0.0f;
         float ascent = 0.0f;
         float descent = 0.0f;
         float lineHeight = 0.0f;
         FontGlyphTable glyphTable{};
-        nri::Texture* atlas = nullptr;
-        nri::Descriptor* view = nullptr;
+        NriTexture atlas;
+        NriDescriptor view;
+        nri::DescriptorSet* set = nullptr;
+    };
+
+    struct RetiredDescriptorSet {
+        std::uint64_t retireFrame = 0;
         nri::DescriptorSet* set = nullptr;
     };
 
@@ -74,7 +76,7 @@ private:
     void Initialize();
     nri::DescriptorSet* AcquireDescriptorSet();
     void EnsureGeometryCapacity(std::uint32_t requiredQuads);
-    nri::Pipeline* BuildPipeline(nri::Format format, bool wireframe);
+    NriPipeline BuildPipeline(nri::Format format, bool wireframe);
     void CreatePipeline(nri::Format format);
 #ifndef NDEBUG
     void CreateWireframePipeline(nri::Format format);
@@ -84,20 +86,23 @@ private:
     std::uint32_t fontCapacity_;
     std::uint32_t initialGlyphCapacity_;
     std::uint32_t allocatedAtlases_ = 0;
-    nri::PipelineLayout* layout_ = nullptr;
-    nri::Pipeline* pipeline_ = nullptr;
+    NriPipelineLayout layout_;
+    NriPipeline pipeline_;
     nri::Format pipelineFormat_ = nri::Format::UNKNOWN;
 #ifndef NDEBUG
-    nri::Pipeline* wireframePipeline_ = nullptr;
+    NriPipeline wireframePipeline_;
     nri::Format wireframePipelineFormat_ = nri::Format::UNKNOWN;
     bool debugWireframe_ = false;
 #endif
-    nri::DescriptorPool* pool_ = nullptr;
+    NriDescriptorPool pool_;
     std::vector<nri::DescriptorSet*> freeDescriptorSets_;
-    nri::Buffer* vertexBuffer_ = nullptr;
+    std::vector<RetiredDescriptorSet> retiredDescriptorSets_;
+    NriBuffer vertexBuffer_;
     std::uint8_t* vertexMapped_ = nullptr;
-    nri::Buffer* indexBuffer_ = nullptr;
+    NriBuffer indexBuffer_;
     std::uint32_t quadCapacity_ = 0;
+    std::uint64_t lastDrawFrame_ = std::numeric_limits<std::uint64_t>::max();
+    std::uint32_t frameQuadCursor_ = 0;
     std::vector<DrawBatch> batches_;
     std::unordered_map<std::string, FontFamily, TransparentStringHash, std::equal_to<>> fonts_;
 };

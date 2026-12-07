@@ -81,9 +81,6 @@ void UiContext::EnsureRectBufferCapacity(std::uint32_t requiredRects) {
     }
 
     const auto& core = gpu_.Core();
-    if (rectBuffer_) {
-        gpu_.WaitIdle();
-    }
 
     const std::uint64_t srvAlign = std::max<std::uint64_t>(
         1, core.GetDeviceDesc(gpu_.Device()).memoryAlignment.bufferShaderResourceOffset);
@@ -124,6 +121,14 @@ void UiContext::EnsureRectBufferCapacity(std::uint32_t requiredRects) {
         core.UnmapBuffer(*rectBuffer_);
         rectMapped_ = nullptr;
     }
+    if (rectBuffer_) {
+        gpu_.DeferRelease(std::move(rectBuffer_));
+    }
+    for (auto& oldView : rectViews_) {
+        if (oldView) {
+            gpu_.DeferRelease(std::move(oldView));
+        }
+    }
     rectViews_ = std::move(newViews);
     rectBuffer_ = std::move(newBuffer);
     rectMapped_ = newMapped;
@@ -147,8 +152,7 @@ void UiContext::CreatePipeline(nri::Format colorFormat) {
         return;
     }
     if (pipeline_) {
-        gpu_.WaitIdle();
-        pipeline_.Reset();
+        gpu_.DeferRelease(std::move(pipeline_));
     }
 
     const auto& core = gpu_.Core();

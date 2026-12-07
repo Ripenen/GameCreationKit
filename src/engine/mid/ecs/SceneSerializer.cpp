@@ -67,12 +67,19 @@ void DestroyChildren(flecs::entity parent) {
 } // namespace
 
 std::string SerializeSceneToJson(const EcsWorld& world, flecs::entity sceneRoot) {
+    if (!sceneRoot.is_valid()) {
+        return "{}";
+    }
     const ecs_world_t* cWorld = world.Raw().c_ptr();
     auto* mutWorld = const_cast<ecs_world_t*>(cWorld);
 
     const ecs_entity_t serializableId = world.Raw().component<SerializableTag>().id();
     ecs_query_desc_t qDesc{};
     qDesc.terms[0].id = serializableId;
+    qDesc.terms[1].first.id = EcsChildOf;
+    qDesc.terms[1].second.id = sceneRoot.id();
+    qDesc.terms[1].trav = EcsChildOf;
+    qDesc.terms[1].src.id = EcsSelf | EcsUp;
     qDesc.flags = EcsQueryMatchDisabled | EcsQueryMatchPrefab;
 
     ecs_query_t* q = ecs_query_init(mutWorld, &qDesc);
@@ -97,7 +104,6 @@ std::string SerializeSceneToJson(const EcsWorld& world, flecs::entity sceneRoot)
     }
     std::string result(rawJson);
     ecs_os_free(rawJson);
-    (void)sceneRoot;
     return result;
 }
 
@@ -151,12 +157,22 @@ SceneSerializeResult DeserializeSceneFromJson(
         return res;
     }
 
-    DestroyChildren(sceneRoot);
-
     std::string nullTerminated(jsonText);
     ecs_from_json_desc_t desc{};
     desc.name = "scene.json";
     desc.expr = nullTerminated.c_str();
+
+    // Validate JSON against a staging world before destroying the live scene's entities.
+    {
+        EcsWorld staging;
+        const char* probeEnd = ecs_world_from_json(staging.Raw().c_ptr(), nullTerminated.c_str(), &desc);
+        if (!probeEnd) {
+            res.error = "Flecs JSON scene validation failed (existing scene preserved)";
+            return res;
+        }
+    }
+
+    DestroyChildren(sceneRoot);
 
     const char* parsedEnd = ecs_world_from_json(world.Raw().c_ptr(), nullTerminated.c_str(), &desc);
     if (!parsedEnd) {
@@ -181,8 +197,13 @@ SceneSerializeResult LoadSceneFromAsset(
     EcsWorld& world, flecs::entity sceneRoot, std::string_view assetPath) {
     SceneSerializeResult res{};
     std::vector<std::uint8_t> bytes;
-    if (!ReadAssetBytes(assetPath, bytes)) {
-        res.error = "Scene asset not found: " + std::string(assetPath);
+    try {
+        if (!ReadAssetBytes(assetPath, bytes)) {
+            res.error = "Scene asset not found: " + std::string(assetPath);
+            return res;
+        }
+    } catch (const std::exception& e) {
+        res.error = e.what();
         return res;
     }
     const std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());

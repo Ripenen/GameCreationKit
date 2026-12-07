@@ -144,7 +144,6 @@ public:
         return cursorLocked_;
     }
 
-#ifdef GCK_ENABLE_MCP
     void InjectMouseInput(const SyntheticMouseEvent& event) override {
         if (event.hasPosition) {
             input_.OnMouseMove(event.x, event.y);
@@ -163,7 +162,6 @@ public:
             input_.OnMouseWheel(event.wheel);
         }
     }
-#endif
 
 private:
     void ApplyCursorLock(bool active) noexcept {
@@ -295,6 +293,24 @@ private:
                 window->input_.ClearAll();
                 window->ApplyCursorLock(false);
                 break;
+            case WM_SIZE:
+            case WM_MOVE:
+                if (window->cursorLocked_ && GetForegroundWindow() == hwnd) {
+                    window->ApplyCursorLock(true);
+                }
+                break;
+            case WM_DPICHANGED: {
+                const auto* suggested = reinterpret_cast<const RECT*>(lParam);
+                if (suggested) {
+                    SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
+                        suggested->right - suggested->left, suggested->bottom - suggested->top,
+                        SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                if (window->cursorLocked_ && GetForegroundWindow() == hwnd) {
+                    window->ApplyCursorLock(true);
+                }
+                return 0;
+            }
             default:
                 break;
             }

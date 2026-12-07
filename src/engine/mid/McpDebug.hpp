@@ -38,9 +38,6 @@ struct McpSettingsCommand {
     std::optional<float> renderScale;
     std::optional<bool> ssaoEnabled;
     std::optional<bool> bloomEnabled;
-    std::optional<bool> celEnabled;
-    std::optional<bool> outlineEnabled;
-    std::optional<bool> hatchingEnabled;
     std::optional<bool> wireframe;
     std::optional<DebugViewMode> debugView;
     std::optional<bool> showPerfWindow;

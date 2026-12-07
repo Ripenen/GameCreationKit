@@ -14,11 +14,15 @@ Vec3 FallbackPerp(Vec3 n) noexcept {
 }
 
 void GenerateFlatOrSmoothNormals(Mesh3DData& mesh) {
-    std::vector<Vec3> accum(mesh.vertices.size(), Vec3{0.0f, 0.0f, 0.0f});
+    const std::size_t vertCount = mesh.vertices.size();
+    std::vector<Vec3> accum(vertCount, Vec3{0.0f, 0.0f, 0.0f});
     for (std::size_t i = 0; i + 2 < mesh.indices.size(); i += 3) {
         const std::uint32_t i0 = mesh.indices[i + 0];
         const std::uint32_t i1 = mesh.indices[i + 1];
         const std::uint32_t i2 = mesh.indices[i + 2];
+        if (i0 >= vertCount || i1 >= vertCount || i2 >= vertCount) {
+            continue;
+        }
         const Vec3& p0 = mesh.vertices[i0].position;
         const Vec3& p1 = mesh.vertices[i1].position;
         const Vec3& p2 = mesh.vertices[i2].position;
@@ -27,19 +31,23 @@ void GenerateFlatOrSmoothNormals(Mesh3DData& mesh) {
         accum[i1] += faceNormal;
         accum[i2] += faceNormal;
     }
-    for (std::size_t v = 0; v < mesh.vertices.size(); ++v) {
+    for (std::size_t v = 0; v < vertCount; ++v) {
         mesh.vertices[v].normal = Normalize(accum[v], {0.0f, 1.0f, 0.0f});
     }
 }
 
 void GenerateTangents(Mesh3DData& mesh) {
-    std::vector<Vec3> tanAccum(mesh.vertices.size(), Vec3{0.0f, 0.0f, 0.0f});
-    std::vector<Vec3> bitanAccum(mesh.vertices.size(), Vec3{0.0f, 0.0f, 0.0f});
+    const std::size_t vertCount = mesh.vertices.size();
+    std::vector<Vec3> tanAccum(vertCount, Vec3{0.0f, 0.0f, 0.0f});
+    std::vector<Vec3> bitanAccum(vertCount, Vec3{0.0f, 0.0f, 0.0f});
 
     for (std::size_t i = 0; i + 2 < mesh.indices.size(); i += 3) {
         const std::uint32_t i0 = mesh.indices[i + 0];
         const std::uint32_t i1 = mesh.indices[i + 1];
         const std::uint32_t i2 = mesh.indices[i + 2];
+        if (i0 >= vertCount || i1 >= vertCount || i2 >= vertCount) {
+            continue;
+        }
 
         const Vertex3D& v0 = mesh.vertices[i0];
         const Vertex3D& v1 = mesh.vertices[i1];

@@ -28,9 +28,7 @@ public:
 
     virtual void SetCursorLocked(bool locked) = 0;
     virtual bool IsCursorLocked() const = 0;
-#ifdef GCK_ENABLE_MCP
     virtual void InjectMouseInput(const SyntheticMouseEvent& /*event*/) {}
-#endif
 };
 
 GCK_ENGINE_API std::unique_ptr<Window> CreatePlatformWindow(const wchar_t* title);

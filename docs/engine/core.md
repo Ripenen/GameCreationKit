@@ -96,9 +96,9 @@
 
 ## `src/engine/core/ExtensionSet.hpp`
 
-**Назначение:** DLL-безопасный типобезопасный контейнер расширений объектов/материалов с inline small-buffer optimization (64 байта).  
+**Назначение:** DLL-безопасный типобезопасный контейнер расширений объектов/материалов с inline small-buffer optimization (`InlineSlotCount = 2`, 64 байта на слот).  
 **Пространство имён:** `gck`, `gck::detail`  
-**Ключевые типы / макросы:** `ExtensionSet` (содержит приватную `Slot` с `InlineSize = 64`, `InlineAlign = alignof(std::max_align_t)` и таблицей операций `Ops`).
+**Ключевые типы / макросы:** `ExtensionSet` (хранит 2 inline-слота `inlineSlots_` с `InlineSize = 64`, `InlineAlign = alignof(std::max_align_t)` и вектор переполнения `overflowSlots_`).
 
 ### Свободные и вспомогательные функции (`gck::detail`)
 
@@ -135,8 +135,8 @@
 - `Key` (`enum class Key : std::uint8_t`) — перечень клавиш (`Escape`, `Enter`, `Space`, навигация, модификаторы, `F1`–`F12`, `A`–`Z`, `Digit0`–`Digit9`, `Count`).
 - `MouseButton` (`enum class MouseButton : std::uint8_t`) — кнопки мыши (`Left`, `Right`, `Middle`, `X1`, `X2`, `Count`).
 - `MousePosition` — структура `{ float x = 0.0f; float y = 0.0f; }`.
-- `#ifdef GCK_ENABLE_MCP` `SyntheticMouseEvent` — структура для инъекции синтетических событий мыши из MCP (`hasDelta`, `dx`, `dy`, `hasPosition`, `x`, `y`, `hasButton`, `button`, `buttonDown`, `wheel`).
-- `InputState` — класс хранения состояния клавиш/кнопок (на базе `std::bitset`), позиции курсора, накопленной raw-дельты и колеса мыши.
+- `SyntheticMouseEvent` — структура для инъекции синтетических событий мыши (`hasDelta`, `dx`, `dy`, `hasPosition`, `x`, `y`, `hasButton`, `button`, `buttonDown`, `wheel`; объявлена безусловно для сохранения ABI `Window`).
+- `InputState` — класс хранения состояния клавиш/кнопок (на базе `std::bitset` с проверкой границ индексов `Key`/`MouseButton`), позиции курсора, накопленной raw-дельты и колеса мыши.
 
 ### Класс `InputState`
 
@@ -184,11 +184,11 @@
 - `GCK_ENGINE_API static std::uint32_t CurrentWorkerIndex() noexcept` — возвращает `0` на главном/внешнем потоке или `1..WorkerCount()` на рабочем потоке.
 - `GCK_ENGINE_API void SubmitRaw(const Job& job, JobPriority priority = JobPriority::Frame)` — ставит подготовленную `Job` в очередь указанного приоритета (при переполнении или остановке выполняет inline).
 - `GCK_ENGINE_API void SubmitBatchRaw(std::span<const Job> jobs, JobPriority priority = JobPriority::Frame)` — пакетно инкрементирует счётчики и ставит пачку задач в очередь с минимизацией захватов мьютекса и пробуждений потоков.
-- `GCK_ENGINE_API void Wait(JobCounter& counter)` — ожидает обнуления `counter`, попутно помогая выполнять задачи из очередей (work-helping).
-- `GCK_ENGINE_API bool TryHelpOne()` — пытается извлечь и выполнить одну задачу на вызывающем потоке; возвращает `true`, если задача была выполнена.
-- `template <typename Fn> static Job MakeJob(Fn&& fn, JobCounter* counter = nullptr) noexcept` — упаковывает тривиально копируемый/разрушаемый функтор размером ≤ 48 байт (поддерживающий `fn()` или `fn(workerIndex)`) в SBO-структуру `Job`.
+- `GCK_ENGINE_API void Wait(JobCounter& counter, JobPriority maxPriority = JobPriority::Frame)` — ожидает обнуления `counter`, попутно помогая выполнять задачи из очередей не ниже `maxPriority` (work-helping).
+- `GCK_ENGINE_API bool TryHelpOne(JobPriority maxPriority = JobPriority::Background)` — пытается извлечь и выполнить одну задачу приоритета ≤ `maxPriority` на вызывающем потоке; возвращает `true`, если задача была выполнена.
+- `template <typename Fn> static Job MakeJob(Fn&& fn, JobCounter* counter = nullptr) noexcept` — упаковывает тривиально копируемый/разрушаемый функтор размером ≤ 48 байт (поддерживающий `fn()` или `fn(workerIndex)`) в SBO-структуру `Job` через `std::bit_cast`.
 - `template <typename Fn> void Submit(Fn&& fn, JobCounter* counter = nullptr, JobPriority priority = JobPriority::Frame)` — шаблонная обёртка над `MakeJob` + `SubmitRaw`.
-- `template <typename Fn> void ParallelFor(std::uint32_t count, std::uint32_t batchSize, Fn&& fn, JobPriority priority = JobPriority::Frame)` — разбивает `[0, count)` на динамические чанки и параллельно выполняет `fn(begin, end)` или `fn(begin, end, workerIndex)` на рабочих потоках и вызывающем потоке без аллокаций в куче.
+- `template <typename Fn> void ParallelFor(std::uint32_t count, std::uint32_t batchSize, Fn&& fn, JobPriority priority = JobPriority::Frame)` — разбивает `[0, count)` на динамические чанки и параллельно выполняет `fn(begin, end)` или `fn(begin, end, workerIndex)` с RAII-ожиданием счётчика и пробросом первого исключения из рабочего потока.
 - `(private) template <typename Fn> static void InvokeRange(Fn& fn, std::uint32_t begin, std::uint32_t end, std::uint32_t workerIdx)` — унифицированный вызов `fn(begin, end, workerIdx)` или `fn(begin, end)`.
 
 ---
@@ -204,7 +204,7 @@
 - `(anon) void CpuRelax() noexcept` — выполняет инструкцию `_mm_pause()` на x86/x64 при активном ожидании.
 - `(anon) template <std::size_t Capacity> class FixedJobRing` — кольцевая очередь задач фиксированной ёмкости (`QueueCapacity = 4096`) с методами `Empty()`, `Full()`, `Push(const Job&)`, `Pop(Job&)`.
 - `(anon) void ExecuteJob(Job& job, std::uint32_t workerIndex)` — вызывает `job.entry` и атомарно декрементирует `job.counter->remaining` (`memory_order_release`).
-- `struct JobSystem::Impl` — хранит мьютекс, `std::condition_variable`, очереди `frameQueue` и `backgroundQueue`, вектор рабочих потоков; содержит `PopNextLocked(Job& outJob)`, `QueueFor(JobPriority priority)`, `WorkerLoop(std::uint32_t workerIndex)` и `TryExecuteOne(std::uint32_t workerIndex)`.
+- `struct JobSystem::Impl` — хранит мьютекс, `std::condition_variable`, очереди `frameQueue` и `backgroundQueue`, атомарные счётчики `pendingCounts_[2]` (lock-free fast-path в `TryExecuteOne`) и вектор рабочих потоков; содержит `PopNextLocked(Job& outJob, JobPriority maxPriority)`, `QueueFor(JobPriority priority)`, `WorkerLoop(std::uint32_t workerIndex)` и `TryExecuteOne(std::uint32_t workerIndex, JobPriority maxPriority)`.
 
 ---
 
@@ -246,6 +246,11 @@
 - `inline Mat4 Mat4PerspectiveRH_ZO(float fovYRadians, float aspect, float nearZ, float farZ) noexcept` — правосторонняя перспективная проекция для диапазона глубины D3D12 `[0, 1]`.
 - `inline Mat4 Mat4OrthoRH_ZO(float left, float right, float bottom, float top, float nearZ, float farZ) noexcept` — правосторонняя ортографическая проекция для диапазона глубины D3D12 `[0, 1]`.
 - `inline Mat4 Mat4Inverse(const Mat4& m) noexcept` — обращение матрицы `4x4` через кофакторы (возвращает единичную при определителе ≤ `1e-12f`).
+
+- `inline float Lerp(float a, float b, float t) noexcept` / `inline Vec3 LerpVec3(Vec3 a, Vec3 b, float t) noexcept` — линейная интерполяция скаляра и `Vec3`.
+- `inline Quat NlerpQuat(Quat a, Quat b, float t) noexcept` — кратчайшая нормализованная линейная интерполяция кватернионов.
+- `inline Vec3 MoveTowardsXZ(Vec3 current, Vec3 target, float maxDelta) noexcept` — шаг к цели в плоскости XZ без изменения высоты `y`.
+- `inline float SrgbToLinearChannel(float c) noexcept` / `inline Vec3 SrgbToLinearVec3(Vec3 c) noexcept` — точное преобразование IEC 61966-2-1 из sRGB в линейное пространство.
 
 ### Кватернионы (`Quat`)
 

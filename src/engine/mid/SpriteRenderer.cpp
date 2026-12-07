@@ -44,15 +44,6 @@ SpriteInstance MakeSpriteInstance(const Transform& transform, std::uint16_t text
 
 } // namespace
 
-SpriteRenderer::GpuTexture::~GpuTexture() {
-    if (view) {
-        core.DestroyDescriptor(view);
-    }
-    if (texture) {
-        core.DestroyTexture(texture);
-    }
-}
-
 std::unique_ptr<SpriteRenderer> SpriteRenderer::Create(GpuContext& gpu, std::uint32_t textureCapacity,
     SpriteFilter filter, std::uint32_t initialInstanceCapacity) {
     auto renderer = std::unique_ptr<SpriteRenderer>(
@@ -82,45 +73,49 @@ void SpriteRenderer::Initialize() {
         .descriptorSetNum = 1,
         .shaderStages = nri::StageBits::VERTEX_SHADER | nri::StageBits::FRAGMENT_SHADER,
     };
-    CheckNri(core.CreatePipelineLayout(gpu_.Device(), layout, layout_), "Create sprite pipeline layout");
+    CheckNri(core.CreatePipelineLayout(gpu_.Device(), layout, layout_.Out(core)), "Create sprite pipeline layout");
 
     const nri::DescriptorPoolDesc pool{.descriptorSetMaxNum = textureCapacity_, .textureMaxNum = textureCapacity_};
-    CheckNri(core.CreateDescriptorPool(gpu_.Device(), pool, pool_), "Create sprite descriptor pool");
+    CheckNri(core.CreateDescriptorPool(gpu_.Device(), pool, pool_.Out(core)), "Create sprite descriptor pool");
 
     EnsureMeshBufferCapacity(4096, 12288);
     EnsureInstanceCapacity(std::max<std::uint32_t>(initialInstanceCapacity_, 64));
 }
 
 SpriteRenderer::~SpriteRenderer() {
-    const auto& core = gpu_.Core();
     gpu_.WaitIdle();
+    if (instanceMapped_ && instanceBuffer_) {
+        gpu_.Core().UnmapBuffer(*instanceBuffer_);
+        instanceMapped_ = nullptr;
+    }
 #ifndef NDEBUG
-    if (wireframePipeline_) {
-        core.DestroyPipeline(wireframePipeline_);
-    }
+    wireframePipeline_.Reset();
 #endif
-    if (pipeline_) {
-        core.DestroyPipeline(pipeline_);
-    }
-    if (instanceBuffer_) {
-        core.DestroyBuffer(instanceBuffer_);
-    }
-    if (meshIndexBuffer_) {
-        core.DestroyBuffer(meshIndexBuffer_);
-    }
-    if (meshVertexBuffer_) {
-        core.DestroyBuffer(meshVertexBuffer_);
-    }
-    if (pool_) {
-        core.DestroyDescriptorPool(pool_);
-    }
+    pipeline_.Reset();
+    instanceBuffer_.Reset();
+    meshIndexBuffer_.Reset();
+    meshVertexBuffer_.Reset();
     textures_.clear();
-    if (layout_) {
-        core.DestroyPipelineLayout(layout_);
-    }
+    pool_.Reset();
+    layout_.Reset();
 }
 
 nri::DescriptorSet* SpriteRenderer::AcquireDescriptorSet() {
+    const std::uint64_t currentFrame = gpu_.FrameIndex();
+    std::size_t write = 0;
+    for (std::size_t i = 0; i < retiredDescriptorSets_.size(); ++i) {
+        const RetiredDescriptorSet& entry = retiredDescriptorSets_[i];
+        if (currentFrame >= entry.retireFrame &&
+            (currentFrame - entry.retireFrame) >= GpuContext::FramesInFlight) {
+            if (entry.set) {
+                freeDescriptorSets_.push_back(entry.set);
+            }
+        } else {
+            retiredDescriptorSets_[write++] = entry;
+        }
+    }
+    retiredDescriptorSets_.resize(write);
+
     if (!freeDescriptorSets_.empty()) {
         nri::DescriptorSet* reused = freeDescriptorSets_.back();
         freeDescriptorSets_.pop_back();
@@ -140,19 +135,19 @@ void SpriteRenderer::EnsureMeshBufferCapacity(std::uint32_t requiredVertices, st
         return;
     }
 
-    if (meshBuffersInitialized_) {
-        gpu_.WaitIdle();
-    }
-
     if (growVertices) {
         std::uint32_t newCapacity = meshVertexCapacity_ ? meshVertexCapacity_ : 4096;
         while (newCapacity < requiredVertices) {
+            if (newCapacity > std::numeric_limits<std::uint32_t>::max() / 2) {
+                newCapacity = requiredVertices;
+                break;
+            }
             newCapacity *= 2;
         }
-        nri::Buffer* newBuffer = nullptr;
+        NriBuffer newBuffer;
         const std::uint64_t bytes = static_cast<std::uint64_t>(newCapacity) * sizeof(SpriteVertex);
         CheckNri(core.CreateCommittedBuffer(gpu_.Device(), nri::MemoryLocation::DEVICE, 0.0f,
-            {.size = bytes, .usage = nri::BufferUsageBits::VERTEX}, newBuffer), "Create shared sprite vertex buffer");
+            {.size = bytes, .usage = nri::BufferUsageBits::VERTEX}, newBuffer.Out(core)), "Create shared sprite vertex buffer");
         if (meshVertexBuffer_) {
             if (meshBuffersInitialized_) {
                 const std::uint64_t copyBytes = static_cast<std::uint64_t>(
@@ -163,21 +158,25 @@ void SpriteRenderer::EnsureMeshBufferCapacity(std::uint32_t requiredVertices, st
                         {nri::AccessBits::VERTEX_BUFFER, nri::StageBits::VERTEX_SHADER});
                 }
             }
-            core.DestroyBuffer(meshVertexBuffer_);
+            gpu_.DeferRelease(std::move(meshVertexBuffer_));
         }
-        meshVertexBuffer_ = newBuffer;
+        meshVertexBuffer_ = std::move(newBuffer);
         meshVertexCapacity_ = newCapacity;
     }
 
     if (growIndices) {
         std::uint32_t newCapacity = meshIndexCapacity_ ? meshIndexCapacity_ : 12288;
         while (newCapacity < requiredIndices) {
+            if (newCapacity > std::numeric_limits<std::uint32_t>::max() / 2) {
+                newCapacity = requiredIndices;
+                break;
+            }
             newCapacity *= 2;
         }
-        nri::Buffer* newBuffer = nullptr;
+        NriBuffer newBuffer;
         const std::uint64_t bytes = static_cast<std::uint64_t>(newCapacity) * sizeof(std::uint32_t);
         CheckNri(core.CreateCommittedBuffer(gpu_.Device(), nri::MemoryLocation::DEVICE, 0.0f,
-            {.size = bytes, .usage = nri::BufferUsageBits::INDEX}, newBuffer), "Create shared sprite index buffer");
+            {.size = bytes, .usage = nri::BufferUsageBits::INDEX}, newBuffer.Out(core)), "Create shared sprite index buffer");
         if (meshIndexBuffer_) {
             if (meshBuffersInitialized_) {
                 const std::uint64_t copyBytes = static_cast<std::uint64_t>(
@@ -188,9 +187,9 @@ void SpriteRenderer::EnsureMeshBufferCapacity(std::uint32_t requiredVertices, st
                         {nri::AccessBits::INDEX_BUFFER, nri::StageBits::INDEX_INPUT});
                 }
             }
-            core.DestroyBuffer(meshIndexBuffer_);
+            gpu_.DeferRelease(std::move(meshIndexBuffer_));
         }
-        meshIndexBuffer_ = newBuffer;
+        meshIndexBuffer_ = std::move(newBuffer);
         meshIndexCapacity_ = newCapacity;
     }
 }
@@ -209,21 +208,27 @@ void SpriteRenderer::EnsureInstanceCapacity(std::uint32_t requiredInstances) {
         newCapacity *= 2;
     }
 
-    if (instanceBuffer_) {
-        gpu_.WaitIdle();
-    }
-
     const auto& core = gpu_.Core();
     const std::uint64_t totalBytes = static_cast<std::uint64_t>(newCapacity) * GpuContext::FramesInFlight *
         sizeof(SpriteInstance);
-    nri::Buffer* newBuffer = nullptr;
+    NriBuffer newBuffer;
     CheckNri(core.CreateCommittedBuffer(gpu_.Device(), nri::MemoryLocation::HOST_UPLOAD, 0.0f,
-        {.size = totalBytes, .usage = nri::BufferUsageBits::VERTEX}, newBuffer),
+        {.size = totalBytes, .usage = nri::BufferUsageBits::VERTEX}, newBuffer.Out(core)),
         "Create sprite instance buffer");
-    if (instanceBuffer_) {
-        core.DestroyBuffer(instanceBuffer_);
+    auto* newMapped = static_cast<std::uint8_t*>(core.MapBuffer(*newBuffer, 0, totalBytes));
+    if (!newMapped) {
+        throw std::runtime_error("Could not persistently map sprite instance buffer");
     }
-    instanceBuffer_ = newBuffer;
+
+    if (instanceBuffer_) {
+        if (instanceMapped_) {
+            core.UnmapBuffer(*instanceBuffer_);
+            instanceMapped_ = nullptr;
+        }
+        gpu_.DeferRelease(std::move(instanceBuffer_));
+    }
+    instanceBuffer_ = std::move(newBuffer);
+    instanceMapped_ = newMapped;
     instanceCapacity_ = newCapacity;
 }
 
@@ -284,12 +289,14 @@ void SpriteRenderer::LoadTextures(std::span<const SpriteTextureLoadRequest> requ
 
     std::vector<std::pair<std::uint32_t, std::uint32_t>> allocatedVerts;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> allocatedIndices;
+    std::vector<nri::DescriptorSet*> allocatedSets;
     allocatedVerts.reserve(pending.size());
     allocatedIndices.reserve(pending.size());
+    allocatedSets.reserve(pending.size());
 
     try {
         for (auto& item : pending) {
-            item.gpuTexture = std::make_unique<GpuTexture>(core, item.image.width, item.image.height);
+            item.gpuTexture = std::make_unique<GpuTexture>(item.image.width, item.image.height);
             const nri::TextureDesc desc{
                 .type = nri::TextureType::TEXTURE_2D,
                 .usage = nri::TextureUsageBits::SHADER_RESOURCE,
@@ -301,10 +308,10 @@ void SpriteRenderer::LoadTextures(std::span<const SpriteTextureLoadRequest> requ
                 .sampleNum = 1,
             };
             CheckNri(core.CreateCommittedTexture(gpu_.Device(), nri::MemoryLocation::DEVICE, 0.0f, desc,
-                item.gpuTexture->texture), "Create sprite texture");
+                item.gpuTexture->texture.Out(core)), "Create sprite texture");
 
             textureUploads.push_back({
-                .dst = item.gpuTexture->texture,
+                .dst = item.gpuTexture->texture.Get(),
                 .data = item.image.Rgba().data(),
                 .rowPitch = static_cast<std::uint32_t>(item.image.width) * 4,
                 .width = item.image.width,
@@ -330,7 +337,7 @@ void SpriteRenderer::LoadTextures(std::span<const SpriteTextureLoadRequest> requ
         for (auto& item : pending) {
             if (!item.mesh.indices.empty()) {
                 bufferUploads.push_back({
-                    .dst = meshVertexBuffer_,
+                    .dst = meshVertexBuffer_.Get(),
                     .dstOffset = static_cast<std::uint64_t>(item.gpuTexture->baseVertex) * sizeof(SpriteVertex),
                     .data = item.mesh.vertices.data(),
                     .size = static_cast<std::uint64_t>(item.gpuTexture->vertexCount) * sizeof(SpriteVertex),
@@ -338,7 +345,7 @@ void SpriteRenderer::LoadTextures(std::span<const SpriteTextureLoadRequest> requ
                     .after = {nri::AccessBits::VERTEX_BUFFER, nri::StageBits::VERTEX_SHADER},
                 });
                 bufferUploads.push_back({
-                    .dst = meshIndexBuffer_,
+                    .dst = meshIndexBuffer_.Get(),
                     .dstOffset = static_cast<std::uint64_t>(item.gpuTexture->baseIndex) * sizeof(std::uint32_t),
                     .data = item.mesh.indices.data(),
                     .size = static_cast<std::uint64_t>(item.gpuTexture->indexCount) * sizeof(std::uint32_t),
@@ -355,21 +362,32 @@ void SpriteRenderer::LoadTextures(std::span<const SpriteTextureLoadRequest> requ
 
         for (auto& item : pending) {
             const nri::TextureViewDesc view{
-                .texture = item.gpuTexture->texture,
+                .texture = item.gpuTexture->texture.Get(),
                 .type = nri::TextureView::TEXTURE,
                 .planes = nri::PlaneBits::COLOR,
             };
-            CheckNri(core.CreateTextureView(view, item.gpuTexture->view), "Create sprite texture view");
+            CheckNri(core.CreateTextureView(view, item.gpuTexture->view.Out(core)), "Create sprite texture view");
             item.gpuTexture->set = AcquireDescriptorSet();
+            allocatedSets.push_back(item.gpuTexture->set);
+            const nri::Descriptor* viewPtr = item.gpuTexture->view.Get();
             const nri::UpdateDescriptorRangeDesc update{
                 .descriptorSet = item.gpuTexture->set,
-                .descriptors = &item.gpuTexture->view,
+                .descriptors = &viewPtr,
                 .descriptorNum = 1,
             };
             core.UpdateDescriptorRanges(&update, 1);
+        }
+
+        textures_.reserve(textures_.size() + pending.size());
+        for (auto& item : pending) {
             textures_.emplace(std::move(item.name), std::move(item.gpuTexture));
         }
     } catch (...) {
+        for (nri::DescriptorSet* set : allocatedSets) {
+            if (set) {
+                freeDescriptorSets_.push_back(set);
+            }
+        }
         for (const auto& [offset, count] : allocatedVerts) {
             vertexAllocator_.Free(offset, count);
         }
@@ -400,7 +418,7 @@ void SpriteRenderer::CreateTexture(std::string_view resourceName, std::uint16_t 
 
     const SpriteMesh mesh = BuildSpriteMesh(width, height, rgba, meshOptions);
     const auto& core = gpu_.Core();
-    auto texture = std::make_unique<GpuTexture>(core, width, height);
+    auto texture = std::make_unique<GpuTexture>(width, height);
     const nri::TextureDesc desc{
         .type = nri::TextureType::TEXTURE_2D,
         .usage = nri::TextureUsageBits::SHADER_RESOURCE,
@@ -411,11 +429,11 @@ void SpriteRenderer::CreateTexture(std::string_view resourceName, std::uint16_t 
         .layerNum = 1,
         .sampleNum = 1,
     };
-    CheckNri(core.CreateCommittedTexture(gpu_.Device(), nri::MemoryLocation::DEVICE, 0.0f, desc, texture->texture),
+    CheckNri(core.CreateCommittedTexture(gpu_.Device(), nri::MemoryLocation::DEVICE, 0.0f, desc, texture->texture.Out(core)),
         "Create sprite texture");
 
     const TextureUploadSlice texUpload{
-        .dst = texture->texture,
+        .dst = texture->texture.Get(),
         .data = rgba.data(),
         .rowPitch = rowPitch,
         .width = width,
@@ -442,7 +460,7 @@ void SpriteRenderer::CreateTexture(std::string_view resourceName, std::uint16_t 
                 ? nri::AccessStage{nri::AccessBits::INDEX_BUFFER, nri::StageBits::INDEX_INPUT}
                 : nri::AccessStage{nri::AccessBits::NONE, nri::StageBits::NONE};
             bufUploads.push_back({
-                .dst = meshVertexBuffer_,
+                .dst = meshVertexBuffer_.Get(),
                 .dstOffset = static_cast<std::uint64_t>(texture->baseVertex) * sizeof(SpriteVertex),
                 .data = mesh.vertices.data(),
                 .size = static_cast<std::uint64_t>(vCount) * sizeof(SpriteVertex),
@@ -450,7 +468,7 @@ void SpriteRenderer::CreateTexture(std::string_view resourceName, std::uint16_t 
                 .after = {nri::AccessBits::VERTEX_BUFFER, nri::StageBits::VERTEX_SHADER},
             });
             bufUploads.push_back({
-                .dst = meshIndexBuffer_,
+                .dst = meshIndexBuffer_.Get(),
                 .dstOffset = static_cast<std::uint64_t>(texture->baseIndex) * sizeof(std::uint32_t),
                 .data = mesh.indices.data(),
                 .size = static_cast<std::uint64_t>(iCount) * sizeof(std::uint32_t),
@@ -465,20 +483,24 @@ void SpriteRenderer::CreateTexture(std::string_view resourceName, std::uint16_t 
         }
 
         const nri::TextureViewDesc view{
-            .texture = texture->texture,
+            .texture = texture->texture.Get(),
             .type = nri::TextureView::TEXTURE,
             .planes = nri::PlaneBits::COLOR,
         };
-        CheckNri(core.CreateTextureView(view, texture->view), "Create sprite texture view");
+        CheckNri(core.CreateTextureView(view, texture->view.Out(core)), "Create sprite texture view");
         texture->set = AcquireDescriptorSet();
+        const nri::Descriptor* viewPtr = texture->view.Get();
         const nri::UpdateDescriptorRangeDesc update{
             .descriptorSet = texture->set,
-            .descriptors = &texture->view,
+            .descriptors = &viewPtr,
             .descriptorNum = 1,
         };
         core.UpdateDescriptorRanges(&update, 1);
         textures_.emplace(std::string(resourceName), std::move(texture));
     } catch (...) {
+        if (texture && texture->set) {
+            freeDescriptorSets_.push_back(texture->set);
+        }
         if (allocatedMesh) {
             vertexAllocator_.Free(texture->baseVertex, texture->vertexCount);
             indexAllocator_.Free(texture->baseIndex, texture->indexCount);
@@ -493,8 +515,7 @@ bool SpriteRenderer::UnloadTexture(std::string_view resourceName) {
         return false;
     }
 
-    gpu_.WaitIdle();
-    const auto& tex = *it->second;
+    auto& tex = *it->second;
     if (tex.vertexCount > 0) {
         vertexAllocator_.Free(tex.baseVertex, tex.vertexCount);
     }
@@ -502,7 +523,13 @@ bool SpriteRenderer::UnloadTexture(std::string_view resourceName) {
         indexAllocator_.Free(tex.baseIndex, tex.indexCount);
     }
     if (tex.set) {
-        freeDescriptorSets_.push_back(tex.set);
+        retiredDescriptorSets_.push_back({gpu_.FrameIndex(), tex.set});
+    }
+    if (tex.view) {
+        gpu_.DeferRelease(std::move(tex.view));
+    }
+    if (tex.texture) {
+        gpu_.DeferRelease(std::move(tex.texture));
     }
     textures_.erase(it);
     return true;
@@ -517,7 +544,7 @@ SpriteMeshStats SpriteRenderer::TextureMeshStats(std::string_view resourceName) 
     return {texture.vertexCount, texture.indexCount / 3};
 }
 
-nri::Pipeline* SpriteRenderer::BuildPipeline(nri::Format format, bool wireframe) {
+NriPipeline SpriteRenderer::BuildPipeline(nri::Format format, bool wireframe) {
     const nri::VertexAttributeDesc attributes[] = {
         {.d3d = {"TEXCOORD", 0}, .vk = {0}, .offset = 0, .format = nri::Format::RG32_SFLOAT, .streamIndex = 0},
         {.d3d = {"INSTANCE", 0}, .vk = {1}, .offset = static_cast<std::uint32_t>(offsetof(SpriteInstance, centerX)),
@@ -559,7 +586,7 @@ nri::Pipeline* SpriteRenderer::BuildPipeline(nri::Format format, bool wireframe)
         .blendEnabled = !wireframe,
     };
     const nri::GraphicsPipelineDesc desc{
-        .pipelineLayout = layout_,
+        .pipelineLayout = layout_.Get(),
         .vertexInput = &vertexInput,
         .inputAssembly = {.topology = nri::Topology::TRIANGLE_LIST},
         .rasterization = {
@@ -571,52 +598,56 @@ nri::Pipeline* SpriteRenderer::BuildPipeline(nri::Format format, bool wireframe)
         .shaderNum = 2,
     };
 
-    nri::Pipeline* result = nullptr;
-    CheckNri(gpu_.Core().CreateGraphicsPipeline(gpu_.Device(), desc, result),
+    NriPipeline result;
+    CheckNri(gpu_.Core().CreateGraphicsPipeline(gpu_.Device(), desc, result.Out(gpu_.Core())),
         wireframe ? "Create sprite wireframe pipeline" : "Create sprite pipeline");
     return result;
 }
 
 void SpriteRenderer::CreatePipeline(nri::Format format) {
-    nri::Pipeline* replacement = BuildPipeline(format, false);
+    NriPipeline replacement = BuildPipeline(format, false);
     if (pipeline_) {
-        gpu_.WaitIdle();
-        gpu_.Core().DestroyPipeline(pipeline_);
+        gpu_.DeferRelease(std::move(pipeline_));
     }
-    pipeline_ = replacement;
+    pipeline_ = std::move(replacement);
     pipelineFormat_ = format;
 }
 
 #ifndef NDEBUG
 void SpriteRenderer::CreateWireframePipeline(nri::Format format) {
-    nri::Pipeline* replacement = BuildPipeline(format, true);
+    NriPipeline replacement = BuildPipeline(format, true);
     if (wireframePipeline_) {
-        gpu_.WaitIdle();
-        gpu_.Core().DestroyPipeline(wireframePipeline_);
+        gpu_.DeferRelease(std::move(wireframePipeline_));
     }
-    wireframePipeline_ = replacement;
+    wireframePipeline_ = std::move(replacement);
     wireframePipelineFormat_ = format;
 }
 #endif
 
 void SpriteRenderer::Draw(nri::CommandBuffer& commands, WindowSize viewport, nri::Format format,
     std::span<const Sprite> sprites) {
-    if (sprites.empty()) {
+    if (sprites.empty() || viewport.width == 0 || viewport.height == 0) {
         return;
     }
     if (format != pipelineFormat_) {
         CreatePipeline(format);
     }
-    EnsureInstanceCapacity(static_cast<std::uint32_t>(sprites.size()));
+
+    const std::uint64_t frameIndex = gpu_.FrameIndex();
+    if (frameIndex != lastDrawFrame_) {
+        lastDrawFrame_ = frameIndex;
+        frameInstanceCursor_ = 0;
+    }
+    if (sprites.size() > std::numeric_limits<std::uint32_t>::max() - frameInstanceCursor_) {
+        throw std::runtime_error("Sprite instance count exceeds 32-bit capacity");
+    }
+    const std::uint32_t requiredInstances = frameInstanceCursor_ + static_cast<std::uint32_t>(sprites.size());
+    EnsureInstanceCapacity(requiredInstances);
 
     const auto& core = gpu_.Core();
-    const std::uint64_t frameOffsetBytes = static_cast<std::uint64_t>(gpu_.FrameSlot()) * instanceCapacity_ *
+    const std::uint64_t frameBaseBytes = static_cast<std::uint64_t>(gpu_.FrameSlot()) * instanceCapacity_ *
         sizeof(SpriteInstance);
-    const std::uint64_t mapBytes = static_cast<std::uint64_t>(sprites.size()) * sizeof(SpriteInstance);
-    auto* instances = static_cast<SpriteInstance*>(core.MapBuffer(*instanceBuffer_, frameOffsetBytes, mapBytes));
-    if (!instances) {
-        throw std::runtime_error("Could not map sprite instance buffer");
-    }
+    auto* instances = reinterpret_cast<SpriteInstance*>(instanceMapped_ + frameBaseBytes) + frameInstanceCursor_;
 
     const auto width = static_cast<float>(viewport.width);
     const auto height = static_cast<float>(viewport.height);
@@ -635,7 +666,6 @@ void SpriteRenderer::Draw(nri::CommandBuffer& commands, WindowSize viewport, nri
         if (!cachedTexture || cachedName != resourceName) {
             const auto it = textures_.find(resourceName);
             if (it == textures_.end()) {
-                core.UnmapBuffer(*instanceBuffer_);
                 throw std::runtime_error("Sprite texture is not loaded: " + std::string(resourceName));
             }
             cachedTexture = it->second.get();
@@ -647,21 +677,22 @@ void SpriteRenderer::Draw(nri::CommandBuffer& commands, WindowSize viewport, nri
 
         instances[writtenInstances] = MakeSpriteInstance(sprite.transform, cachedTexture->width, cachedTexture->height,
             inverseWidth, inverseHeight, aspect, inverseAspect);
+        const std::uint32_t instanceIdx = frameInstanceCursor_ + writtenInstances;
         if (!batches_.empty() && batches_.back().texture == cachedTexture) {
             ++batches_.back().instanceCount;
         } else {
-            batches_.push_back({cachedTexture, writtenInstances, 1});
+            batches_.push_back({cachedTexture, instanceIdx, 1});
         }
         ++writtenInstances;
     }
-    core.UnmapBuffer(*instanceBuffer_);
+    frameInstanceCursor_ += writtenInstances;
     if (batches_.empty()) {
         return;
     }
 
     const nri::VertexBufferDesc vertexBuffers[] = {
-        {.buffer = meshVertexBuffer_, .offset = 0, .stride = sizeof(SpriteVertex)},
-        {.buffer = instanceBuffer_, .offset = frameOffsetBytes, .stride = sizeof(SpriteInstance)},
+        {.buffer = meshVertexBuffer_.Get(), .offset = 0, .stride = sizeof(SpriteVertex)},
+        {.buffer = instanceBuffer_.Get(), .offset = frameBaseBytes, .stride = sizeof(SpriteInstance)},
     };
     core.CmdSetDescriptorPool(commands, *pool_);
     core.CmdSetPipelineLayout(commands, nri::BindPoint::GRAPHICS, *layout_);

@@ -10,7 +10,12 @@ EcsWorld::EcsWorld() {
     RegisterEngineModule();
 }
 
-EcsWorld::~EcsWorld() = default;
+EcsWorld::~EcsWorld() {
+    // Clear external service pointers before world_ tears down observers (NavObstacleCleanup).
+    if (auto* services = world_.try_get_mut<EngineServices>()) {
+        *services = {};
+    }
+}
 
 void EcsWorld::RegisterEngineModule() {
     // Register custom pipeline phases in deterministic frame order.

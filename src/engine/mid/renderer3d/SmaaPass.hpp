@@ -5,6 +5,7 @@
 #include "low/NriUnique.hpp"
 #include "platform/Window.hpp"
 
+#include <array>
 #include <cstdint>
 
 namespace gck::detail3d {
@@ -16,30 +17,33 @@ public:
     static constexpr nri::Format EdgesFormat = nri::Format::RG8_UNORM;
     static constexpr nri::Format BlendFormat = nri::Format::RGBA8_UNORM;
 
-    explicit SmaaPass(GpuContext& gpu);
+    SmaaPass(GpuContext& gpu, nri::DescriptorPool* sharedPool);
     ~SmaaPass() = default;
 
     SmaaPass(const SmaaPass&) = delete;
     SmaaPass& operator=(const SmaaPass&) = delete;
 
     void Warmup(WindowSize size, nri::Descriptor* ldrSrv, nri::Format colorFormat);
-    void ExecuteOffscreen(nri::CommandBuffer& commands, WindowSize size, nri::Descriptor* ldrSrv);
-    void DrawNeighborhood(nri::CommandBuffer& commands, nri::Format colorFormat);
-    void InvalidateLdrBinding() noexcept { boundLdrSrv_ = nullptr; }
+    void ExecuteOffscreen(nri::CommandBuffer& commands, std::uint32_t frameSlot, WindowSize size,
+        nri::Descriptor* ldrSrv);
+    void DrawNeighborhood(nri::CommandBuffer& commands, std::uint32_t frameSlot, nri::Format colorFormat);
+    void InvalidateLdrBinding() noexcept {
+        boundLdrSrv_ = nullptr;
+        setsDirty_.fill(true);
+    }
 
 private:
-    void CreateStaticResources();
-    void EnsureViewportTargets(WindowSize size, nri::Descriptor* ldrSrv);
-    void DestroyViewportTargets() noexcept;
+    void CreateStaticResources(nri::DescriptorPool* sharedPool);
+    void EnsureViewportTargets(std::uint32_t frameSlot, WindowSize size, nri::Descriptor* ldrSrv);
+    void DeferDestroyViewportTargets() noexcept;
     void CreateNeighborhoodPipeline(nri::Format colorFormat);
 
     GpuContext& gpu_;
 
-    NriDescriptorPool pool_;
     NriPipelineLayout smaaLayout_;
-    nri::DescriptorSet* edgeSet_ = nullptr;
-    nri::DescriptorSet* blendWeightSet_ = nullptr;
-    nri::DescriptorSet* neighborhoodSet_ = nullptr;
+    std::array<nri::DescriptorSet*, GpuContext::FramesInFlight> edgeSets_{};
+    std::array<nri::DescriptorSet*, GpuContext::FramesInFlight> blendWeightSets_{};
+    std::array<nri::DescriptorSet*, GpuContext::FramesInFlight> neighborhoodSets_{};
 
     NriPipeline edgePipeline_;
     NriPipeline blendWeightPipeline_;
@@ -61,6 +65,7 @@ private:
 
     WindowSize targetSize_{};
     nri::Descriptor* boundLdrSrv_ = nullptr;
+    std::array<bool, GpuContext::FramesInFlight> setsDirty_{{true, true}};
     bool edgesReady_ = false;
     bool blendReady_ = false;
 };

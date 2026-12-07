@@ -1,6 +1,7 @@
 #include "mid/McpServer.hpp"
 
 #include "low/GpuContext.hpp"
+#include "mid/McpDebug.hpp"
 
 #include <nlohmann/json.hpp>
 #include <windows.h>
@@ -12,6 +13,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <exception>
@@ -31,13 +33,20 @@
 namespace gck {
 
 struct McpServer::Impl {
+    static constexpr auto MainThreadTimeout = std::chrono::seconds(5);
+    static constexpr auto WaitFramesTimeout = std::chrono::seconds(10);
+
     Impl(GpuContext& gpuRef, HWND hwnd) : gpu(gpuRef), window(hwnd) {}
 
     void RunOnMainThread(std::stop_token stop, std::function<void(EngineContextView, IGame&)> fn) {
         std::unique_lock<std::mutex> lock(mutex);
+        const auto queueDeadline = std::chrono::steady_clock::now() + MainThreadTimeout;
         while ((hasPendingTask.load(std::memory_order_acquire) || pendingTask) &&
                !shuttingDown && !stop.stop_requested()) {
-            doneCv.wait_for(lock, std::chrono::milliseconds(5));
+            if (doneCv.wait_for(lock, std::chrono::milliseconds(5)) == std::cv_status::timeout &&
+                std::chrono::steady_clock::now() >= queueDeadline) {
+                throw std::runtime_error("Timed out waiting for previous MCP main-thread task");
+            }
         }
         if (shuttingDown || stop.stop_requested()) {
             throw std::runtime_error("MCP server is shutting down");
@@ -47,9 +56,18 @@ struct McpServer::Impl {
         pendingError = nullptr;
         taskComplete = false;
         hasPendingTask.store(true, std::memory_order_release);
+        if (window) {
+            PostMessageW(window, WM_NULL, 0, 0);
+        }
 
+        const auto runDeadline = std::chrono::steady_clock::now() + MainThreadTimeout;
         while (!taskComplete && !shuttingDown && !stop.stop_requested()) {
-            doneCv.wait_for(lock, std::chrono::milliseconds(5));
+            if (doneCv.wait_for(lock, std::chrono::milliseconds(5)) == std::cv_status::timeout &&
+                std::chrono::steady_clock::now() >= runDeadline) {
+                hasPendingTask.store(false, std::memory_order_release);
+                pendingTask = nullptr;
+                throw std::runtime_error("Timed out waiting for main thread (window may be minimized or stalled)");
+            }
         }
         if (shuttingDown || stop.stop_requested()) {
             hasPendingTask.store(false, std::memory_order_release);
@@ -73,8 +91,12 @@ struct McpServer::Impl {
 
         std::unique_lock<std::mutex> lock(mutex);
         const std::uint64_t target = frameCount.load(std::memory_order_acquire) + count;
+        const auto deadline = std::chrono::steady_clock::now() + WaitFramesTimeout;
         while (frameCount.load(std::memory_order_acquire) < target && !shuttingDown && !stop.stop_requested()) {
-            frameCv.wait_for(lock, std::chrono::milliseconds(10));
+            if (frameCv.wait_for(lock, std::chrono::milliseconds(10)) == std::cv_status::timeout &&
+                std::chrono::steady_clock::now() >= deadline) {
+                throw std::runtime_error("Timed out waiting for frames (window may be minimized)");
+            }
         }
         if (shuttingDown || stop.stop_requested()) {
             throw std::runtime_error("MCP server stopped while waiting for frames");
@@ -83,6 +105,23 @@ struct McpServer::Impl {
 
     nlohmann::json HandleRequest(std::string_view line, std::stop_token stop, bool& initialized);
     void Serve(HANDLE input, HANDLE output, std::stop_token stop);
+
+    bool HandleCaptureFrame(const nlohmann::json& id, const nlohmann::json& args, std::stop_token stop,
+        nlohmann::json& outResult, nlohmann::json& outError);
+    bool HandlePressKey(const nlohmann::json& id, const nlohmann::json& args,
+        nlohmann::json& outResult, nlohmann::json& outError);
+    bool HandleMouseInput(const nlohmann::json& id, const nlohmann::json& args, std::stop_token stop,
+        nlohmann::json& outResult, nlohmann::json& outError);
+    bool HandleWaitFrames(const nlohmann::json& id, const nlohmann::json& args, std::stop_token stop,
+        nlohmann::json& outResult, nlohmann::json& outError);
+    bool HandleGetStats(const nlohmann::json& id, const nlohmann::json& args, std::stop_token stop,
+        nlohmann::json& outResult, nlohmann::json& outError);
+    bool HandleSetCamera(const nlohmann::json& id, const nlohmann::json& args, std::stop_token stop,
+        nlohmann::json& outResult, nlohmann::json& outError);
+    bool HandleSetSettings(const nlohmann::json& id, const nlohmann::json& args, std::stop_token stop,
+        nlohmann::json& outResult, nlohmann::json& outError);
+    bool HandleSetSun(const nlohmann::json& id, const nlohmann::json& args, std::stop_token stop,
+        nlohmann::json& outResult, nlohmann::json& outError);
 
     GpuContext& gpu;
     HWND window = nullptr;
@@ -259,7 +298,6 @@ std::string EncodePng(const FramePixels& pixels, std::optional<CropRect> region,
         throw std::runtime_error("The PNG encoder did not accept BGR pixels");
     }
 
-    // Stream scaled/cropped rows in small batches directly from mapped readback memory.
     constexpr std::uint32_t RowsPerBatch = 16;
     const std::uint32_t stride = outW * 3u;
     std::vector<BYTE> rows(static_cast<std::size_t>(stride) * std::min(RowsPerBatch, outH));
@@ -318,57 +356,6 @@ std::string EncodePng(const FramePixels& pixels, std::optional<CropRect> region,
     return base64;
 }
 
-const char* PresetToStr(GraphicsPreset p) noexcept {
-    switch (p) {
-    case GraphicsPreset::Low: return "low";
-    case GraphicsPreset::Medium: return "medium";
-    case GraphicsPreset::High: return "high";
-    case GraphicsPreset::Ultra: return "ultra";
-    case GraphicsPreset::Custom:
-    default: return "custom";
-    }
-}
-
-const char* MsaaToStr(MsaaMode m) noexcept {
-    switch (m) {
-    case MsaaMode::Off: return "1x";
-    case MsaaMode::X2: return "2x";
-    case MsaaMode::X8: return "8x";
-    case MsaaMode::X4:
-    default: return "4x";
-    }
-}
-
-const char* PostAaToStr(PostAaMode m) noexcept {
-    switch (m) {
-    case PostAaMode::Off: return "off";
-    case PostAaMode::Fxaa: return "fxaa";
-    case PostAaMode::FxaaHigh: return "fxaa_high";
-    case PostAaMode::Smaa:
-    default: return "smaa";
-    }
-}
-
-const char* ShadowsToStr(ShadowQuality s) noexcept {
-    switch (s) {
-    case ShadowQuality::Off: return "off";
-    case ShadowQuality::Low: return "low";
-    case ShadowQuality::Medium: return "medium";
-    case ShadowQuality::High:
-    default: return "high";
-    }
-}
-
-const char* LodToStr(LodQuality l) noexcept {
-    switch (l) {
-    case LodQuality::Low: return "low";
-    case LodQuality::Medium: return "medium";
-    case LodQuality::Ultra: return "ultra";
-    case LodQuality::High:
-    default: return "high";
-    }
-}
-
 const char* DebugViewToStr(DebugViewMode d) noexcept {
     switch (d) {
     case DebugViewMode::ShadowMask: return "shadow_mask";
@@ -378,51 +365,6 @@ const char* DebugViewToStr(DebugViewMode d) noexcept {
     case DebugViewMode::Final:
     default: return "final";
     }
-}
-
-std::optional<GraphicsPreset> ParsePreset(std::string_view s) {
-    const std::string l = ToLowerAscii(s);
-    if (l == "low") return GraphicsPreset::Low;
-    if (l == "medium") return GraphicsPreset::Medium;
-    if (l == "high") return GraphicsPreset::High;
-    if (l == "ultra") return GraphicsPreset::Ultra;
-    return std::nullopt;
-}
-
-std::optional<MsaaMode> ParseMsaa(std::string_view s) {
-    const std::string l = ToLowerAscii(s);
-    if (l == "off" || l == "1" || l == "1x") return MsaaMode::Off;
-    if (l == "2" || l == "2x") return MsaaMode::X2;
-    if (l == "4" || l == "4x") return MsaaMode::X4;
-    if (l == "8" || l == "8x") return MsaaMode::X8;
-    return std::nullopt;
-}
-
-std::optional<PostAaMode> ParsePostAa(std::string_view s) {
-    const std::string l = ToLowerAscii(s);
-    if (l == "off") return PostAaMode::Off;
-    if (l == "fxaa") return PostAaMode::Fxaa;
-    if (l == "fxaa_high" || l == "fxaa+") return PostAaMode::FxaaHigh;
-    if (l == "smaa") return PostAaMode::Smaa;
-    return std::nullopt;
-}
-
-std::optional<ShadowQuality> ParseShadowQuality(std::string_view s) {
-    const std::string l = ToLowerAscii(s);
-    if (l == "off") return ShadowQuality::Off;
-    if (l == "low") return ShadowQuality::Low;
-    if (l == "medium") return ShadowQuality::Medium;
-    if (l == "high") return ShadowQuality::High;
-    return std::nullopt;
-}
-
-std::optional<LodQuality> ParseLodQuality(std::string_view s) {
-    const std::string l = ToLowerAscii(s);
-    if (l == "low") return LodQuality::Low;
-    if (l == "medium") return LodQuality::Medium;
-    if (l == "high") return LodQuality::High;
-    if (l == "ultra") return LodQuality::Ultra;
-    return std::nullopt;
 }
 
 std::optional<DebugViewMode> ParseDebugView(std::string_view s) {
@@ -440,7 +382,11 @@ std::optional<Vec3> ParseVec3(const Json& arr) {
         !arr[0].is_number() || !arr[1].is_number() || !arr[2].is_number()) {
         return std::nullopt;
     }
-    return Vec3{arr[0].get<float>(), arr[1].get<float>(), arr[2].get<float>()};
+    const Vec3 v{arr[0].get<float>(), arr[1].get<float>(), arr[2].get<float>()};
+    if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) {
+        return std::nullopt;
+    }
+    return v;
 }
 
 Json StateToJson(const McpGameState& s) {
@@ -471,17 +417,14 @@ Json StateToJson(const McpGameState& s) {
             {"particleCount", s.render.particleCount},
         }},
         {"settings", {
-            {"preset", PresetToStr(s.settings.preset)},
-            {"msaa", MsaaToStr(s.settings.msaa)},
-            {"postAa", PostAaToStr(s.settings.postAa)},
-            {"shadows", ShadowsToStr(s.settings.shadows)},
-            {"lodQuality", LodToStr(s.settings.lodQuality)},
+            {"preset", GraphicsPresetToString(s.settings.preset)},
+            {"msaa", MsaaModeToString(s.settings.msaa)},
+            {"postAa", PostAaModeToString(s.settings.postAa)},
+            {"shadows", ShadowQualityToString(s.settings.shadows)},
+            {"lodQuality", LodQualityToString(s.settings.lodQuality)},
             {"renderScale", s.settings.renderScale},
             {"ssao", s.settings.ssaoEnabled},
             {"bloom", s.settings.bloomEnabled},
-            {"cel", s.settings.celEnabled},
-            {"outline", s.settings.outlineEnabled},
-            {"hatching", s.settings.hatchingEnabled},
             {"wireframe", s.wireframe},
             {"debugView", DebugViewToStr(s.debugView)},
             {"showPerfWindow", s.showPerfWindow},
@@ -512,6 +455,13 @@ Json StateToJson(const McpGameState& s) {
 
 Json Error(const Json& id, int code, const char* message) {
     return {{"jsonrpc", "2.0"}, {"id", id}, {"error", {{"code", code}, {"message", message}}}};
+}
+
+Json ToolErrorResult(const std::exception& error) {
+    return {
+        {"isError", true},
+        {"content", Json::array({{{"type", "text"}, {"text", error.what()}}})},
+    };
 }
 
 Json BuildToolList() {
@@ -615,21 +565,18 @@ Json BuildToolList() {
 
     const Json setSettingsTool = {
         {"name", SetSettingsTool},
-        {"description", "Modify runtime graphics, post-process, stylized, wireframe, debugView, or HUD flags"},
+        {"description", "Modify runtime graphics, post-process, wireframe, debugView, or HUD flags"},
         {"inputSchema", {
             {"type", "object"},
             {"properties", {
                 {"preset", {{"type", "string"}, {"enum", Json::array({"low", "medium", "high", "ultra"})}}},
-                {"msaa", {{"type", "string"}, {"enum", Json::array({"1x", "2x", "4x", "8x"})}}},
+                {"msaa", {{"type", "string"}, {"enum", Json::array({"off", "1x", "2x", "4x", "8x"})}}},
                 {"postAa", {{"type", "string"}, {"enum", Json::array({"off", "fxaa", "fxaa_high", "smaa"})}}},
                 {"shadows", {{"type", "string"}, {"enum", Json::array({"off", "low", "medium", "high"})}}},
                 {"lodQuality", {{"type", "string"}, {"enum", Json::array({"low", "medium", "high", "ultra"})}}},
                 {"renderScale", {{"type", "number"}}},
                 {"ssao", {{"type", "boolean"}}},
                 {"bloom", {{"type", "boolean"}}},
-                {"cel", {{"type", "boolean"}}},
-                {"outline", {{"type", "boolean"}}},
-                {"hatching", {{"type", "boolean"}}},
                 {"wireframe", {{"type", "boolean"}}},
                 {"debugView", {{"type", "string"}, {"enum", Json::array({"final", "shadow_mask", "ssao", "normals", "depth"})}}},
                 {"showPerfWindow", {{"type", "boolean"}}},
@@ -667,9 +614,459 @@ Json BuildToolList() {
 
 } // namespace
 
-// Defined as McpServer::Impl members so Impl remains cleanly private on McpServer.
+bool McpServer::Impl::HandleCaptureFrame(const Json& id, const Json& args, std::stop_token stop,
+    Json& outResult, Json& outError) {
+    std::optional<CropRect> region;
+    std::uint32_t scale = 1u;
+    std::optional<std::string> debugViewName;
+    for (const auto& [argKey, argVal] : args.items()) {
+        if (argKey == "region") {
+            if (!argVal.is_object() || !argVal.contains("x") || !argVal.contains("y") ||
+                !argVal.contains("width") || !argVal.contains("height") ||
+                !argVal["x"].is_number_integer() || !argVal["y"].is_number_integer() ||
+                !argVal["width"].is_number_integer() || !argVal["height"].is_number_integer()) {
+                outError = Error(id, -32602, "Invalid 'region' for capture_frame");
+                return false;
+            }
+            const auto rx = argVal["x"].get<std::int64_t>();
+            const auto ry = argVal["y"].get<std::int64_t>();
+            const auto rw = argVal["width"].get<std::int64_t>();
+            const auto rh = argVal["height"].get<std::int64_t>();
+            constexpr auto kMaxU32 = static_cast<std::int64_t>(std::numeric_limits<std::uint32_t>::max());
+            if (rx < 0 || ry < 0 || rw < 1 || rh < 1 || rx > kMaxU32 || ry > kMaxU32 || rw > kMaxU32 || rh > kMaxU32) {
+                outError = Error(id, -32602, "capture_frame 'region' bounds out of range");
+                return false;
+            }
+            region = CropRect{
+                static_cast<std::uint32_t>(rx),
+                static_cast<std::uint32_t>(ry),
+                static_cast<std::uint32_t>(rw),
+                static_cast<std::uint32_t>(rh),
+            };
+        } else if (argKey == "scale") {
+            if (!argVal.is_number_integer()) {
+                outError = Error(id, -32602, "capture_frame 'scale' must be an integer");
+                return false;
+            }
+            const auto sVal = argVal.get<std::int64_t>();
+            if (sVal < 1 || sVal > 4) {
+                outError = Error(id, -32602, "capture_frame 'scale' must be in 1..4");
+                return false;
+            }
+            scale = static_cast<std::uint32_t>(sVal);
+        } else if (argKey == "debug_view") {
+            if (!argVal.is_string()) {
+                outError = Error(id, -32602, "capture_frame 'debug_view' must be a string");
+                return false;
+            }
+            debugViewName = ToLowerAscii(argVal.get_ref<const std::string&>());
+            if (*debugViewName != "final" && *debugViewName != "wireframe" &&
+                !ParseDebugView(*debugViewName).has_value()) {
+                outError = Error(id, -32602, "Unsupported 'debug_view' mode");
+                return false;
+            }
+        } else {
+            outError = Error(id, -32602, "Unexpected argument for capture_frame");
+            return false;
+        }
+    }
+
+    try {
+        struct DebugOverrideGuard {
+            McpServer::Impl& impl;
+            std::stop_token stop;
+            bool active = false;
+            bool prevWireframe = false;
+            DebugViewMode prevView = DebugViewMode::Final;
+
+            ~DebugOverrideGuard() {
+                if (!active) {
+                    return;
+                }
+                try {
+                    McpSettingsCommand restore{};
+                    restore.wireframe = prevWireframe;
+                    restore.debugView = prevView;
+                    impl.RunOnMainThread(stop, [&restore](EngineContextView engine, IGame& game) {
+                        game.ApplyMcpSettings(engine, restore);
+                    });
+                } catch (...) {
+                }
+            }
+        } guard{*this, stop};
+
+        if (debugViewName) {
+            RunOnMainThread(stop, [&guard, &debugViewName](EngineContextView engine, IGame& game) {
+                McpGameState current{};
+                if (game.QueryMcpState(engine, current)) {
+                    guard.prevWireframe = current.wireframe;
+                    guard.prevView = current.debugView;
+                    guard.active = true;
+                }
+                McpSettingsCommand overrideCmd{};
+                if (*debugViewName == "wireframe") {
+                    overrideCmd.wireframe = true;
+                    overrideCmd.debugView = DebugViewMode::Final;
+                } else {
+                    overrideCmd.wireframe = false;
+                    overrideCmd.debugView = ParseDebugView(*debugViewName);
+                }
+                game.ApplyMcpSettings(engine, overrideCmd);
+            });
+            WaitFrames(stop, 2u);
+        }
+
+        std::string image;
+        gpu.CaptureFrame(stop, [&image, region, scale](const FramePixels& pixels) {
+            image = EncodePng(pixels, region, scale);
+        });
+        outResult["content"] = Json::array();
+        outResult["content"].push_back({{"type", "image"}, {"mimeType", "image/png"}, {"data", std::move(image)}});
+    } catch (const std::exception& error) {
+        outResult.update(ToolErrorResult(error));
+    }
+    return true;
+}
+
+bool McpServer::Impl::HandlePressKey(const Json& id, const Json& args, Json& outResult, Json& outError) {
+    for (const auto& [argKey, _] : args.items()) {
+        if (argKey != "key" && argKey != "action") {
+            outError = Error(id, -32602, "Unexpected argument for press_key");
+            return false;
+        }
+    }
+    if (!args.contains("key") || !args["key"].is_string()) {
+        outError = Error(id, -32602, "press_key requires a string 'key'");
+        return false;
+    }
+    const auto& keyName = args["key"].get_ref<const std::string&>();
+    const auto vk = ParseVirtualKey(keyName);
+    if (!vk) {
+        outError = Error(id, -32602, "Unsupported key name");
+        return false;
+    }
+    std::string action = "press";
+    if (args.contains("action")) {
+        if (!args["action"].is_string()) {
+            outError = Error(id, -32602, "press_key 'action' must be a string");
+            return false;
+        }
+        action = args["action"].get<std::string>();
+        if (action != "press" && action != "down" && action != "up") {
+            outError = Error(id, -32602, "press_key 'action' must be 'press', 'down', or 'up'");
+            return false;
+        }
+    }
+    try {
+        PostKeyEvent(window, *vk, action);
+        outResult["content"] = Json::array({{{"type", "text"}, {"text", "Sent key " + keyName + " (" + action + ")"}}});
+    } catch (const std::exception& error) {
+        outResult.update(ToolErrorResult(error));
+    }
+    return true;
+}
+
+bool McpServer::Impl::HandleMouseInput(const Json& id, const Json& args, std::stop_token stop,
+    Json& outResult, Json& outError) {
+    SyntheticMouseEvent ev{};
+    std::string action = "click";
+    for (const auto& [argKey, argVal] : args.items()) {
+        if (argKey == "dx") {
+            if (!argVal.is_number() || !std::isfinite(argVal.get<float>())) {
+                outError = Error(id, -32602, "'dx' must be a finite number");
+                return false;
+            }
+            ev.hasDelta = true;
+            ev.dx = argVal.get<float>();
+        } else if (argKey == "dy") {
+            if (!argVal.is_number() || !std::isfinite(argVal.get<float>())) {
+                outError = Error(id, -32602, "'dy' must be a finite number");
+                return false;
+            }
+            ev.hasDelta = true;
+            ev.dy = argVal.get<float>();
+        } else if (argKey == "x") {
+            if (!argVal.is_number() || !std::isfinite(argVal.get<float>())) {
+                outError = Error(id, -32602, "'x' must be a finite number");
+                return false;
+            }
+            ev.hasPosition = true;
+            ev.x = argVal.get<float>();
+        } else if (argKey == "y") {
+            if (!argVal.is_number() || !std::isfinite(argVal.get<float>())) {
+                outError = Error(id, -32602, "'y' must be a finite number");
+                return false;
+            }
+            ev.hasPosition = true;
+            ev.y = argVal.get<float>();
+        } else if (argKey == "wheel") {
+            if (!argVal.is_number() || !std::isfinite(argVal.get<float>())) {
+                outError = Error(id, -32602, "'wheel' must be a finite number");
+                return false;
+            }
+            ev.wheel = argVal.get<float>();
+        } else if (argKey == "button") {
+            if (!argVal.is_string()) { outError = Error(id, -32602, "'button' must be a string"); return false; }
+            const std::string b = ToLowerAscii(argVal.get_ref<const std::string&>());
+            ev.hasButton = true;
+            if (b == "left") ev.button = MouseButton::Left;
+            else if (b == "right") ev.button = MouseButton::Right;
+            else if (b == "middle") ev.button = MouseButton::Middle;
+            else { outError = Error(id, -32602, "Unsupported mouse button"); return false; }
+        } else if (argKey == "action") {
+            if (!argVal.is_string()) { outError = Error(id, -32602, "'action' must be a string"); return false; }
+            action = ToLowerAscii(argVal.get_ref<const std::string&>());
+            if (action != "click" && action != "down" && action != "up") {
+                outError = Error(id, -32602, "mouse_input 'action' must be 'click', 'down', or 'up'");
+                return false;
+            }
+        } else {
+            outError = Error(id, -32602, "Unexpected argument for mouse_input");
+            return false;
+        }
+    }
+
+    try {
+        if (ev.hasButton && action == "click") {
+            SyntheticMouseEvent downEv = ev;
+            downEv.buttonDown = true;
+            RunOnMainThread(stop, [downEv](EngineContextView engine, IGame&) {
+                engine.window.InjectMouseInput(downEv);
+            });
+            WaitFrames(stop, 1u);
+
+            SyntheticMouseEvent upEv{};
+            upEv.hasButton = true;
+            upEv.button = ev.button;
+            upEv.buttonDown = false;
+            RunOnMainThread(stop, [upEv](EngineContextView engine, IGame&) {
+                engine.window.InjectMouseInput(upEv);
+            });
+        } else {
+            ev.buttonDown = (action == "down");
+            RunOnMainThread(stop, [ev](EngineContextView engine, IGame&) {
+                engine.window.InjectMouseInput(ev);
+            });
+        }
+        outResult["content"] = Json::array({{{"type", "text"}, {"text", "Injected mouse input"}}});
+    } catch (const std::exception& error) {
+        outResult.update(ToolErrorResult(error));
+    }
+    return true;
+}
+
+bool McpServer::Impl::HandleWaitFrames(const Json& id, const Json& args, std::stop_token stop,
+    Json& outResult, Json& outError) {
+    std::uint32_t count = 1u;
+    for (const auto& [argKey, argVal] : args.items()) {
+        if (argKey == "count") {
+            if (!argVal.is_number_integer()) { outError = Error(id, -32602, "'count' must be an integer"); return false; }
+            const auto v = argVal.get<std::int64_t>();
+            if (v < 1 || v > 600) { outError = Error(id, -32602, "'count' must be in 1..600"); return false; }
+            count = static_cast<std::uint32_t>(v);
+        } else {
+            outError = Error(id, -32602, "Unexpected argument for wait_frames");
+            return false;
+        }
+    }
+    try {
+        WaitFrames(stop, count);
+        outResult["content"] = Json::array({{{"type", "text"}, {"text", "Waited " + std::to_string(count) + " frame(s)"}}});
+    } catch (const std::exception& error) {
+        outResult.update(ToolErrorResult(error));
+    }
+    return true;
+}
+
+bool McpServer::Impl::HandleGetStats(const Json& id, const Json& args, std::stop_token stop,
+    Json& outResult, Json& outError) {
+    if (!args.empty()) {
+        outError = Error(id, -32602, "get_stats accepts an empty arguments object");
+        return false;
+    }
+    try {
+        McpGameState state{};
+        bool ok = false;
+        RunOnMainThread(stop, [&state, &ok](EngineContextView engine, IGame& game) {
+            ok = game.QueryMcpState(engine, state);
+        });
+        if (!ok) {
+            outResult["isError"] = true;
+            outResult["content"] = Json::array({{{"type", "text"}, {"text", "Game state unavailable"}}});
+        } else {
+            outResult["content"] = Json::array({{{"type", "text"}, {"text", StateToJson(state).dump()}}});
+        }
+    } catch (const std::exception& error) {
+        outResult.update(ToolErrorResult(error));
+    }
+    return true;
+}
+
+bool McpServer::Impl::HandleSetCamera(const Json& id, const Json& args, std::stop_token stop,
+    Json& outResult, Json& outError) {
+    McpCameraCommand cmd{};
+    for (const auto& [argKey, argVal] : args.items()) {
+        if (argKey == "mode") {
+            if (!argVal.is_string()) { outError = Error(id, -32602, "'mode' must be a string"); return false; }
+            const std::string m = ToLowerAscii(argVal.get_ref<const std::string&>());
+            if (m == "free") cmd.mode = McpCameraCommand::Mode::Free;
+            else if (m == "player") cmd.mode = McpCameraCommand::Mode::Player;
+            else if (m == "vehicle") cmd.mode = McpCameraCommand::Mode::Vehicle;
+            else { outError = Error(id, -32602, "Unsupported camera mode"); return false; }
+        } else if (argKey == "position") {
+            cmd.position = ParseVec3(argVal);
+            if (!cmd.position) { outError = Error(id, -32602, "'position' must be finite [x, y, z]"); return false; }
+        } else if (argKey == "lookAt") {
+            cmd.lookAt = ParseVec3(argVal);
+            if (!cmd.lookAt) { outError = Error(id, -32602, "'lookAt' must be finite [x, y, z]"); return false; }
+        } else if (argKey == "yaw") {
+            if (!argVal.is_number() || !std::isfinite(argVal.get<float>())) {
+                outError = Error(id, -32602, "'yaw' must be a finite number");
+                return false;
+            }
+            cmd.yawRadians = argVal.get<float>();
+        } else if (argKey == "pitch") {
+            if (!argVal.is_number() || !std::isfinite(argVal.get<float>())) {
+                outError = Error(id, -32602, "'pitch' must be a finite number");
+                return false;
+            }
+            cmd.pitchRadians = argVal.get<float>();
+        } else if (argKey == "fovYRadians") {
+            if (!argVal.is_number() || !std::isfinite(argVal.get<float>())) {
+                outError = Error(id, -32602, "'fovYRadians' must be a finite number");
+                return false;
+            }
+            cmd.fovYRadians = std::clamp(argVal.get<float>(), 0.2f, 2.6f);
+        } else {
+            outError = Error(id, -32602, "Unexpected argument for set_camera");
+            return false;
+        }
+    }
+    try {
+        RunOnMainThread(stop, [&cmd](EngineContextView engine, IGame& game) {
+            game.ApplyMcpCamera(engine, cmd);
+        });
+        outResult["content"] = Json::array({{{"type", "text"}, {"text", "Updated camera"}}});
+    } catch (const std::exception& error) {
+        outResult.update(ToolErrorResult(error));
+    }
+    return true;
+}
+
+bool McpServer::Impl::HandleSetSettings(const Json& id, const Json& args, std::stop_token stop,
+    Json& outResult, Json& outError) {
+    McpSettingsCommand cmd{};
+    for (const auto& [argKey, argVal] : args.items()) {
+        if (argKey == "preset") {
+            GraphicsPreset p{};
+            if (!argVal.is_string() || !TryParseGraphicsPreset(argVal.get_ref<const std::string&>(), p) ||
+                p == GraphicsPreset::Custom) {
+                outError = Error(id, -32602, "Unsupported preset");
+                return false;
+            }
+            cmd.preset = p;
+        } else if (argKey == "msaa") {
+            MsaaMode m{};
+            if (!argVal.is_string() || !TryParseMsaaMode(argVal.get_ref<const std::string&>(), m)) {
+                outError = Error(id, -32602, "Unsupported MSAA mode");
+                return false;
+            }
+            cmd.msaa = m;
+        } else if (argKey == "postAa") {
+            PostAaMode a{};
+            if (!argVal.is_string() || !TryParsePostAaMode(argVal.get_ref<const std::string&>(), a)) {
+                outError = Error(id, -32602, "Unsupported postAa mode");
+                return false;
+            }
+            cmd.postAa = a;
+        } else if (argKey == "shadows") {
+            ShadowQuality s{};
+            if (!argVal.is_string() || !TryParseShadowQuality(argVal.get_ref<const std::string&>(), s)) {
+                outError = Error(id, -32602, "Unsupported shadows quality");
+                return false;
+            }
+            cmd.shadows = s;
+        } else if (argKey == "lodQuality") {
+            LodQuality l{};
+            if (!argVal.is_string() || !TryParseLodQuality(argVal.get_ref<const std::string&>(), l)) {
+                outError = Error(id, -32602, "Unsupported lodQuality");
+                return false;
+            }
+            cmd.lodQuality = l;
+        } else if (argKey == "renderScale") {
+            if (!argVal.is_number() || !std::isfinite(argVal.get<float>())) {
+                outError = Error(id, -32602, "'renderScale' must be a finite number");
+                return false;
+            }
+            cmd.renderScale = std::clamp(argVal.get<float>(), 0.25f, 2.0f);
+        } else if (argKey == "ssao") {
+            if (!argVal.is_boolean()) { outError = Error(id, -32602, "'ssao' must be a boolean"); return false; }
+            cmd.ssaoEnabled = argVal.get<bool>();
+        } else if (argKey == "bloom") {
+            if (!argVal.is_boolean()) { outError = Error(id, -32602, "'bloom' must be a boolean"); return false; }
+            cmd.bloomEnabled = argVal.get<bool>();
+        } else if (argKey == "wireframe") {
+            if (!argVal.is_boolean()) { outError = Error(id, -32602, "'wireframe' must be a boolean"); return false; }
+            cmd.wireframe = argVal.get<bool>();
+        } else if (argKey == "debugView") {
+            if (!argVal.is_string()) { outError = Error(id, -32602, "'debugView' must be a string"); return false; }
+            cmd.debugView = ParseDebugView(argVal.get_ref<const std::string&>());
+            if (!cmd.debugView) { outError = Error(id, -32602, "Unsupported debugView"); return false; }
+        } else if (argKey == "showPerfWindow") {
+            if (!argVal.is_boolean()) { outError = Error(id, -32602, "'showPerfWindow' must be a boolean"); return false; }
+            cmd.showPerfWindow = argVal.get<bool>();
+        } else if (argKey == "cursorLocked") {
+            if (!argVal.is_boolean()) { outError = Error(id, -32602, "'cursorLocked' must be a boolean"); return false; }
+            cmd.cursorLocked = argVal.get<bool>();
+        } else if (argKey == "saveToDisk") {
+            if (!argVal.is_boolean()) { outError = Error(id, -32602, "'saveToDisk' must be a boolean"); return false; }
+            cmd.saveToDisk = argVal.get<bool>();
+        } else {
+            outError = Error(id, -32602, "Unexpected argument for set_settings");
+            return false;
+        }
+    }
+    try {
+        RunOnMainThread(stop, [&cmd](EngineContextView engine, IGame& game) {
+            game.ApplyMcpSettings(engine, cmd);
+        });
+        outResult["content"] = Json::array({{{"type", "text"}, {"text", "Applied settings"}}});
+    } catch (const std::exception& error) {
+        outResult.update(ToolErrorResult(error));
+    }
+    return true;
+}
+
+bool McpServer::Impl::HandleSetSun(const Json& id, const Json& args, std::stop_token stop,
+    Json& outResult, Json& outError) {
+    McpSunCommand cmd{};
+    for (const auto& [argKey, argVal] : args.items()) {
+        if (argKey == "angle") {
+            if (!argVal.is_number() || !std::isfinite(argVal.get<float>())) {
+                outError = Error(id, -32602, "'angle' must be a finite number");
+                return false;
+            }
+            cmd.angleRadians = argVal.get<float>();
+        } else if (argKey == "orbitEnabled") {
+            if (!argVal.is_boolean()) { outError = Error(id, -32602, "'orbitEnabled' must be a boolean"); return false; }
+            cmd.orbitEnabled = argVal.get<bool>();
+        } else {
+            outError = Error(id, -32602, "Unexpected argument for set_sun");
+            return false;
+        }
+    }
+    try {
+        RunOnMainThread(stop, [&cmd](EngineContextView, IGame& game) {
+            game.ApplyMcpSun(cmd);
+        });
+        outResult["content"] = Json::array({{{"type", "text"}, {"text", "Updated sun"}}});
+    } catch (const std::exception& error) {
+        outResult.update(ToolErrorResult(error));
+    }
+    return true;
+}
+
 Json McpServer::Impl::HandleRequest(std::string_view line, std::stop_token stop, bool& initialized) {
-    McpServer::Impl& impl = *this;
     const auto request = Json::parse(line, nullptr, false);
     if (request.is_discarded()) {
         return Error(nullptr, -32700, "Parse error");
@@ -739,383 +1136,20 @@ Json McpServer::Impl::HandleRequest(std::string_view line, std::stop_token stop,
             return Error(id, -32602, "Expected an object for arguments");
         }
 
-        if (toolName == CaptureTool) {
-            std::optional<CropRect> region;
-            std::uint32_t scale = 1u;
-            std::optional<std::string> debugViewName;
-            for (const auto& [argKey, argVal] : args.items()) {
-                if (argKey == "region") {
-                    if (!argVal.is_object() || !argVal.contains("x") || !argVal.contains("y") ||
-                        !argVal.contains("width") || !argVal.contains("height") ||
-                        !argVal["x"].is_number_integer() || !argVal["y"].is_number_integer() ||
-                        !argVal["width"].is_number_integer() || !argVal["height"].is_number_integer()) {
-                        return Error(id, -32602, "Invalid 'region' for capture_frame");
-                    }
-                    const auto rx = argVal["x"].get<std::int64_t>();
-                    const auto ry = argVal["y"].get<std::int64_t>();
-                    const auto rw = argVal["width"].get<std::int64_t>();
-                    const auto rh = argVal["height"].get<std::int64_t>();
-                    if (rx < 0 || ry < 0 || rw < 1 || rh < 1) {
-                        return Error(id, -32602, "capture_frame 'region' bounds must be non-negative with positive size");
-                    }
-                    region = CropRect{
-                        static_cast<std::uint32_t>(rx),
-                        static_cast<std::uint32_t>(ry),
-                        static_cast<std::uint32_t>(rw),
-                        static_cast<std::uint32_t>(rh),
-                    };
-                } else if (argKey == "scale") {
-                    if (!argVal.is_number_integer()) {
-                        return Error(id, -32602, "capture_frame 'scale' must be an integer");
-                    }
-                    const auto sVal = argVal.get<std::int64_t>();
-                    if (sVal < 1 || sVal > 4) {
-                        return Error(id, -32602, "capture_frame 'scale' must be in 1..4");
-                    }
-                    scale = static_cast<std::uint32_t>(sVal);
-                } else if (argKey == "debug_view") {
-                    if (!argVal.is_string()) {
-                        return Error(id, -32602, "capture_frame 'debug_view' must be a string");
-                    }
-                    debugViewName = ToLowerAscii(argVal.get_ref<const std::string&>());
-                    if (*debugViewName != "final" && *debugViewName != "wireframe" &&
-                        !ParseDebugView(*debugViewName).has_value()) {
-                        return Error(id, -32602, "Unsupported 'debug_view' mode");
-                    }
-                } else {
-                    return Error(id, -32602, "Unexpected argument for capture_frame");
-                }
-            }
+        Json err;
+        bool ok = false;
+        if (toolName == CaptureTool) ok = HandleCaptureFrame(id, args, stop, result, err);
+        else if (toolName == PressKeyTool) ok = HandlePressKey(id, args, result, err);
+        else if (toolName == MouseInputTool) ok = HandleMouseInput(id, args, stop, result, err);
+        else if (toolName == WaitFramesTool) ok = HandleWaitFrames(id, args, stop, result, err);
+        else if (toolName == GetStatsTool) ok = HandleGetStats(id, args, stop, result, err);
+        else if (toolName == SetCameraTool) ok = HandleSetCamera(id, args, stop, result, err);
+        else if (toolName == SetSettingsTool) ok = HandleSetSettings(id, args, stop, result, err);
+        else if (toolName == SetSunTool) ok = HandleSetSun(id, args, stop, result, err);
+        else return Error(id, -32602, "Unknown tool");
 
-            try {
-                struct DebugOverrideGuard {
-                    McpServer::Impl& impl;
-                    std::stop_token stop;
-                    bool active = false;
-                    bool prevWireframe = false;
-                    DebugViewMode prevView = DebugViewMode::Final;
-
-                    ~DebugOverrideGuard() {
-                        if (!active) {
-                            return;
-                        }
-                        try {
-                            McpSettingsCommand restore{};
-                            restore.wireframe = prevWireframe;
-                            restore.debugView = prevView;
-                            impl.RunOnMainThread(stop, [&restore](EngineContextView engine, IGame& game) {
-                                game.ApplyMcpSettings(engine, restore);
-                            });
-                        } catch (...) {
-                            // Ignore errors during shutdown restore.
-                        }
-                    }
-                } guard{impl, stop};
-
-                if (debugViewName) {
-                    impl.RunOnMainThread(stop, [&guard, &debugViewName](EngineContextView engine, IGame& game) {
-                        McpGameState current{};
-                        if (game.QueryMcpState(engine, current)) {
-                            guard.prevWireframe = current.wireframe;
-                            guard.prevView = current.debugView;
-                            guard.active = true;
-                        }
-                        McpSettingsCommand overrideCmd{};
-                        if (*debugViewName == "wireframe") {
-                            overrideCmd.wireframe = true;
-                            overrideCmd.debugView = DebugViewMode::Final;
-                        } else {
-                            overrideCmd.wireframe = false;
-                            overrideCmd.debugView = ParseDebugView(*debugViewName);
-                        }
-                        game.ApplyMcpSettings(engine, overrideCmd);
-                    });
-                    impl.WaitFrames(stop, 2u);
-                }
-
-                std::string image;
-                impl.gpu.CaptureFrame(stop, [&image, region, scale](const FramePixels& pixels) {
-                    image = EncodePng(pixels, region, scale);
-                });
-                result["content"] = Json::array();
-                result["content"].push_back({{"type", "image"}, {"mimeType", "image/png"}, {"data", std::move(image)}});
-            } catch (const std::exception& error) {
-                result["isError"] = true;
-                result["content"] = Json::array({{{"type", "text"}, {"text", error.what()}}});
-            }
-        } else if (toolName == PressKeyTool) {
-            for (const auto& [argKey, _] : args.items()) {
-                if (argKey != "key" && argKey != "action") {
-                    return Error(id, -32602, "Unexpected argument for press_key");
-                }
-            }
-            if (!args.contains("key") || !args["key"].is_string()) {
-                return Error(id, -32602, "press_key requires a string 'key'");
-            }
-            const auto& keyName = args["key"].get_ref<const std::string&>();
-            const auto vk = ParseVirtualKey(keyName);
-            if (!vk) {
-                return Error(id, -32602, "Unsupported key name");
-            }
-            std::string action = "press";
-            if (args.contains("action")) {
-                if (!args["action"].is_string()) {
-                    return Error(id, -32602, "press_key 'action' must be a string");
-                }
-                action = args["action"].get<std::string>();
-                if (action != "press" && action != "down" && action != "up") {
-                    return Error(id, -32602, "press_key 'action' must be 'press', 'down', or 'up'");
-                }
-            }
-            try {
-                PostKeyEvent(impl.window, *vk, action);
-                result["content"] = Json::array({{{"type", "text"},
-                    {"text", "Sent key " + keyName + " (" + action + ")"}}});
-            } catch (const std::exception& error) {
-                result["isError"] = true;
-                result["content"] = Json::array({{{"type", "text"}, {"text", error.what()}}});
-            }
-        } else if (toolName == MouseInputTool) {
-            SyntheticMouseEvent ev{};
-            std::string action = "click";
-            for (const auto& [argKey, argVal] : args.items()) {
-                if (argKey == "dx") {
-                    if (!argVal.is_number()) return Error(id, -32602, "'dx' must be a number");
-                    ev.hasDelta = true;
-                    ev.dx = argVal.get<float>();
-                } else if (argKey == "dy") {
-                    if (!argVal.is_number()) return Error(id, -32602, "'dy' must be a number");
-                    ev.hasDelta = true;
-                    ev.dy = argVal.get<float>();
-                } else if (argKey == "x") {
-                    if (!argVal.is_number()) return Error(id, -32602, "'x' must be a number");
-                    ev.hasPosition = true;
-                    ev.x = argVal.get<float>();
-                } else if (argKey == "y") {
-                    if (!argVal.is_number()) return Error(id, -32602, "'y' must be a number");
-                    ev.hasPosition = true;
-                    ev.y = argVal.get<float>();
-                } else if (argKey == "wheel") {
-                    if (!argVal.is_number()) return Error(id, -32602, "'wheel' must be a number");
-                    ev.wheel = argVal.get<float>();
-                } else if (argKey == "button") {
-                    if (!argVal.is_string()) return Error(id, -32602, "'button' must be a string");
-                    const std::string b = ToLowerAscii(argVal.get_ref<const std::string&>());
-                    ev.hasButton = true;
-                    if (b == "left") ev.button = MouseButton::Left;
-                    else if (b == "right") ev.button = MouseButton::Right;
-                    else if (b == "middle") ev.button = MouseButton::Middle;
-                    else return Error(id, -32602, "Unsupported mouse button");
-                } else if (argKey == "action") {
-                    if (!argVal.is_string()) return Error(id, -32602, "'action' must be a string");
-                    action = ToLowerAscii(argVal.get_ref<const std::string&>());
-                    if (action != "click" && action != "down" && action != "up") {
-                        return Error(id, -32602, "mouse_input 'action' must be 'click', 'down', or 'up'");
-                    }
-                } else {
-                    return Error(id, -32602, "Unexpected argument for mouse_input");
-                }
-            }
-
-            try {
-                if (ev.hasButton && action == "click") {
-                    SyntheticMouseEvent downEv = ev;
-                    downEv.buttonDown = true;
-                    impl.RunOnMainThread(stop, [downEv](EngineContextView engine, IGame&) {
-                        engine.window.InjectMouseInput(downEv);
-                    });
-                    impl.WaitFrames(stop, 1u);
-
-                    SyntheticMouseEvent upEv{};
-                    upEv.hasButton = true;
-                    upEv.button = ev.button;
-                    upEv.buttonDown = false;
-                    impl.RunOnMainThread(stop, [upEv](EngineContextView engine, IGame&) {
-                        engine.window.InjectMouseInput(upEv);
-                    });
-                } else {
-                    ev.buttonDown = (action == "down");
-                    impl.RunOnMainThread(stop, [ev](EngineContextView engine, IGame&) {
-                        engine.window.InjectMouseInput(ev);
-                    });
-                }
-                result["content"] = Json::array({{{"type", "text"}, {"text", "Injected mouse input"}}});
-            } catch (const std::exception& error) {
-                result["isError"] = true;
-                result["content"] = Json::array({{{"type", "text"}, {"text", error.what()}}});
-            }
-        } else if (toolName == WaitFramesTool) {
-            std::uint32_t count = 1u;
-            for (const auto& [argKey, argVal] : args.items()) {
-                if (argKey == "count") {
-                    if (!argVal.is_number_integer()) return Error(id, -32602, "'count' must be an integer");
-                    const auto v = argVal.get<std::int64_t>();
-                    if (v < 1 || v > 600) return Error(id, -32602, "'count' must be in 1..600");
-                    count = static_cast<std::uint32_t>(v);
-                } else {
-                    return Error(id, -32602, "Unexpected argument for wait_frames");
-                }
-            }
-            try {
-                impl.WaitFrames(stop, count);
-                result["content"] = Json::array({{{"type", "text"},
-                    {"text", "Waited " + std::to_string(count) + " frame(s)"}}});
-            } catch (const std::exception& error) {
-                result["isError"] = true;
-                result["content"] = Json::array({{{"type", "text"}, {"text", error.what()}}});
-            }
-        } else if (toolName == GetStatsTool) {
-            if (!args.empty()) {
-                return Error(id, -32602, "get_stats accepts an empty arguments object");
-            }
-            try {
-                McpGameState state{};
-                bool ok = false;
-                impl.RunOnMainThread(stop, [&state, &ok](EngineContextView engine, IGame& game) {
-                    ok = game.QueryMcpState(engine, state);
-                });
-                if (!ok) {
-                    result["isError"] = true;
-                    result["content"] = Json::array({{{"type", "text"}, {"text", "Game state unavailable"}}});
-                } else {
-                    result["content"] = Json::array({{{"type", "text"}, {"text", StateToJson(state).dump()}}});
-                }
-            } catch (const std::exception& error) {
-                result["isError"] = true;
-                result["content"] = Json::array({{{"type", "text"}, {"text", error.what()}}});
-            }
-        } else if (toolName == SetCameraTool) {
-            McpCameraCommand cmd{};
-            for (const auto& [argKey, argVal] : args.items()) {
-                if (argKey == "mode") {
-                    if (!argVal.is_string()) return Error(id, -32602, "'mode' must be a string");
-                    const std::string m = ToLowerAscii(argVal.get_ref<const std::string&>());
-                    if (m == "free") cmd.mode = McpCameraCommand::Mode::Free;
-                    else if (m == "player") cmd.mode = McpCameraCommand::Mode::Player;
-                    else if (m == "vehicle") cmd.mode = McpCameraCommand::Mode::Vehicle;
-                    else return Error(id, -32602, "Unsupported camera mode");
-                } else if (argKey == "position") {
-                    cmd.position = ParseVec3(argVal);
-                    if (!cmd.position) return Error(id, -32602, "'position' must be [x, y, z]");
-                } else if (argKey == "lookAt") {
-                    cmd.lookAt = ParseVec3(argVal);
-                    if (!cmd.lookAt) return Error(id, -32602, "'lookAt' must be [x, y, z]");
-                } else if (argKey == "yaw") {
-                    if (!argVal.is_number()) return Error(id, -32602, "'yaw' must be a number");
-                    cmd.yawRadians = argVal.get<float>();
-                } else if (argKey == "pitch") {
-                    if (!argVal.is_number()) return Error(id, -32602, "'pitch' must be a number");
-                    cmd.pitchRadians = argVal.get<float>();
-                } else if (argKey == "fovYRadians") {
-                    if (!argVal.is_number()) return Error(id, -32602, "'fovYRadians' must be a number");
-                    cmd.fovYRadians = argVal.get<float>();
-                } else {
-                    return Error(id, -32602, "Unexpected argument for set_camera");
-                }
-            }
-            try {
-                impl.RunOnMainThread(stop, [&cmd](EngineContextView engine, IGame& game) {
-                    game.ApplyMcpCamera(engine, cmd);
-                });
-                result["content"] = Json::array({{{"type", "text"}, {"text", "Updated camera"}}});
-            } catch (const std::exception& error) {
-                result["isError"] = true;
-                result["content"] = Json::array({{{"type", "text"}, {"text", error.what()}}});
-            }
-        } else if (toolName == SetSettingsTool) {
-            McpSettingsCommand cmd{};
-            for (const auto& [argKey, argVal] : args.items()) {
-                if (argKey == "preset") {
-                    if (!argVal.is_string()) return Error(id, -32602, "'preset' must be a string");
-                    cmd.preset = ParsePreset(argVal.get_ref<const std::string&>());
-                    if (!cmd.preset) return Error(id, -32602, "Unsupported preset");
-                } else if (argKey == "msaa") {
-                    if (!argVal.is_string()) return Error(id, -32602, "'msaa' must be a string");
-                    cmd.msaa = ParseMsaa(argVal.get_ref<const std::string&>());
-                    if (!cmd.msaa) return Error(id, -32602, "Unsupported MSAA mode");
-                } else if (argKey == "postAa") {
-                    if (!argVal.is_string()) return Error(id, -32602, "'postAa' must be a string");
-                    cmd.postAa = ParsePostAa(argVal.get_ref<const std::string&>());
-                    if (!cmd.postAa) return Error(id, -32602, "Unsupported postAa mode");
-                } else if (argKey == "shadows") {
-                    if (!argVal.is_string()) return Error(id, -32602, "'shadows' must be a string");
-                    cmd.shadows = ParseShadowQuality(argVal.get_ref<const std::string&>());
-                    if (!cmd.shadows) return Error(id, -32602, "Unsupported shadows quality");
-                } else if (argKey == "lodQuality") {
-                    if (!argVal.is_string()) return Error(id, -32602, "'lodQuality' must be a string");
-                    cmd.lodQuality = ParseLodQuality(argVal.get_ref<const std::string&>());
-                    if (!cmd.lodQuality) return Error(id, -32602, "Unsupported lodQuality");
-                } else if (argKey == "renderScale") {
-                    if (!argVal.is_number()) return Error(id, -32602, "'renderScale' must be a number");
-                    cmd.renderScale = argVal.get<float>();
-                } else if (argKey == "ssao") {
-                    if (!argVal.is_boolean()) return Error(id, -32602, "'ssao' must be a boolean");
-                    cmd.ssaoEnabled = argVal.get<bool>();
-                } else if (argKey == "bloom") {
-                    if (!argVal.is_boolean()) return Error(id, -32602, "'bloom' must be a boolean");
-                    cmd.bloomEnabled = argVal.get<bool>();
-                } else if (argKey == "cel") {
-                    if (!argVal.is_boolean()) return Error(id, -32602, "'cel' must be a boolean");
-                    cmd.celEnabled = argVal.get<bool>();
-                } else if (argKey == "outline") {
-                    if (!argVal.is_boolean()) return Error(id, -32602, "'outline' must be a boolean");
-                    cmd.outlineEnabled = argVal.get<bool>();
-                } else if (argKey == "hatching") {
-                    if (!argVal.is_boolean()) return Error(id, -32602, "'hatching' must be a boolean");
-                    cmd.hatchingEnabled = argVal.get<bool>();
-                } else if (argKey == "wireframe") {
-                    if (!argVal.is_boolean()) return Error(id, -32602, "'wireframe' must be a boolean");
-                    cmd.wireframe = argVal.get<bool>();
-                } else if (argKey == "debugView") {
-                    if (!argVal.is_string()) return Error(id, -32602, "'debugView' must be a string");
-                    cmd.debugView = ParseDebugView(argVal.get_ref<const std::string&>());
-                    if (!cmd.debugView) return Error(id, -32602, "Unsupported debugView");
-                } else if (argKey == "showPerfWindow") {
-                    if (!argVal.is_boolean()) return Error(id, -32602, "'showPerfWindow' must be a boolean");
-                    cmd.showPerfWindow = argVal.get<bool>();
-                } else if (argKey == "cursorLocked") {
-                    if (!argVal.is_boolean()) return Error(id, -32602, "'cursorLocked' must be a boolean");
-                    cmd.cursorLocked = argVal.get<bool>();
-                } else if (argKey == "saveToDisk") {
-                    if (!argVal.is_boolean()) return Error(id, -32602, "'saveToDisk' must be a boolean");
-                    cmd.saveToDisk = argVal.get<bool>();
-                } else {
-                    return Error(id, -32602, "Unexpected argument for set_settings");
-                }
-            }
-            try {
-                impl.RunOnMainThread(stop, [&cmd](EngineContextView engine, IGame& game) {
-                    game.ApplyMcpSettings(engine, cmd);
-                });
-                result["content"] = Json::array({{{"type", "text"}, {"text", "Applied settings"}}});
-            } catch (const std::exception& error) {
-                result["isError"] = true;
-                result["content"] = Json::array({{{"type", "text"}, {"text", error.what()}}});
-            }
-        } else if (toolName == SetSunTool) {
-            McpSunCommand cmd{};
-            for (const auto& [argKey, argVal] : args.items()) {
-                if (argKey == "angle") {
-                    if (!argVal.is_number()) return Error(id, -32602, "'angle' must be a number");
-                    cmd.angleRadians = argVal.get<float>();
-                } else if (argKey == "orbitEnabled") {
-                    if (!argVal.is_boolean()) return Error(id, -32602, "'orbitEnabled' must be a boolean");
-                    cmd.orbitEnabled = argVal.get<bool>();
-                } else {
-                    return Error(id, -32602, "Unexpected argument for set_sun");
-                }
-            }
-            try {
-                impl.RunOnMainThread(stop, [&cmd](EngineContextView, IGame& game) {
-                    game.ApplyMcpSun(cmd);
-                });
-                result["content"] = Json::array({{{"type", "text"}, {"text", "Updated sun"}}});
-            } catch (const std::exception& error) {
-                result["isError"] = true;
-                result["content"] = Json::array({{{"type", "text"}, {"text", error.what()}}});
-            }
-        } else {
-            return Error(id, -32602, "Unknown tool");
+        if (!ok) {
+            return err;
         }
     } else {
         return Error(id, -32601, "Method not found");
@@ -1139,7 +1173,9 @@ bool WriteResponse(HANDLE output, const Json& response) {
 }
 
 void McpServer::Impl::Serve(HANDLE input, HANDLE output, std::stop_token stop) {
+    constexpr std::size_t MaxLineBytes = 64u * 1024u;
     bool initialized = false;
+    bool discardingOversized = false;
     std::string line;
     char buffer[4096];
     DWORD bytes = 0;
@@ -1147,10 +1183,31 @@ void McpServer::Impl::Serve(HANDLE input, HANDLE output, std::stop_token stop) {
         std::string_view chunk(buffer, bytes);
         while (!chunk.empty() && !stop.stop_requested()) {
             const auto end = chunk.find('\n');
-            line.append(chunk.substr(0, end));
-            if (line.size() > 64 * 1024) {
-                throw std::runtime_error("MCP request exceeds 64 KiB");
+            if (discardingOversized) {
+                if (end == std::string_view::npos) {
+                    break;
+                }
+                discardingOversized = false;
+                line.clear();
+                chunk.remove_prefix(end + 1);
+                continue;
             }
+
+            const std::size_t partLen = (end == std::string_view::npos) ? chunk.size() : end;
+            if (line.size() + partLen > MaxLineBytes) {
+                line.clear();
+                if (!WriteResponse(output, Error(nullptr, -32600, "MCP request exceeds 64 KiB"))) {
+                    return;
+                }
+                if (end == std::string_view::npos) {
+                    discardingOversized = true;
+                    break;
+                }
+                chunk.remove_prefix(end + 1);
+                continue;
+            }
+
+            line.append(chunk.substr(0, partLen));
             if (end == std::string_view::npos) {
                 break;
             }
@@ -1198,7 +1255,6 @@ McpServer::~McpServer() {
     if (impl_->worker.joinable()) {
         impl_->worker.request_stop();
         const auto thread = impl_->worker.native_handle();
-        // Retry cancellation if shutdown raced with the worker entering a pipe operation.
         do {
             CancelSynchronousIo(thread);
         } while (WaitForSingleObject(thread, 10) == WAIT_TIMEOUT);

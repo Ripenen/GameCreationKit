@@ -7,7 +7,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 #include <stdexcept>
 
 namespace gck::detail3d {
@@ -15,25 +14,9 @@ namespace {
 
 inline constexpr nri::Format TemporalShadowFormat = nri::Format::RG16_SFLOAT;
 
-struct alignas(16) GpuTemporalShadowConstants {
-    Mat4 invView;
-    Mat4 prevView;
-    Mat4 prevViewProj;
-    Mat4 cascadeViewProj[ShadowMapCount];
-    Vec4 cascadeSplits;
-    Vec4 cascadeTexelSizes;
-    Vec4 cascadeInvSizes;
-    Vec4 farShadowParams;
-    Vec4 lightDirAndBias;
-    Vec4 screenParams;
-    Vec4 projParams;
-    Vec4 temporalParams;
-    Vec4 cameraPosAndNormal;
-};
-
 } // namespace
 
-TemporalShadowPass::TemporalShadowPass(GpuContext& gpu) : gpu_(gpu) {
+TemporalShadowPass::TemporalShadowPass(GpuContext& gpu, nri::DescriptorPool* sharedPool) : gpu_(gpu) {
     const auto& core = gpu_.Core();
 
     // 1. Raw pass layout: b0 CBV, t0..t4 (depth + 4 shadow maps), s0 comparison sampler, s1 clamp sampler.
@@ -91,44 +74,17 @@ TemporalShadowPass::TemporalShadowPass(GpuContext& gpu) : gpu_(gpu) {
     CheckNri(core.CreatePipelineLayout(gpu_.Device(), resolveLayoutDesc, resolveLayout_.Out(core)),
         "Create temporal shadow resolve pipeline layout");
 
-    // 3. Descriptor pool & sets
-    const nri::DescriptorPoolDesc poolDesc{
-        .descriptorSetMaxNum = GpuContext::FramesInFlight * 2,
-        .constantBufferMaxNum = GpuContext::FramesInFlight * 2,
-        .textureMaxNum = GpuContext::FramesInFlight * (1 + ShadowMapCount + 2),
-    };
-    CheckNri(core.CreateDescriptorPool(gpu_.Device(), poolDesc, pool_.Out(core)),
-        "Create temporal shadow descriptor pool");
-
-    CheckNri(core.AllocateDescriptorSets(*pool_, *rawLayout_, 0, rawSets_.data(), GpuContext::FramesInFlight, 0),
+    // 3. Allocate sets from shared pool
+    CheckNri(core.AllocateDescriptorSets(*sharedPool, *rawLayout_, 0, rawSets_.data(), GpuContext::FramesInFlight, 0),
         "Allocate temporal shadow raw descriptor sets");
-    CheckNri(core.AllocateDescriptorSets(*pool_, *resolveLayout_, 0, resolveSets_.data(), GpuContext::FramesInFlight, 0),
+    CheckNri(core.AllocateDescriptorSets(*sharedPool, *resolveLayout_, 0, resolveSets_.data(), GpuContext::FramesInFlight, 0),
         "Allocate temporal shadow resolve descriptor sets");
 
     // 4. Persistently mapped constant buffer
-    const auto cbAlign =
-        std::max<std::uint64_t>(256, core.GetDeviceDesc(gpu_.Device()).memoryAlignment.constantBufferOffset);
-    constantStride_ = AlignUp(sizeof(GpuTemporalShadowConstants), cbAlign);
-    const std::uint64_t totalBytes = constantStride_ * GpuContext::FramesInFlight;
-    CheckNri(core.CreateCommittedBuffer(gpu_.Device(), nri::MemoryLocation::HOST_UPLOAD, 0.0f,
-        {.size = totalBytes, .usage = nri::BufferUsageBits::CONSTANT}, constantBuffer_.Out(core)),
-        "Create temporal shadow constant buffer");
-    constantMapped_ = static_cast<std::uint8_t*>(core.MapBuffer(*constantBuffer_, 0, totalBytes));
-    if (!constantMapped_) {
-        throw std::runtime_error("Could not persistently map temporal shadow constant buffer");
-    }
-    for (std::uint32_t i = 0; i < GpuContext::FramesInFlight; ++i) {
-        CheckNri(core.CreateBufferView({
-            .buffer = constantBuffer_.Get(),
-            .type = nri::BufferView::CONSTANT_BUFFER,
-            .offset = constantStride_ * i,
-            .size = constantStride_,
-        }, constantViews_[i].Out(core)), "Create temporal shadow constant buffer view");
-    }
+    constants_.Init(gpu_, "Temporal shadow constant buffer");
 
-    // Bind constant buffer views once for both raw and resolve sets.
     for (std::uint32_t i = 0; i < GpuContext::FramesInFlight; ++i) {
-        const nri::Descriptor* cb = constantViews_[i].Get();
+        const nri::Descriptor* cb = constants_.View(i);
         const nri::UpdateDescriptorRangeDesc updates[] = {
             {.descriptorSet = rawSets_[i], .rangeIndex = 0, .descriptors = &cb, .descriptorNum = 1},
             {.descriptorSet = resolveSets_[i], .rangeIndex = 0, .descriptors = &cb, .descriptorNum = 1},
@@ -168,22 +124,15 @@ TemporalShadowPass::TemporalShadowPass(GpuContext& gpu) : gpu_(gpu) {
         "Create temporal shadow resolve pipeline", resolvePipeline_);
 }
 
-TemporalShadowPass::~TemporalShadowPass() {
-    if (constantMapped_ && constantBuffer_) {
-        gpu_.Core().UnmapBuffer(*constantBuffer_);
-        constantMapped_ = nullptr;
-    }
-}
-
-void TemporalShadowPass::DestroyTargets() noexcept {
+void TemporalShadowPass::DeferDestroyTargets() noexcept {
     for (std::uint32_t i = 0; i < GpuContext::FramesInFlight; ++i) {
-        historySrvs_[i].Reset();
-        historyRtvs_[i].Reset();
-        historyTextures_[i].Reset();
+        if (historySrvs_[i]) gpu_.DeferRelease(std::move(historySrvs_[i]));
+        if (historyRtvs_[i]) gpu_.DeferRelease(std::move(historyRtvs_[i]));
+        if (historyTextures_[i]) gpu_.DeferRelease(std::move(historyTextures_[i]));
     }
-    rawSrv_.Reset();
-    rawRtv_.Reset();
-    rawTexture_.Reset();
+    if (rawSrv_) gpu_.DeferRelease(std::move(rawSrv_));
+    if (rawRtv_) gpu_.DeferRelease(std::move(rawRtv_));
+    if (rawTexture_) gpu_.DeferRelease(std::move(rawTexture_));
     targetSize_ = {};
     rawReady_ = false;
     historyReady_.fill(false);
@@ -197,8 +146,7 @@ bool TemporalShadowPass::EnsureTargets(WindowSize viewport, nri::Descriptor* dep
     }
 
     if (rawTexture_) {
-        gpu_.WaitIdle();
-        DestroyTargets();
+        DeferDestroyTargets();
     }
 
     const auto& core = gpu_.Core();
@@ -238,9 +186,9 @@ bool TemporalShadowPass::EnsureTargets(WindowSize viewport, nri::Descriptor* dep
     rawReady_ = false;
     historyReady_.fill(false);
     hasPrevFrame_ = false;
+    resolveDirty_.fill(true);
 
     UpdateExternalDescriptors(depthSrv, shadowSrvs);
-    UpdateResolveDescriptors();
     return true;
 }
 
@@ -249,40 +197,49 @@ void TemporalShadowPass::UpdateExternalDescriptors(nri::Descriptor* depthSrv,
     if (!depthSrv) {
         return;
     }
+    cachedDepthSrv_ = depthSrv;
+    cachedShadowSrvs_ = shadowSrvs;
+    rawDirty_.fill(true);
+}
+
+void TemporalShadowPass::SyncFrameDescriptors(std::uint32_t frameSlot) {
+    nri::UpdateDescriptorRangeDesc updates[2]{};
+    std::uint32_t count = 0;
+
     const nri::Descriptor* rawTextures[1 + ShadowMapCount]{
-        depthSrv,
-        shadowSrvs[0],
-        shadowSrvs[1],
-        shadowSrvs[2],
-        shadowSrvs[3],
+        cachedDepthSrv_,
+        cachedShadowSrvs_[0],
+        cachedShadowSrvs_[1],
+        cachedShadowSrvs_[2],
+        cachedShadowSrvs_[3],
     };
-    std::array<nri::UpdateDescriptorRangeDesc, GpuContext::FramesInFlight> updates{};
-    for (std::uint32_t i = 0; i < GpuContext::FramesInFlight; ++i) {
-        updates[i] = {
-            .descriptorSet = rawSets_[i],
+    if (rawDirty_[frameSlot] && cachedDepthSrv_) {
+        updates[count++] = {
+            .descriptorSet = rawSets_[frameSlot],
             .rangeIndex = 1,
             .descriptors = rawTextures,
             .descriptorNum = 1 + ShadowMapCount,
         };
+        rawDirty_[frameSlot] = false;
     }
-    gpu_.Core().UpdateDescriptorRanges(updates.data(), static_cast<std::uint32_t>(updates.size()));
-}
 
-void TemporalShadowPass::UpdateResolveDescriptors() {
-    const auto& core = gpu_.Core();
-    for (std::uint32_t i = 0; i < GpuContext::FramesInFlight; ++i) {
-        const std::uint32_t prevIdx = (i + GpuContext::FramesInFlight - 1u) % GpuContext::FramesInFlight;
-        const nri::Descriptor* resolveTextures[2] = {
-            rawSrv_.Get(),
-            historySrvs_[prevIdx].Get(),
-        };
-        const nri::UpdateDescriptorRangeDesc update{
-            .descriptorSet = resolveSets_[i],
+    const std::uint32_t prevIdx = (frameSlot + GpuContext::FramesInFlight - 1u) % GpuContext::FramesInFlight;
+    const nri::Descriptor* resolveTextures[2] = {
+        rawSrv_.Get(),
+        historySrvs_[prevIdx].Get(),
+    };
+    if (resolveDirty_[frameSlot] && rawSrv_) {
+        updates[count++] = {
+            .descriptorSet = resolveSets_[frameSlot],
             .rangeIndex = 1,
             .descriptors = resolveTextures,
             .descriptorNum = 2,
         };
-        core.UpdateDescriptorRanges(&update, 1);
+        resolveDirty_[frameSlot] = false;
+    }
+
+    if (count > 0) {
+        gpu_.Core().UpdateDescriptorRanges(updates, count);
     }
 }
 
@@ -311,6 +268,8 @@ void TemporalShadowPass::EnsureShaderReadState(nri::CommandBuffer& commands) {
 
 void TemporalShadowPass::Execute(nri::CommandBuffer& commands, std::uint32_t frameSlot, bool singleSampleDepth,
     const TemporalShadowInput& input) {
+    SyncFrameDescriptors(frameSlot);
+
     const std::uint32_t prevSlot = (frameSlot + GpuContext::FramesInFlight - 1u) % GpuContext::FramesInFlight;
     const Vec3 camDelta = input.cameraPos - prevCameraPos_;
     const bool teleported = hasPrevFrame_ && (Dot(camDelta, camDelta) > 25.0f);
@@ -349,7 +308,7 @@ void TemporalShadowPass::Execute(nri::CommandBuffer& commands, std::uint32_t fra
     constants.temporalParams = {jitterX, jitterY, blendAlpha, historyValid ? 1.0f : 0.0f};
     constants.cameraPosAndNormal = {input.cameraPos.x, input.cameraPos.y, input.cameraPos.z, 0.020f};
 
-    std::memcpy(constantMapped_ + constantStride_ * frameSlot, &constants, sizeof(GpuTemporalShadowConstants));
+    constants_.Write(frameSlot, constants);
 
     const auto& core = gpu_.Core();
     const nri::Viewport vp{
@@ -385,7 +344,6 @@ void TemporalShadowPass::Execute(nri::CommandBuffer& commands, std::uint32_t fra
         core.CmdBeginRendering(commands, {.colors = &color, .colorNum = 1});
         core.CmdSetViewports(commands, &vp, 1);
         core.CmdSetScissors(commands, &scissor, 1);
-        core.CmdSetDescriptorPool(commands, *pool_);
         core.CmdSetPipelineLayout(commands, nri::BindPoint::GRAPHICS, *rawLayout_);
         core.CmdSetPipeline(commands, singleSampleDepth ? *rawSinglePipeline_ : *rawMsaaPipeline_);
         core.CmdSetDescriptorSet(commands, {.setIndex = 0, .descriptorSet = rawSets_[frameSlot]});
@@ -440,7 +398,6 @@ void TemporalShadowPass::Execute(nri::CommandBuffer& commands, std::uint32_t fra
         core.CmdBeginRendering(commands, {.colors = &color, .colorNum = 1});
         core.CmdSetViewports(commands, &vp, 1);
         core.CmdSetScissors(commands, &scissor, 1);
-        core.CmdSetDescriptorPool(commands, *pool_);
         core.CmdSetPipelineLayout(commands, nri::BindPoint::GRAPHICS, *resolveLayout_);
         core.CmdSetPipeline(commands, *resolvePipeline_);
         core.CmdSetDescriptorSet(commands, {.setIndex = 0, .descriptorSet = resolveSets_[frameSlot]});

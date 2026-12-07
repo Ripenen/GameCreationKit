@@ -9,7 +9,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <type_traits>
 
@@ -67,10 +69,11 @@ public:
     GCK_ENGINE_API void SubmitBatchRaw(std::span<const Job> jobs, JobPriority priority = JobPriority::Frame);
 
     // Waits until counter reaches 0 while helping execute queued jobs on the calling thread.
-    GCK_ENGINE_API void Wait(JobCounter& counter);
+    // maxPriority limits which priority queues can be helped (Frame only helps Frame; Background helps both).
+    GCK_ENGINE_API void Wait(JobCounter& counter, JobPriority maxPriority = JobPriority::Frame);
 
     // Executes one queued job on the calling thread if available. Returns true if work was executed.
-    GCK_ENGINE_API bool TryHelpOne();
+    GCK_ENGINE_API bool TryHelpOne(JobPriority maxPriority = JobPriority::Background);
 
     template <typename Fn>
     static Job MakeJob(Fn&& fn, JobCounter* counter = nullptr) noexcept {
@@ -138,6 +141,8 @@ public:
             std::uint32_t count = 0u;
             std::uint32_t batchSize = 1u;
             Fn* fnPtr = nullptr;
+            std::mutex errorMutex;
+            std::exception_ptr firstError;
         };
 
         ParallelState state{};
@@ -145,18 +150,34 @@ public:
         state.batchSize = effectiveBatch;
         state.fnPtr = &fn;
 
-        const auto runChunks = [](ParallelState* st, std::uint32_t activeWorker) {
+        const auto runChunks = [](ParallelState* st, std::uint32_t activeWorker) noexcept {
             for (;;) {
                 const std::uint32_t begin = st->nextIndex.fetch_add(st->batchSize, std::memory_order_relaxed);
                 if (begin >= st->count) {
                     break;
                 }
                 const std::uint32_t end = std::min(begin + st->batchSize, st->count);
-                InvokeRange(*st->fnPtr, begin, end, activeWorker);
+                try {
+                    InvokeRange(*st->fnPtr, begin, end, activeWorker);
+                } catch (...) {
+                    std::lock_guard<std::mutex> lock(st->errorMutex);
+                    if (!st->firstError) {
+                        st->firstError = std::current_exception();
+                    }
+                    st->nextIndex.store(st->count, std::memory_order_relaxed);
+                    break;
+                }
             }
         };
 
         JobCounter counter{};
+        struct WaitGuard {
+            JobSystem& sys;
+            JobCounter& ctr;
+            JobPriority prio;
+            ~WaitGuard() { sys.Wait(ctr, prio); }
+        } waitGuard{*this, counter, priority};
+
         std::array<Job, 64> helperJobs{};
         ParallelState* statePtr = &state;
         for (std::uint32_t i = 0; i < helperCount; ++i) {
@@ -164,9 +185,12 @@ public:
         }
         SubmitBatchRaw(std::span<const Job>(helperJobs.data(), helperCount), priority);
 
-        // Calling thread immediately participates in chunk execution, then helps wait for completion.
+        // Calling thread immediately participates in chunk execution; WaitGuard waits even on exception.
         runChunks(statePtr, workerIdx);
-        Wait(counter);
+        Wait(counter, priority);
+        if (state.firstError) {
+            std::rethrow_exception(state.firstError);
+        }
     }
 
 private:

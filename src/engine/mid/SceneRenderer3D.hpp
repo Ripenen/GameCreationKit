@@ -11,12 +11,13 @@
 #include "mid/Mesh3D.hpp"
 #include "mid/Object3D.hpp"
 #include "mid/Particles.hpp"
-#include "mid/StylizedEffects.hpp"
+#include "mid/renderer3d/GpuRingBuffer.hpp"
 #include "mid/renderer3d/ResourceStore3D.hpp"
 #include "mid/renderer3d/SceneGpuTypes.hpp"
 
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <span>
 #include <string_view>
@@ -28,11 +29,13 @@ class IblBaker;
 class ParticleRenderer3D;
 class PostProcess3D;
 class ShadowMap3D;
+class ShadowSystem3D;
 class SkinningPass3D;
 class TemporalShadowPass;
 } // namespace detail3d
 
 using TextureCreateRequest3D = detail3d::TextureCreateRequest;
+using MeshUploadRequest3D = detail3d::MeshUploadRequest;
 
 struct ViewmodelRenderSettings {
     float fovYRadians = 0.90f;
@@ -88,7 +91,9 @@ public:
     GCK_ENGINE_API MeshHandle RegisterSkinnedMeshWithLods(const Mesh3DData& baseMesh,
         std::span<const SkinVertexWeights> weights, std::span<const MeshLodLevel> extraLods,
         float baseMinScreenSize = 0.0f);
+    GCK_ENGINE_API std::vector<MeshHandle> RegisterMeshesWithLods(std::span<const MeshUploadRequest3D> requests);
     GCK_ENGINE_API bool UnregisterMesh(MeshHandle handle);
+    GCK_ENGINE_API std::uint32_t UnregisterMeshes(std::span<const MeshHandle> handles);
 
     GCK_ENGINE_API TextureHandle LoadTexture(std::string_view assetPath, bool srgb = true);
     GCK_ENGINE_API std::vector<TextureHandle> LoadTextures(std::span<const std::string_view> assetPaths);
@@ -97,6 +102,7 @@ public:
         bool srgb = true);
     GCK_ENGINE_API std::vector<TextureHandle> CreateTextures(std::span<const TextureCreateRequest3D> requests);
     GCK_ENGINE_API bool UnloadTexture(TextureHandle handle);
+    GCK_ENGINE_API std::uint32_t UnloadTextures(std::span<const TextureHandle> handles);
 
     void SetAtmosphere(const AtmosphereSettings& atmosphere) noexcept {
         // IBL cubemaps depend only on zenith/horizon/ground sky colors (not clouds, sun disc, or fog).
@@ -120,9 +126,6 @@ public:
 
     void SetPostProcess(const PostProcessSettings& settings) noexcept { postProcess_ = settings; }
     const PostProcessSettings& PostProcess() const noexcept { return postProcess_; }
-
-    void SetStylizedEffects(const StylizedPostEffects& effects) noexcept { stylized_ = effects; }
-    const StylizedPostEffects& StylizedEffects() const noexcept { return stylized_; }
 
     GCK_ENGINE_API void SetMsaaMode(MsaaMode mode);
     MsaaMode GetMsaaMode() const noexcept { return MsaaModeFromSamples(msaaSamples_); }
@@ -149,12 +152,12 @@ public:
 #endif
 
     // Executes all offscreen 3D rendering passes before the swap chain render pass:
-    // 1. Re-bakes IBL cubemaps if AtmosphereSettings changed
+    // 1. Re-bakes IBL cubemaps inline if AtmosphereSettings changed
     // 2. Camera + staggered per-cascade CSM frustum culling & GPU instancing batching
-    // 3. 3-Cascade single-sample D16_UNORM CSM depth pass (with cascade time-slicing)
+    // 3. 3-Cascade + Far single-sample D16_UNORM CSM depth pass (with cascade time-slicing)
     // 4. MSAA Depth Pre-pass (Early-Z)
     // 5. Half-res SSAO + separable depth-aware Bilateral Blur (skipped when disabled)
-    // 6. MSAA HDR PBR / Stylized Cel + LocalLights + Rotated Poisson PCF CSM + IBL + Skybox + Fog
+    // 6. MSAA HDR PBR + LocalLights + Temporal Shadow + IBL + Skybox + Fog
     // 7. MSAA Resolve + 5-level Bloom Downsample/Upsample (Bloom skipped when intensity <= 0)
     GCK_ENGINE_API void RenderOffscreenPasses(nri::CommandBuffer& commands, const Camera3D& camera, WindowSize viewport,
         const GlobalLight& light, std::span<const Object3D> objects,
@@ -164,7 +167,7 @@ public:
         const ViewmodelRenderSettings& viewmodelSettings = {},
         std::span<const ParticleRenderData> viewmodelParticles = {});
 
-    // Composites resolved HDR + Bloom with ACES Filmic Tone Mapping and sRGB output inside swap chain pass.
+    // Composites resolved HDR + Bloom with Tone Mapping and sRGB output inside swap chain pass.
     GCK_ENGINE_API void Draw(nri::CommandBuffer& commands, nri::Format colorFormat);
 
 private:
@@ -173,6 +176,7 @@ private:
         std::uint32_t baseIndex = 0;
         std::uint32_t indexCount = 0;
         std::uint32_t objectIndex = 0;
+        float distSq = 0.0f;
         bool isSkinned = false;
     };
 
@@ -182,16 +186,14 @@ private:
         std::uint32_t indexCount = 0;
         std::uint32_t baseInstance = 0;
         std::uint32_t instanceCount = 0;
+        float minDistSq = std::numeric_limits<float>::max();
         bool isSkinned = false;
     };
 
     SceneRenderer3D(GpuContext& gpu, std::uint32_t initialObjectCapacity);
 
     void Initialize();
-    void CreateConstantAndLightBuffers();
-    void EnsureObjectBufferCapacity(std::uint32_t requiredObjects);
-    void EnsureInstanceIndexBufferCapacity(std::uint32_t requiredIndices);
-    void UpdateFrameDescriptorSets();
+    void SyncFrameDescriptorSet(std::uint32_t frameSlot);
     void CreateShadowPipeline();
     void CreateMsaaPipelines();
 
@@ -204,23 +206,11 @@ private:
     AtmosphereSettings atmosphere_{};
     SsaoSettings ssao_{};
     PostProcessSettings postProcess_{};
-    StylizedPostEffects stylized_{};
     RenderStats3D lastStats_{};
     bool iblDirty_ = false;
     bool frameRendered_ = false;
-    bool hasShadowLightBasis_ = false;
-    Vec3 shadowLightDir_{0.4f, -1.0f, 0.3f};
-    Vec3 shadowLightRight_{1.0f, 0.0f, 0.0f};
-    Vec3 shadowLightUp_{0.0f, 1.0f, 0.0f};
     std::uint32_t preparedFrameSlot_ = 0;
-
-    // Staggered CSM + cached Far Shadow state
-    std::uint64_t shadowFrameIndex_ = 0;
-    std::array<bool, ShadowMapCount> cascadeValid_{};
-    std::array<Mat4, ShadowMapCount> cachedCascadeViewProj_{};
-    std::array<float, ShadowMapCount> cachedCascadeTexelSizes_{};
-    std::array<Vec3, ShadowMapCount> cachedCascadeCenters_{};
-    std::array<float, ShadowMapCount> cachedCascadeRadii_{};
+    std::array<bool, GpuContext::FramesInFlight> frameSetsDirty_{{true, true}};
 
     // Destruction order: submodules/pipelines/resources destroyed before pool/layouts.
     NriPipelineLayout shadowLayout_;
@@ -235,9 +225,7 @@ private:
 
     NriPipeline shadowPipeline_;
     NriPipeline depthPrepassPipeline_;
-    NriPipeline depthNormalPrepassPipeline_;
     NriPipeline mainPipeline_;
-    NriPipeline celPipeline_;
     NriPipeline skyboxPipeline_;
 #ifndef NDEBUG
     NriPipeline wireframePipeline_;
@@ -246,31 +234,14 @@ private:
 #endif
 
     // Persistently mapped frame buffers
-    NriBuffer sceneConstantBuffer_;
-    std::uint8_t* sceneConstantMapped_ = nullptr;
-    std::uint64_t sceneConstantStride_ = 0;
-    std::array<NriDescriptor, GpuContext::FramesInFlight> sceneConstantViews_{};
-    std::array<NriDescriptor, GpuContext::FramesInFlight> viewmodelSceneConstantViews_{};
-
-    NriBuffer localLightBuffer_;
-    std::uint8_t* localLightMapped_ = nullptr;
-    std::uint64_t localLightFrameStride_ = 0;
-    std::array<NriDescriptor, GpuContext::FramesInFlight> localLightViews_{};
-
-    NriBuffer objectBuffer_;
-    std::uint8_t* objectMapped_ = nullptr;
-    std::uint32_t objectCapacity_ = 0;
-    std::uint64_t objectFrameStride_ = 0;
-    std::array<NriDescriptor, GpuContext::FramesInFlight> objectBufferViews_{};
-
-    NriBuffer instanceIndexBuffer_;
-    std::uint8_t* instanceIndexMapped_ = nullptr;
-    std::uint32_t instanceIndexCapacity_ = 0;
-    std::uint64_t instanceIndexFrameStride_ = 0;
-    std::array<NriDescriptor, GpuContext::FramesInFlight> instanceIndexViews_{};
+    detail3d::ConstantRingBuffer<detail3d::GpuSceneConstants, 2> sceneConstants_;
+    detail3d::MappedStructuredRingBuffer<detail3d::GpuLocalLight> localLights_;
+    detail3d::MappedStructuredRingBuffer<detail3d::GpuObjectData> objects_;
+    detail3d::MappedStructuredRingBuffer<std::uint32_t> instanceIndices_;
 
     // Internal subsystems
     std::unique_ptr<detail3d::ShadowMap3D> shadowMap_;
+    std::unique_ptr<detail3d::ShadowSystem3D> shadowSystem_;
     std::unique_ptr<detail3d::TemporalShadowPass> temporalShadowPass_;
     std::unique_ptr<detail3d::IblBaker> ibl_;
     std::unique_ptr<detail3d::ResourceStore3D> resources_;

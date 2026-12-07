@@ -4,10 +4,12 @@
 #include "low/GpuContext.hpp"
 #include "low/NriUnique.hpp"
 #include "mid/Mesh3D.hpp"
+#include "mid/renderer3d/GpuRingBuffer.hpp"
 #include "mid/renderer3d/ResourceStore3D.hpp"
 
 #include <array>
 #include <cstdint>
+#include <unordered_map>
 #include <vector>
 
 namespace gck::detail3d {
@@ -17,8 +19,8 @@ namespace gck::detail3d {
 // transformed Vertex3D into per-frame vertex buffers shared by shadow, pre-pass, and HDR passes.
 class SkinningPass3D final {
 public:
-    explicit SkinningPass3D(GpuContext& gpu);
-    ~SkinningPass3D();
+    SkinningPass3D(GpuContext& gpu, nri::DescriptorPool* sharedPool);
+    ~SkinningPass3D() = default;
 
     SkinningPass3D(const SkinningPass3D&) = delete;
     SkinningPass3D& operator=(const SkinningPass3D&) = delete;
@@ -55,21 +57,30 @@ private:
         std::uint32_t boneOffset = 0;
     };
 
+    struct BonePaletteKey {
+        const Mat4* srcMatrices = nullptr;
+        std::uint32_t jointCount = 0;
+        bool operator==(const BonePaletteKey&) const noexcept = default;
+    };
+
+    struct BonePaletteKeyHash {
+        std::size_t operator()(const BonePaletteKey& k) const noexcept {
+            const std::size_t h1 = std::hash<const void*>{}(k.srcMatrices);
+            const std::size_t h2 = std::hash<std::uint32_t>{}(k.jointCount);
+            return h1 ^ (h2 * 0x9e3779b97f4a7c15ull + (h1 << 6) + (h1 >> 2));
+        }
+    };
+
     void EnsureBoneCapacity(std::uint32_t requiredBones);
     void EnsureOutputVertexCapacity(std::uint32_t frameSlot, std::uint32_t requiredVertices);
 
     GpuContext& gpu_;
     NriPipelineLayout layout_;
     NriPipeline pipeline_;
-    NriDescriptorPool pool_;
     std::array<nri::DescriptorSet*, GpuContext::FramesInFlight> sets_{};
 
     // Persistently mapped bone palette buffer (FramesInFlight slices)
-    NriBuffer boneBuffer_;
-    std::uint8_t* boneMapped_ = nullptr;
-    std::uint32_t boneCapacity_ = 0;
-    std::uint64_t boneFrameStride_ = 0;
-    std::array<NriDescriptor, GpuContext::FramesInFlight> boneViews_{};
+    MappedStructuredRingBuffer<Mat4> boneRing_;
 
     // Per-frame output vertex buffers written by compute and read as VERTEX_BUFFER
     std::array<NriBuffer, GpuContext::FramesInFlight> outputVertexBuffers_{};
@@ -83,6 +94,7 @@ private:
     // Reusable per-frame scratch arrays (zero heap allocations after warmup)
     std::vector<DispatchEntry> dispatches_;
     std::vector<BoneUploadEntry> boneUploads_;
+    std::unordered_map<BonePaletteKey, std::uint32_t, BonePaletteKeyHash> boneLookup_;
     std::uint32_t totalOutputVertices_ = 0;
     std::uint32_t totalBoneCount_ = 0;
 };

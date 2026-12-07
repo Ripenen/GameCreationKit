@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -91,6 +92,31 @@ RawImage WrapStbiImage(stbi_uc* rawPixels, int width, int height, std::string_vi
     return img;
 }
 
+template <typename Container>
+bool ReadWholeFile(const std::filesystem::path& filePath, Container& out) {
+    out.clear();
+    std::FILE* rawFile = nullptr;
+    if (_wfopen_s(&rawFile, filePath.c_str(), L"rb") != 0 || !rawFile) {
+        return false;
+    }
+    const std::unique_ptr<std::FILE, decltype(&std::fclose)> file(rawFile, &std::fclose);
+
+    if (_fseeki64(file.get(), 0, SEEK_END) != 0) {
+        return false;
+    }
+    const __int64 fileSize = _ftelli64(file.get());
+    if (fileSize < 0 || _fseeki64(file.get(), 0, SEEK_SET) != 0) {
+        return false;
+    }
+
+    out.resize(static_cast<std::size_t>(fileSize));
+    if (fileSize > 0 && std::fread(out.data(), 1, out.size(), file.get()) != out.size()) {
+        out.clear();
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 std::optional<std::string_view> ImportConfig::GetString(std::string_view keyLower) const noexcept {
@@ -121,9 +147,12 @@ std::optional<int> ImportConfig::GetInt(std::string_view keyLower) const noexcep
     if (!val || val->empty()) {
         return std::nullopt;
     }
+    const std::string buf(*val);
     char* endPtr = nullptr;
-    const long parsed = std::strtol(std::string(*val).c_str(), &endPtr, 10);
-    if (!endPtr || *endPtr != '\0') {
+    errno = 0;
+    const long parsed = std::strtol(buf.c_str(), &endPtr, 10);
+    if (errno == ERANGE || !endPtr || endPtr == buf.c_str() || *endPtr != '\0' ||
+        parsed < (std::numeric_limits<int>::min)() || parsed > (std::numeric_limits<int>::max)()) {
         return std::nullopt;
     }
     return static_cast<int>(parsed);
@@ -239,55 +268,11 @@ bool HasExtensionCI(const std::filesystem::path& path, std::string_view expected
 }
 
 bool ReadFileBytes(const std::filesystem::path& filePath, std::vector<std::uint8_t>& outBytes) {
-    std::FILE* rawFile = nullptr;
-    if (_wfopen_s(&rawFile, filePath.c_str(), L"rb") != 0 || !rawFile) {
-        return false;
-    }
-    const std::unique_ptr<std::FILE, decltype(&std::fclose)> file(rawFile, &std::fclose);
-
-    if (_fseeki64(file.get(), 0, SEEK_END) != 0) {
-        return false;
-    }
-    const __int64 fileSize = _ftelli64(file.get());
-    if (fileSize < 0) {
-        return false;
-    }
-    if (_fseeki64(file.get(), 0, SEEK_SET) != 0) {
-        return false;
-    }
-
-    outBytes.resize(static_cast<std::size_t>(fileSize));
-    if (fileSize > 0 && std::fread(outBytes.data(), 1, outBytes.size(), file.get()) != outBytes.size()) {
-        outBytes.clear();
-        return false;
-    }
-    return true;
+    return ReadWholeFile(filePath, outBytes);
 }
 
 bool ReadFileToString(const std::filesystem::path& filePath, std::string& outText) {
-    std::FILE* rawFile = nullptr;
-    if (_wfopen_s(&rawFile, filePath.c_str(), L"rb") != 0 || !rawFile) {
-        return false;
-    }
-    const std::unique_ptr<std::FILE, decltype(&std::fclose)> file(rawFile, &std::fclose);
-
-    if (_fseeki64(file.get(), 0, SEEK_END) != 0) {
-        return false;
-    }
-    const __int64 fileSize = _ftelli64(file.get());
-    if (fileSize < 0) {
-        return false;
-    }
-    if (_fseeki64(file.get(), 0, SEEK_SET) != 0) {
-        return false;
-    }
-
-    outText.resize(static_cast<std::size_t>(fileSize));
-    if (fileSize > 0 && std::fread(outText.data(), 1, outText.size(), file.get()) != outText.size()) {
-        outText.clear();
-        return false;
-    }
-    return true;
+    return ReadWholeFile(filePath, outText);
 }
 
 void WriteFileBytesAtomic(const std::filesystem::path& filePath, std::span<const std::uint8_t> bytes) {
@@ -303,24 +288,28 @@ void WriteFileBytesAtomic(const std::filesystem::path& filePath, std::span<const
     const std::uint64_t tid = static_cast<std::uint64_t>(GetCurrentThreadId());
     const std::filesystem::path tmpPath = filePath.wstring() + L".tmp." + std::to_wstring(tid);
 
-    {
-        std::FILE* rawFile = nullptr;
-        if (_wfopen_s(&rawFile, tmpPath.c_str(), L"wb") != 0 || !rawFile) {
-            throw std::runtime_error("Failed to open output file for writing: " + WideToUtf8(filePath.wstring()));
+    try {
+        {
+            std::FILE* rawFile = nullptr;
+            if (_wfopen_s(&rawFile, tmpPath.c_str(), L"wb") != 0 || !rawFile) {
+                throw std::runtime_error("Failed to open output file for writing: " + WideToUtf8(filePath.wstring()));
+            }
+            const std::unique_ptr<std::FILE, decltype(&std::fclose)> file(rawFile, &std::fclose);
+            if (!bytes.empty() && std::fwrite(bytes.data(), 1, bytes.size(), file.get()) != bytes.size()) {
+                throw std::runtime_error("Failed to write output file: " + WideToUtf8(filePath.wstring()));
+            }
+            if (std::fflush(file.get()) != 0) {
+                throw std::runtime_error("Failed to flush output file: " + WideToUtf8(filePath.wstring()));
+            }
         }
-        const std::unique_ptr<std::FILE, decltype(&std::fclose)> file(rawFile, &std::fclose);
-        if (!bytes.empty() && std::fwrite(bytes.data(), 1, bytes.size(), file.get()) != bytes.size()) {
-            throw std::runtime_error("Failed to write output file: " + WideToUtf8(filePath.wstring()));
-        }
-        if (std::fflush(file.get()) != 0) {
-            throw std::runtime_error("Failed to flush output file: " + WideToUtf8(filePath.wstring()));
-        }
-    }
 
-    if (!MoveFileExW(tmpPath.c_str(), filePath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        if (!MoveFileExW(tmpPath.c_str(), filePath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            throw std::runtime_error("Failed to commit output file: " + WideToUtf8(filePath.wstring()));
+        }
+    } catch (...) {
         std::error_code ec;
         std::filesystem::remove(tmpPath, ec);
-        throw std::runtime_error("Failed to commit output file: " + WideToUtf8(filePath.wstring()));
+        throw;
     }
 }
 
@@ -649,6 +638,31 @@ RawImage BuildFbxOrmImage(const RawImage* occImg, const RawImage* roughImg, cons
         }
     }
     return out;
+}
+
+template <typename Container>
+bool ReadWholeFile(const std::filesystem::path& filePath, Container& out) {
+    out.clear();
+    std::FILE* rawFile = nullptr;
+    if (_wfopen_s(&rawFile, filePath.c_str(), L"rb") != 0 || !rawFile) {
+        return false;
+    }
+    const std::unique_ptr<std::FILE, decltype(&std::fclose)> file(rawFile, &std::fclose);
+
+    if (_fseeki64(file.get(), 0, SEEK_END) != 0) {
+        return false;
+    }
+    const __int64 fileSize = _ftelli64(file.get());
+    if (fileSize < 0 || _fseeki64(file.get(), 0, SEEK_SET) != 0) {
+        return false;
+    }
+
+    out.resize(static_cast<std::size_t>(fileSize));
+    if (fileSize > 0 && std::fread(out.data(), 1, out.size(), file.get()) != out.size()) {
+        out.clear();
+        return false;
+    }
+    return true;
 }
 
 } // namespace gck::cooker

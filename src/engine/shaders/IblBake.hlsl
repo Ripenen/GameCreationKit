@@ -1,20 +1,13 @@
-static const float PI = 3.14159265359;
+#include "CommonMath.hlsli"
 
 cbuffer IblBakeConstants : register(b0, space1) {
-    float4 skyZenithColor;     // rgb = sRGB zenith color, w = output width/height
-    float4 skyHorizonColor;    // rgb = sRGB horizon color, w = roughness (for prefilter)
-    float4 groundHorizonColor; // rgb = sRGB ground color, w = unused
+    float4 skyZenithColor;     // rgb = linear zenith color, w = output width/height
+    float4 skyHorizonColor;    // rgb = linear horizon color, w = roughness (for prefilter)
+    float4 groundHorizonColor; // rgb = linear ground color, w = unused
 };
 
 RWTexture2D<float2> brdfLutOut : register(u0, space0);
 RWTexture2DArray<float4> cubeOut : register(u0, space0);
-
-float3 SrgbToLinear(float3 srgb) {
-    float3 c = max(srgb, 0.0);
-    float3 lo = c / 12.92;
-    float3 hi = pow((c + 0.055) / 1.055, 2.4);
-    return lerp(hi, lo, step(c, 0.04045));
-}
 
 float RadicalInverseVdC(uint bits) {
     bits = (bits << 16u) | (bits >> 16u);
@@ -59,9 +52,9 @@ float3 CubeFaceDir(uint face, float2 uv) {
 }
 
 float3 EvaluateIblSky(float3 dir) {
-    float3 zenith = SrgbToLinear(skyZenithColor.rgb);
-    float3 horizon = SrgbToLinear(skyHorizonColor.rgb);
-    float3 ground = SrgbToLinear(groundHorizonColor.rgb);
+    float3 zenith = skyZenithColor.rgb;
+    float3 horizon = skyHorizonColor.rgb;
+    float3 ground = groundHorizonColor.rgb;
 
     float up = dir.y;
     if (up >= 0.0) {

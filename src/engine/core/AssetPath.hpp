@@ -10,6 +10,9 @@
 
 namespace gck {
 
+// Returns the directory containing the running executable (cached).
+GCK_ENGINE_API const std::filesystem::path& ExecutableDirectory();
+
 // Resolves a loose asset file under <exe>/assets/ or ./assets/.
 // Throws std::invalid_argument on invalid/escaping paths and std::runtime_error if not found.
 GCK_ENGINE_API std::filesystem::path ResolveAssetPath(std::string_view resourceName);

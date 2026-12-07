@@ -5,18 +5,10 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
-#include <limits>
-#include <numeric>
 #include <stdexcept>
 
 namespace gck::detail3d {
 namespace {
-
-float SrgbToLinearFloat(float srgb) noexcept {
-    const float c = std::max(srgb, 0.0f);
-    return c <= 0.04045f ? (c / 12.92f) : std::pow((c + 0.055f) / 1.055f, 2.4f);
-}
 
 GpuParticleData PackParticle(const ParticleRenderData& p, const ResourceStore3D& resources) noexcept {
     const std::uint32_t textureSlot =
@@ -49,20 +41,9 @@ ParticleRenderer3D::ParticleRenderer3D(GpuContext& gpu, nri::DescriptorPool* sha
     additiveIndices_.reserve(512);
     CreateLayouts(sharedPool);
     CreatePipelines();
-    CreateConstantBuffer();
-    EnsureParticleBufferCapacity(512);
-}
-
-ParticleRenderer3D::~ParticleRenderer3D() {
-    const auto& core = gpu_.Core();
-    if (particleMapped_ && particleBuffer_) {
-        core.UnmapBuffer(*particleBuffer_);
-        particleMapped_ = nullptr;
-    }
-    if (constantMapped_ && constantBuffer_) {
-        core.UnmapBuffer(*constantBuffer_);
-        constantMapped_ = nullptr;
-    }
+    constantRing_.Init(gpu_, "3D particle constant buffer");
+    particleRing_.EnsureCapacity(gpu_, 512, 512, "Create 3D particle structured buffer");
+    descriptorsDirty_.fill(true);
 }
 
 void ParticleRenderer3D::CreateLayouts(nri::DescriptorPool* sharedPool) {
@@ -112,8 +93,8 @@ void ParticleRenderer3D::CreateLayouts(nri::DescriptorPool* sharedPool) {
 
 void ParticleRenderer3D::CreatePipelines() {
     const auto& core = gpu_.Core();
-    alphaPipeline_.Reset();
-    additivePipeline_.Reset();
+    if (alphaPipeline_) gpu_.DeferRelease(std::move(alphaPipeline_));
+    if (additivePipeline_) gpu_.DeferRelease(std::move(additivePipeline_));
 
     const nri::ShaderDesc shaders[] = {
         {nri::StageBits::VERTEX_SHADER, ParticleVS, sizeof(ParticleVS)},
@@ -166,114 +147,6 @@ void ParticleRenderer3D::SetMsaaSamples(std::uint8_t samples) {
     CreatePipelines();
 }
 
-void ParticleRenderer3D::CreateConstantBuffer() {
-    const auto& core = gpu_.Core();
-    const auto cbAlign =
-        std::max<std::uint64_t>(256, core.GetDeviceDesc(gpu_.Device()).memoryAlignment.constantBufferOffset);
-    constantStride_ = AlignUp(sizeof(GpuParticleConstants), cbAlign);
-    const std::uint64_t totalBytes = constantStride_ * GpuContext::FramesInFlight;
-
-    CheckNri(core.CreateCommittedBuffer(gpu_.Device(), nri::MemoryLocation::HOST_UPLOAD, 0.0f,
-        {.size = totalBytes, .usage = nri::BufferUsageBits::CONSTANT}, constantBuffer_.Out(core)),
-        "Create 3D particle constant buffer");
-    constantMapped_ = static_cast<std::uint8_t*>(core.MapBuffer(*constantBuffer_, 0, totalBytes));
-    if (!constantMapped_) {
-        throw std::runtime_error("Could not persistently map 3D particle constant buffer");
-    }
-
-    for (std::uint32_t i = 0; i < GpuContext::FramesInFlight; ++i) {
-        CheckNri(core.CreateBufferView({
-            .buffer = constantBuffer_.Get(),
-            .type = nri::BufferView::CONSTANT_BUFFER,
-            .offset = constantStride_ * i,
-            .size = constantStride_,
-        }, constantViews_[i].Out(core)), "Create 3D particle constant buffer view");
-    }
-}
-
-void ParticleRenderer3D::EnsureParticleBufferCapacity(std::uint32_t requiredParticles) {
-    if (requiredParticles <= particleCapacity_) {
-        return;
-    }
-
-    std::uint32_t newCapacity = particleCapacity_ ? particleCapacity_ : 512;
-    while (newCapacity < requiredParticles) {
-        if (newCapacity > std::numeric_limits<std::uint32_t>::max() / 2) {
-            newCapacity = requiredParticles;
-            break;
-        }
-        newCapacity *= 2;
-    }
-
-    const auto& core = gpu_.Core();
-    if (particleBuffer_) {
-        gpu_.WaitIdle();
-    }
-
-    const std::uint64_t srvAlign = std::max<std::uint64_t>(
-        1, core.GetDeviceDesc(gpu_.Device()).memoryAlignment.bufferShaderResourceOffset);
-    const std::uint64_t frameAlign = std::lcm<std::uint64_t>(sizeof(GpuParticleData), srvAlign);
-    const std::uint64_t newFrameStride = AlignUp(
-        static_cast<std::uint64_t>(newCapacity) * sizeof(GpuParticleData), frameAlign);
-    const std::uint64_t totalBytes = newFrameStride * GpuContext::FramesInFlight;
-
-    NriBuffer newBuffer;
-    CheckNri(core.CreateCommittedBuffer(gpu_.Device(), nri::MemoryLocation::HOST_UPLOAD, 0.0f,
-        {
-            .size = totalBytes,
-            .structureStride = sizeof(GpuParticleData),
-            .usage = nri::BufferUsageBits::SHADER_RESOURCE,
-        }, newBuffer.Out(core)), "Create 3D particle structured buffer");
-
-    auto* newMapped = static_cast<std::uint8_t*>(core.MapBuffer(*newBuffer, 0, totalBytes));
-    if (!newMapped) {
-        throw std::runtime_error("Could not persistently map 3D particle buffer");
-    }
-
-    std::array<NriDescriptor, GpuContext::FramesInFlight> newViews{};
-    try {
-        for (std::uint32_t i = 0; i < GpuContext::FramesInFlight; ++i) {
-            CheckNri(core.CreateBufferView({
-                .buffer = newBuffer.Get(),
-                .type = nri::BufferView::STRUCTURED_BUFFER,
-                .offset = newFrameStride * i,
-                .size = static_cast<std::uint64_t>(newCapacity) * sizeof(GpuParticleData),
-                .structureStride = sizeof(GpuParticleData),
-            }, newViews[i].Out(core)), "Create 3D particle structured buffer view");
-        }
-    } catch (...) {
-        core.UnmapBuffer(*newBuffer);
-        throw;
-    }
-
-    if (particleMapped_ && particleBuffer_) {
-        core.UnmapBuffer(*particleBuffer_);
-        particleMapped_ = nullptr;
-    }
-    particleViews_ = std::move(newViews);
-    particleBuffer_ = std::move(newBuffer);
-    particleMapped_ = newMapped;
-    particleCapacity_ = newCapacity;
-    particleFrameStride_ = newFrameStride;
-    UpdateDescriptors();
-}
-
-void ParticleRenderer3D::UpdateDescriptors() {
-    if (!constantViews_[0] || !particleViews_[0]) {
-        return;
-    }
-    const auto& core = gpu_.Core();
-    for (std::uint32_t i = 0; i < GpuContext::FramesInFlight; ++i) {
-        const nri::Descriptor* cbView = constantViews_[i].Get();
-        const nri::Descriptor* sbView = particleViews_[i].Get();
-        const nri::UpdateDescriptorRangeDesc updates[] = {
-            {.descriptorSet = particleSets_[i], .rangeIndex = 0, .descriptors = &cbView, .descriptorNum = 1},
-            {.descriptorSet = particleSets_[i], .rangeIndex = 1, .descriptors = &sbView, .descriptorNum = 1},
-        };
-        core.UpdateDescriptorRanges(updates, 2);
-    }
-}
-
 void ParticleRenderer3D::PrepareFrame(std::uint32_t frameSlot, const Camera3D& camera, const Mat4& viewProj,
     const AtmosphereSettings& atmosphere, const ResourceStore3D& resources,
     std::span<const ParticleRenderData> particles) {
@@ -307,9 +180,21 @@ void ParticleRenderer3D::PrepareFrame(std::uint32_t frameSlot, const Camera3D& c
         return a.distSq > b.distSq;
     });
 
-    EnsureParticleBufferCapacity(total);
-    auto* mapped = reinterpret_cast<GpuParticleData*>(particleMapped_ + particleFrameStride_ * frameSlot);
+    if (particleRing_.EnsureCapacity(gpu_, total, 512, "Create 3D particle structured buffer")) {
+        descriptorsDirty_.fill(true);
+    }
+    if (descriptorsDirty_[frameSlot]) {
+        const nri::Descriptor* cbView = constantRing_.View(frameSlot);
+        const nri::Descriptor* sbView = particleRing_.View(frameSlot);
+        const nri::UpdateDescriptorRangeDesc updates[] = {
+            {.descriptorSet = particleSets_[frameSlot], .rangeIndex = 0, .descriptors = &cbView, .descriptorNum = 1},
+            {.descriptorSet = particleSets_[frameSlot], .rangeIndex = 1, .descriptors = &sbView, .descriptorNum = 1},
+        };
+        gpu_.Core().UpdateDescriptorRanges(updates, 2);
+        descriptorsDirty_[frameSlot] = false;
+    }
 
+    GpuParticleData* mapped = particleRing_.FramePtr(frameSlot);
     std::uint32_t writeIdx = 0;
     for (const AlphaSortRef& ref : alphaRefs_) {
         mapped[writeIdx++] = PackParticle(particles[ref.index], resources);
@@ -325,24 +210,18 @@ void ParticleRenderer3D::PrepareFrame(std::uint32_t frameSlot, const Camera3D& c
     const Vec3 camUp = Normalize(camera.Up(), {0.0f, 1.0f, 0.0f});
 
     const float fogW = std::clamp(atmosphere.fogColorWeight, 0.0f, 1.0f);
-    const float linHorizonR = SrgbToLinearFloat(atmosphere.skyHorizonColor.r);
-    const float linHorizonG = SrgbToLinearFloat(atmosphere.skyHorizonColor.g);
-    const float linHorizonB = SrgbToLinearFloat(atmosphere.skyHorizonColor.b);
-    const float linFogR = SrgbToLinearFloat(atmosphere.fogColor.r);
-    const float linFogG = SrgbToLinearFloat(atmosphere.fogColor.g);
-    const float linFogB = SrgbToLinearFloat(atmosphere.fogColor.b);
+    const Vec3 linHorizon = SrgbToLinearVec3({
+        atmosphere.skyHorizonColor.r, atmosphere.skyHorizonColor.g, atmosphere.skyHorizonColor.b});
+    const Vec3 linFog = SrgbToLinearVec3({
+        atmosphere.fogColor.r, atmosphere.fogColor.g, atmosphere.fogColor.b});
+    const Vec3 blendedFog = LerpVec3(linHorizon, linFog, fogW);
 
     const GpuParticleConstants constants{
         .viewProj = viewProj,
         .cameraRightAndNear = {camRight.x, camRight.y, camRight.z, camera.nearPlane},
         .cameraUpAndFar = {camUp.x, camUp.y, camUp.z, camera.farPlane},
         .cameraPosAndFogStart = {camera.position.x, camera.position.y, camera.position.z, atmosphere.fogStart},
-        .fogColorAndDensity = {
-            linHorizonR + (linFogR - linHorizonR) * fogW,
-            linHorizonG + (linFogG - linHorizonG) * fogW,
-            linHorizonB + (linFogB - linHorizonB) * fogW,
-            atmosphere.fogDensity,
-        },
+        .fogColorAndDensity = {blendedFog.x, blendedFog.y, blendedFog.z, atmosphere.fogDensity},
         .fogRangeAndOpacity = {
             atmosphere.fogEnd,
             atmosphere.fogMaxOpacity,
@@ -356,7 +235,7 @@ void ParticleRenderer3D::PrepareFrame(std::uint32_t frameSlot, const Camera3D& c
             0.0f,
         },
     };
-    std::memcpy(constantMapped_ + constantStride_ * frameSlot, &constants, sizeof(constants));
+    constantRing_.Write(frameSlot, constants);
 }
 
 void ParticleRenderer3D::Draw(nri::CommandBuffer& commands, std::uint32_t frameSlot) {

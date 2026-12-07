@@ -69,6 +69,15 @@ struct ParticleEmitter {
     float accumulator = 0.0f;
 };
 
+struct ParticleEmitterHandle {
+    static constexpr std::uint32_t InvalidIndex = UINT32_MAX;
+    std::uint32_t index = InvalidIndex;
+    std::uint32_t generation = 0;
+
+    constexpr bool IsValid() const noexcept { return index != InvalidIndex && generation != 0; }
+    constexpr bool operator==(const ParticleEmitterHandle&) const noexcept = default;
+};
+
 struct ParticleRenderData {
     Vec3 position{0.0f, 0.0f, 0.0f};
     float size = 0.1f;
@@ -95,14 +104,12 @@ public:
     GCK_ENGINE_API void EmitBurst(const ParticleSpawnDesc& desc, std::uint32_t count);
     GCK_ENGINE_API void Clear() noexcept;
 
-    GCK_ENGINE_API std::size_t AddEmitter(const ParticleEmitter& emitter);
-    GCK_ENGINE_API void RemoveEmitter(std::size_t index);
+    GCK_ENGINE_API ParticleEmitterHandle AddEmitter(const ParticleEmitter& emitter);
+    GCK_ENGINE_API void RemoveEmitter(ParticleEmitterHandle handle) noexcept;
     GCK_ENGINE_API void ClearEmitters() noexcept;
 
-    ParticleEmitter& Emitter(std::size_t index) { return emitters_.at(index); }
-    const ParticleEmitter& Emitter(std::size_t index) const { return emitters_.at(index); }
-    std::span<ParticleEmitter> Emitters() noexcept { return emitters_; }
-    std::span<const ParticleEmitter> Emitters() const noexcept { return emitters_; }
+    GCK_ENGINE_API ParticleEmitter* Emitter(ParticleEmitterHandle handle) noexcept;
+    GCK_ENGINE_API const ParticleEmitter* Emitter(ParticleEmitterHandle handle) const noexcept;
 
     std::size_t ActiveCount() const noexcept { return particles_.size(); }
     std::size_t MaxParticles() const noexcept { return maxParticles_; }
@@ -131,13 +138,20 @@ private:
         std::uint8_t flipbookRows = 1;
     };
 
+    struct EmitterSlot {
+        ParticleEmitter emitter{};
+        std::uint32_t generation = 1;
+        bool occupied = false;
+    };
+
     float NextFloat01() noexcept;
     float NextSigned01() noexcept;
     float RangeFloat(float a, float b) noexcept;
 
     std::vector<Particle> particles_;
     std::vector<ParticleRenderData> renderData_;
-    std::vector<ParticleEmitter> emitters_;
+    std::vector<EmitterSlot> emitters_;
+    std::vector<std::uint32_t> freeEmitterSlots_;
     std::size_t maxParticles_ = 0;
     std::uint32_t rngState_ = 0x5EED1234u;
 };

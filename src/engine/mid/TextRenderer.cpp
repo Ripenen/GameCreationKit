@@ -30,45 +30,68 @@ struct TextVertex {
 
 std::uint32_t DecodeUtf8(std::string_view text, std::size_t& pos) noexcept {
     const unsigned char b0 = static_cast<unsigned char>(text[pos++]);
-    if (b0 < 0x80) {
+    if (b0 < 0x80u) {
         return b0;
     }
-    if ((b0 & 0xE0) == 0xC0 && pos < text.size()) {
-        const unsigned char b1 = static_cast<unsigned char>(text[pos]);
-        if ((b1 & 0xC0) == 0x80) {
-            ++pos;
-            return ((static_cast<std::uint32_t>(b0 & 0x1F) << 6) | static_cast<std::uint32_t>(b1 & 0x3F));
+    auto isCont = [](unsigned char b) noexcept { return (b & 0xC0u) == 0x80u; };
+    if (b0 >= 0xC2u && b0 <= 0xDFu) {
+        if (pos < text.size()) {
+            const unsigned char b1 = static_cast<unsigned char>(text[pos]);
+            if (isCont(b1)) {
+                ++pos;
+                return (static_cast<std::uint32_t>(b0 & 0x1Fu) << 6u) | static_cast<std::uint32_t>(b1 & 0x3Fu);
+            }
         }
-    } else if ((b0 & 0xF0) == 0xE0 && pos + 1 < text.size()) {
-        const unsigned char b1 = static_cast<unsigned char>(text[pos]);
-        const unsigned char b2 = static_cast<unsigned char>(text[pos + 1]);
-        if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80) {
-            pos += 2;
-            return ((static_cast<std::uint32_t>(b0 & 0x0F) << 12) |
-                (static_cast<std::uint32_t>(b1 & 0x3F) << 6) |
-                static_cast<std::uint32_t>(b2 & 0x3F));
-        }
-    } else if ((b0 & 0xF8) == 0xF0 && pos + 2 < text.size()) {
-        const unsigned char b1 = static_cast<unsigned char>(text[pos]);
-        const unsigned char b2 = static_cast<unsigned char>(text[pos + 1]);
-        const unsigned char b3 = static_cast<unsigned char>(text[pos + 2]);
-        if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80) {
-            pos += 3;
-            return ((static_cast<std::uint32_t>(b0 & 0x07) << 18) |
-                (static_cast<std::uint32_t>(b1 & 0x3F) << 12) |
-                (static_cast<std::uint32_t>(b2 & 0x3F) << 6) |
-                static_cast<std::uint32_t>(b3 & 0x3F));
-        }
+        return 0xFFFDu;
     }
-    return 0xFFFD;
+    if (b0 >= 0xE0u && b0 <= 0xEFu) {
+        if (pos + 1u < text.size()) {
+            const unsigned char b1 = static_cast<unsigned char>(text[pos]);
+            const unsigned char b2 = static_cast<unsigned char>(text[pos + 1u]);
+            const bool validB1 = isCont(b1) &&
+                !(b0 == 0xE0u && b1 < 0xA0u) &&
+                !(b0 == 0xEDu && b1 >= 0xA0u);
+            if (validB1 && isCont(b2)) {
+                pos += 2u;
+                return (static_cast<std::uint32_t>(b0 & 0x0Fu) << 12u) |
+                    (static_cast<std::uint32_t>(b1 & 0x3Fu) << 6u) |
+                    static_cast<std::uint32_t>(b2 & 0x3Fu);
+            }
+        }
+        return 0xFFFDu;
+    }
+    if (b0 >= 0xF0u && b0 <= 0xF4u) {
+        if (pos + 2u < text.size()) {
+            const unsigned char b1 = static_cast<unsigned char>(text[pos]);
+            const unsigned char b2 = static_cast<unsigned char>(text[pos + 1u]);
+            const unsigned char b3 = static_cast<unsigned char>(text[pos + 2u]);
+            const bool validB1 = isCont(b1) &&
+                !(b0 == 0xF0u && b1 < 0x90u) &&
+                !(b0 == 0xF4u && b1 > 0x8Fu);
+            if (validB1 && isCont(b2) && isCont(b3)) {
+                pos += 3u;
+                return (static_cast<std::uint32_t>(b0 & 0x07u) << 18u) |
+                    (static_cast<std::uint32_t>(b1 & 0x3Fu) << 12u) |
+                    (static_cast<std::uint32_t>(b2 & 0x3Fu) << 6u) |
+                    static_cast<std::uint32_t>(b3 & 0x3Fu);
+            }
+        }
+        return 0xFFFDu;
+    }
+    return 0xFFFDu;
 }
 
 float MeasureLineWidth(std::string_view line, const FontGlyphTable& table, float scaleX) noexcept {
     float width = 0.0f;
+    const float tabAdvance = table.Lookup(' ').advance * 4.0f * scaleX;
     std::size_t pos = 0;
     while (pos < line.size()) {
         const std::uint32_t cp = DecodeUtf8(line, pos);
         if (cp == '\r') {
+            continue;
+        }
+        if (cp == '\t') {
+            width += tabAdvance;
             continue;
         }
         width += table.Lookup(cp).advance * scaleX;
@@ -77,15 +100,6 @@ float MeasureLineWidth(std::string_view line, const FontGlyphTable& table, float
 }
 
 } // namespace
-
-TextRenderer::GpuFont::~GpuFont() {
-    if (view) {
-        core.DestroyDescriptor(view);
-    }
-    if (atlas) {
-        core.DestroyTexture(atlas);
-    }
-}
 
 const TextRenderer::GpuFont* TextRenderer::FontFamily::SelectVariant(float desiredPixelHeight) const noexcept {
     if (variants.empty()) {
@@ -130,46 +144,48 @@ void TextRenderer::Initialize() {
         .descriptorSetNum = 1,
         .shaderStages = nri::StageBits::VERTEX_SHADER | nri::StageBits::FRAGMENT_SHADER,
     };
-    CheckNri(core.CreatePipelineLayout(gpu_.Device(), layout, layout_), "Create text pipeline layout");
+    CheckNri(core.CreatePipelineLayout(gpu_.Device(), layout, layout_.Out(core)), "Create text pipeline layout");
 
     const std::uint32_t maxAtlases = std::max<std::uint32_t>(fontCapacity_, 1u) * MaxVariantsPerFont;
     const nri::DescriptorPoolDesc pool{.descriptorSetMaxNum = maxAtlases, .textureMaxNum = maxAtlases};
-    CheckNri(core.CreateDescriptorPool(gpu_.Device(), pool, pool_), "Create text descriptor pool");
+    CheckNri(core.CreateDescriptorPool(gpu_.Device(), pool, pool_.Out(core)), "Create text descriptor pool");
 
     EnsureGeometryCapacity(std::max<std::uint32_t>(initialGlyphCapacity_, 64));
 }
 
 TextRenderer::~TextRenderer() {
-    const auto& core = gpu_.Core();
     gpu_.WaitIdle();
+    if (vertexBuffer_ && vertexMapped_) {
+        gpu_.Core().UnmapBuffer(*vertexBuffer_);
+        vertexMapped_ = nullptr;
+    }
 #ifndef NDEBUG
-    if (wireframePipeline_) {
-        core.DestroyPipeline(wireframePipeline_);
-    }
+    wireframePipeline_.Reset();
 #endif
-    if (pipeline_) {
-        core.DestroyPipeline(pipeline_);
-    }
-    if (vertexBuffer_) {
-        if (vertexMapped_) {
-            core.UnmapBuffer(*vertexBuffer_);
-            vertexMapped_ = nullptr;
-        }
-        core.DestroyBuffer(vertexBuffer_);
-    }
-    if (indexBuffer_) {
-        core.DestroyBuffer(indexBuffer_);
-    }
-    if (pool_) {
-        core.DestroyDescriptorPool(pool_);
-    }
+    pipeline_.Reset();
+    vertexBuffer_.Reset();
+    indexBuffer_.Reset();
     fonts_.clear();
-    if (layout_) {
-        core.DestroyPipelineLayout(layout_);
-    }
+    pool_.Reset();
+    layout_.Reset();
 }
 
 nri::DescriptorSet* TextRenderer::AcquireDescriptorSet() {
+    const std::uint64_t currentFrame = gpu_.FrameIndex();
+    std::size_t write = 0;
+    for (std::size_t i = 0; i < retiredDescriptorSets_.size(); ++i) {
+        const RetiredDescriptorSet& entry = retiredDescriptorSets_[i];
+        if (currentFrame >= entry.retireFrame &&
+            (currentFrame - entry.retireFrame) >= GpuContext::FramesInFlight) {
+            if (entry.set) {
+                freeDescriptorSets_.push_back(entry.set);
+            }
+        } else {
+            retiredDescriptorSets_[write++] = entry;
+        }
+    }
+    retiredDescriptorSets_.resize(write);
+
     if (!freeDescriptorSets_.empty()) {
         nri::DescriptorSet* reused = freeDescriptorSets_.back();
         freeDescriptorSets_.pop_back();
@@ -182,21 +198,21 @@ nri::DescriptorSet* TextRenderer::AcquireDescriptorSet() {
 }
 
 void TextRenderer::EnsureGeometryCapacity(std::uint32_t requiredQuads) {
+    constexpr std::uint32_t kMaxQuads = std::numeric_limits<std::uint32_t>::max() / 6u;
+    if (requiredQuads > kMaxQuads) {
+        throw std::runtime_error("Text glyph capacity exceeds 32-bit index buffer limit");
+    }
     if (requiredQuads <= quadCapacity_) {
         return;
     }
 
     std::uint32_t newCapacity = quadCapacity_ ? quadCapacity_ : 64;
     while (newCapacity < requiredQuads) {
-        if (newCapacity > std::numeric_limits<std::uint32_t>::max() / 2) {
+        if (newCapacity > kMaxQuads / 2u) {
             newCapacity = requiredQuads;
             break;
         }
-        newCapacity *= 2;
-    }
-
-    if (vertexBuffer_ || indexBuffer_) {
-        gpu_.WaitIdle();
+        newCapacity *= 2u;
     }
 
     const auto& core = gpu_.Core();
@@ -204,40 +220,35 @@ void TextRenderer::EnsureGeometryCapacity(std::uint32_t requiredQuads) {
         4 * sizeof(TextVertex);
     const std::uint64_t indexBytes = static_cast<std::uint64_t>(newCapacity) * 6 * sizeof(std::uint32_t);
 
-    nri::Buffer* newVertexBuffer = nullptr;
+    NriBuffer newVertexBuffer;
     CheckNri(core.CreateCommittedBuffer(gpu_.Device(), nri::MemoryLocation::HOST_UPLOAD, 0.0f,
-        {.size = vertexBytes, .usage = nri::BufferUsageBits::VERTEX}, newVertexBuffer),
+        {.size = vertexBytes, .usage = nri::BufferUsageBits::VERTEX}, newVertexBuffer.Out(core)),
         "Create text vertex buffer");
 
     auto* newVertexMapped = static_cast<std::uint8_t*>(core.MapBuffer(*newVertexBuffer, 0, vertexBytes));
     if (!newVertexMapped) {
-        core.DestroyBuffer(newVertexBuffer);
         throw std::runtime_error("Could not persistently map the text vertex buffer");
     }
 
-    nri::Buffer* newIndexBuffer = nullptr;
-    const nri::Result indexResult = core.CreateCommittedBuffer(gpu_.Device(), nri::MemoryLocation::DEVICE, 0.0f,
-        {.size = indexBytes, .usage = nri::BufferUsageBits::INDEX}, newIndexBuffer);
-    if (indexResult != nri::Result::SUCCESS) {
-        core.UnmapBuffer(*newVertexBuffer);
-        core.DestroyBuffer(newVertexBuffer);
-        CheckNri(indexResult, "Create text index buffer");
-    }
-
-    std::vector<std::uint32_t> indices(static_cast<std::size_t>(newCapacity) * 6);
-    for (std::uint32_t q = 0; q < newCapacity; ++q) {
-        const std::uint32_t base = q * 4;
-        indices[static_cast<std::size_t>(q) * 6 + 0] = base + 0;
-        indices[static_cast<std::size_t>(q) * 6 + 1] = base + 1;
-        indices[static_cast<std::size_t>(q) * 6 + 2] = base + 2;
-        indices[static_cast<std::size_t>(q) * 6 + 3] = base + 2;
-        indices[static_cast<std::size_t>(q) * 6 + 4] = base + 1;
-        indices[static_cast<std::size_t>(q) * 6 + 5] = base + 3;
-    }
-
+    NriBuffer newIndexBuffer;
     try {
+        CheckNri(core.CreateCommittedBuffer(gpu_.Device(), nri::MemoryLocation::DEVICE, 0.0f,
+            {.size = indexBytes, .usage = nri::BufferUsageBits::INDEX}, newIndexBuffer.Out(core)),
+            "Create text index buffer");
+
+        std::vector<std::uint32_t> indices(static_cast<std::size_t>(newCapacity) * 6);
+        for (std::uint32_t q = 0; q < newCapacity; ++q) {
+            const std::uint32_t base = q * 4;
+            indices[static_cast<std::size_t>(q) * 6 + 0] = base + 0;
+            indices[static_cast<std::size_t>(q) * 6 + 1] = base + 1;
+            indices[static_cast<std::size_t>(q) * 6 + 2] = base + 2;
+            indices[static_cast<std::size_t>(q) * 6 + 3] = base + 2;
+            indices[static_cast<std::size_t>(q) * 6 + 4] = base + 1;
+            indices[static_cast<std::size_t>(q) * 6 + 5] = base + 3;
+        }
+
         const BufferUploadSlice indexUpload{
-            .dst = newIndexBuffer,
+            .dst = newIndexBuffer.Get(),
             .dstOffset = 0,
             .data = indices.data(),
             .size = indexBytes,
@@ -247,8 +258,6 @@ void TextRenderer::EnsureGeometryCapacity(std::uint32_t requiredQuads) {
         gpu_.UploadResources({}, std::span<const BufferUploadSlice>(&indexUpload, 1));
     } catch (...) {
         core.UnmapBuffer(*newVertexBuffer);
-        core.DestroyBuffer(newVertexBuffer);
-        core.DestroyBuffer(newIndexBuffer);
         throw;
     }
 
@@ -257,14 +266,14 @@ void TextRenderer::EnsureGeometryCapacity(std::uint32_t requiredQuads) {
             core.UnmapBuffer(*vertexBuffer_);
             vertexMapped_ = nullptr;
         }
-        core.DestroyBuffer(vertexBuffer_);
+        gpu_.DeferRelease(std::move(vertexBuffer_));
     }
     if (indexBuffer_) {
-        core.DestroyBuffer(indexBuffer_);
+        gpu_.DeferRelease(std::move(indexBuffer_));
     }
-    vertexBuffer_ = newVertexBuffer;
+    vertexBuffer_ = std::move(newVertexBuffer);
     vertexMapped_ = newVertexMapped;
-    indexBuffer_ = newIndexBuffer;
+    indexBuffer_ = std::move(newIndexBuffer);
     quadCapacity_ = newCapacity;
 }
 
@@ -290,8 +299,8 @@ void TextRenderer::LoadFontSizes(std::string_view resourceName, std::span<const 
     std::vector<float> sizesToBake;
     sizesToBake.reserve(bakedPixelHeights.size());
     for (const float h : bakedPixelHeights) {
-        if (h <= 0.0f) {
-            throw std::invalid_argument("Font pixel height must be positive");
+        if (!std::isfinite(h) || h <= 0.0f) {
+            throw std::invalid_argument("Font pixel height must be finite and positive");
         }
         const bool alreadyInBatch = std::any_of(sizesToBake.begin(), sizesToBake.end(),
             [h](float v) noexcept { return std::abs(v - h) < 0.25f; });
@@ -327,7 +336,7 @@ void TextRenderer::LoadFontSizes(std::string_view resourceName, std::span<const 
     uploads.reserve(bakedList.size() * BakedFontAtlas::MipCount);
 
     for (const BakedFontAtlas& baked : bakedList) {
-        auto font = std::make_unique<GpuFont>(core);
+        auto font = std::make_unique<GpuFont>();
         font->pixelHeight = baked.pixelHeight;
         font->ascent = baked.ascent;
         font->descent = baked.descent;
@@ -344,11 +353,11 @@ void TextRenderer::LoadFontSizes(std::string_view resourceName, std::span<const 
             .layerNum = 1,
             .sampleNum = 1,
         };
-        CheckNri(core.CreateCommittedTexture(gpu_.Device(), nri::MemoryLocation::DEVICE, 0.0f, desc, font->atlas),
+        CheckNri(core.CreateCommittedTexture(gpu_.Device(), nri::MemoryLocation::DEVICE, 0.0f, desc, font->atlas.Out(core)),
             "Create font atlas texture");
 
         uploads.push_back({
-            .dst = font->atlas,
+            .dst = font->atlas.Get(),
             .data = baked.r8Pixels.data(),
             .rowPitch = baked.atlasWidth,
             .width = baked.atlasWidth,
@@ -361,7 +370,7 @@ void TextRenderer::LoadFontSizes(std::string_view resourceName, std::span<const 
             mipW = std::max<std::uint16_t>(mipW / 2, 1);
             mipH = std::max<std::uint16_t>(mipH / 2, 1);
             uploads.push_back({
-                .dst = font->atlas,
+                .dst = font->atlas.Get(),
                 .data = baked.mipPixels[m - 1].data(),
                 .rowPitch = mipW,
                 .width = mipW,
@@ -371,26 +380,38 @@ void TextRenderer::LoadFontSizes(std::string_view resourceName, std::span<const 
         }
 
         const nri::TextureViewDesc view{
-            .texture = font->atlas,
+            .texture = font->atlas.Get(),
             .type = nri::TextureView::TEXTURE,
             .mipNum = static_cast<nri::Dim_t>(BakedFontAtlas::MipCount),
             .planes = nri::PlaneBits::COLOR,
         };
-        CheckNri(core.CreateTextureView(view, font->view), "Create font atlas texture view");
+        CheckNri(core.CreateTextureView(view, font->view.Out(core)), "Create font atlas texture view");
         newVariants.push_back(std::move(font));
     }
 
     gpu_.UploadResources(uploads, {});
 
+    std::vector<nri::Descriptor*> viewPtrs;
+    viewPtrs.reserve(newVariants.size());
     std::vector<nri::UpdateDescriptorRangeDesc> updates;
     updates.reserve(newVariants.size());
-    for (auto& variant : newVariants) {
-        variant->set = AcquireDescriptorSet();
-        updates.push_back({
-            .descriptorSet = variant->set,
-            .descriptors = &variant->view,
-            .descriptorNum = 1,
-        });
+    try {
+        for (auto& variant : newVariants) {
+            variant->set = AcquireDescriptorSet();
+            viewPtrs.push_back(variant->view.Get());
+            updates.push_back({
+                .descriptorSet = variant->set,
+                .descriptors = &viewPtrs.back(),
+                .descriptorNum = 1,
+            });
+        }
+    } catch (...) {
+        for (auto& variant : newVariants) {
+            if (variant->set) {
+                freeDescriptorSets_.push_back(variant->set);
+            }
+        }
+        throw;
     }
     core.UpdateDescriptorRanges(updates.data(), static_cast<std::uint32_t>(updates.size()));
     allocatedAtlases_ += static_cast<std::uint32_t>(newVariants.size());
@@ -411,10 +432,15 @@ bool TextRenderer::UnloadFont(std::string_view resourceName) {
         return false;
     }
 
-    gpu_.WaitIdle();
-    for (const auto& variant : it->second.variants) {
+    for (auto& variant : it->second.variants) {
         if (variant->set) {
-            freeDescriptorSets_.push_back(variant->set);
+            retiredDescriptorSets_.push_back({gpu_.FrameIndex(), variant->set});
+        }
+        if (variant->view) {
+            gpu_.DeferRelease(std::move(variant->view));
+        }
+        if (variant->atlas) {
+            gpu_.DeferRelease(std::move(variant->atlas));
         }
     }
     allocatedAtlases_ -= static_cast<std::uint32_t>(it->second.variants.size());
@@ -422,7 +448,7 @@ bool TextRenderer::UnloadFont(std::string_view resourceName) {
     return true;
 }
 
-nri::Pipeline* TextRenderer::BuildPipeline(nri::Format format, bool wireframe) {
+NriPipeline TextRenderer::BuildPipeline(nri::Format format, bool wireframe) {
     const nri::VertexAttributeDesc attributes[] = {
         {.d3d = {"POSITION", 0}, .vk = {0}, .offset = static_cast<std::uint32_t>(offsetof(TextVertex, ndcX)),
             .format = nri::Format::RG32_SFLOAT, .streamIndex = 0},
@@ -464,7 +490,7 @@ nri::Pipeline* TextRenderer::BuildPipeline(nri::Format format, bool wireframe) {
         .blendEnabled = !wireframe,
     };
     const nri::GraphicsPipelineDesc desc{
-        .pipelineLayout = layout_,
+        .pipelineLayout = layout_.Get(),
         .vertexInput = &vertexInput,
         .inputAssembly = {.topology = nri::Topology::TRIANGLE_LIST},
         .rasterization = {
@@ -476,30 +502,28 @@ nri::Pipeline* TextRenderer::BuildPipeline(nri::Format format, bool wireframe) {
         .shaderNum = 2,
     };
 
-    nri::Pipeline* result = nullptr;
-    CheckNri(gpu_.Core().CreateGraphicsPipeline(gpu_.Device(), desc, result),
+    NriPipeline result;
+    CheckNri(gpu_.Core().CreateGraphicsPipeline(gpu_.Device(), desc, result.Out(gpu_.Core())),
         wireframe ? "Create text wireframe pipeline" : "Create text pipeline");
     return result;
 }
 
 void TextRenderer::CreatePipeline(nri::Format format) {
-    nri::Pipeline* replacement = BuildPipeline(format, false);
+    NriPipeline replacement = BuildPipeline(format, false);
     if (pipeline_) {
-        gpu_.WaitIdle();
-        gpu_.Core().DestroyPipeline(pipeline_);
+        gpu_.DeferRelease(std::move(pipeline_));
     }
-    pipeline_ = replacement;
+    pipeline_ = std::move(replacement);
     pipelineFormat_ = format;
 }
 
 #ifndef NDEBUG
 void TextRenderer::CreateWireframePipeline(nri::Format format) {
-    nri::Pipeline* replacement = BuildPipeline(format, true);
+    NriPipeline replacement = BuildPipeline(format, true);
     if (wireframePipeline_) {
-        gpu_.WaitIdle();
-        gpu_.Core().DestroyPipeline(wireframePipeline_);
+        gpu_.DeferRelease(std::move(wireframePipeline_));
     }
-    wireframePipeline_ = replacement;
+    wireframePipeline_ = std::move(replacement);
     wireframePipelineFormat_ = format;
 }
 #endif
@@ -512,28 +536,35 @@ void TextRenderer::Warmup(nri::Format format) {
 
 void TextRenderer::Draw(nri::CommandBuffer& commands, WindowSize viewport, nri::Format format,
     std::span<const Text> texts) {
-    if (texts.empty()) {
+    if (texts.empty() || viewport.width == 0 || viewport.height == 0) {
         return;
     }
 
     // Upper bound in O(texts.size()): UTF-8 byte length is always >= visible glyph count.
     std::size_t maxQuads = 0;
     for (const Text& text : texts) {
-        if (text.fontSizePixels > 0.0f) {
+        if (std::isfinite(text.fontSizePixels) && text.fontSizePixels > 0.0f) {
             maxQuads += text.Content().size();
         }
     }
     if (maxQuads == 0) {
         return;
     }
-    if (maxQuads > std::numeric_limits<std::uint32_t>::max()) {
-        throw std::runtime_error("Text glyph count exceeds 32-bit range");
+    constexpr std::uint32_t kMaxQuadsLimit = std::numeric_limits<std::uint32_t>::max() / 6u;
+    const std::uint64_t frameIndex = gpu_.FrameIndex();
+    if (frameIndex != lastDrawFrame_) {
+        lastDrawFrame_ = frameIndex;
+        frameQuadCursor_ = 0;
+    }
+    if (maxQuads > static_cast<std::size_t>(kMaxQuadsLimit - frameQuadCursor_)) {
+        throw std::runtime_error("Text glyph count exceeds 32-bit index buffer limit");
     }
 
     if (format != pipelineFormat_) {
         CreatePipeline(format);
     }
-    EnsureGeometryCapacity(static_cast<std::uint32_t>(maxQuads));
+    const std::uint32_t requiredQuads = frameQuadCursor_ + static_cast<std::uint32_t>(maxQuads);
+    EnsureGeometryCapacity(requiredQuads);
 
     const auto& core = gpu_.Core();
     const std::uint64_t frameOffsetBytes = static_cast<std::uint64_t>(gpu_.FrameSlot()) * quadCapacity_ *
@@ -546,13 +577,13 @@ void TextRenderer::Draw(nri::CommandBuffer& commands, WindowSize viewport, nri::
     const float invH = 1.0f / viewH;
 
     batches_.clear();
-    std::uint32_t writtenQuads = 0;
+    std::uint32_t writtenQuads = frameQuadCursor_;
     const FontFamily* cachedFamily = nullptr;
     std::string_view cachedName;
 
     for (const Text& text : texts) {
         const std::string_view content = text.Content();
-        if (content.empty() || text.fontSizePixels <= 0.0f) {
+        if (content.empty() || !std::isfinite(text.fontSizePixels) || text.fontSizePixels <= 0.0f) {
             continue;
         }
         const std::string_view fontName = text.FontResourceName();
@@ -617,10 +648,15 @@ void TextRenderer::Draw(nri::CommandBuffer& commands, WindowSize viewport, nri::
                 }
             }
 
+            const float tabAdvance = cachedFont->glyphTable.Lookup(' ').advance * 4.0f * scaleX;
             std::size_t pos = 0;
             while (pos < line.size()) {
                 const std::uint32_t cp = DecodeUtf8(line, pos);
                 if (cp == '\r') {
+                    continue;
+                }
+                if (cp == '\t') {
+                    penX += tabAdvance;
                     continue;
                 }
                 const GlyphMetrics& g = cachedFont->glyphTable.Lookup(cp);
@@ -659,12 +695,13 @@ void TextRenderer::Draw(nri::CommandBuffer& commands, WindowSize viewport, nri::
         }
     }
 
+    frameQuadCursor_ = writtenQuads;
     if (batches_.empty()) {
         return;
     }
 
     const nri::VertexBufferDesc vertexBuffer{
-        .buffer = vertexBuffer_,
+        .buffer = vertexBuffer_.Get(),
         .offset = frameOffsetBytes,
         .stride = sizeof(TextVertex),
     };
@@ -702,7 +739,7 @@ void TextRenderer::Draw(nri::CommandBuffer& commands, WindowSize viewport, nri::
 
 float TextRenderer::MeasureTextWidth(std::string_view resourceName, std::string_view text,
     float fontSizePixels) const noexcept {
-    if (text.empty() || fontSizePixels <= 0.0f) {
+    if (text.empty() || !std::isfinite(fontSizePixels) || fontSizePixels <= 0.0f) {
         return 0.0f;
     }
     const auto it = fonts_.find(resourceName);

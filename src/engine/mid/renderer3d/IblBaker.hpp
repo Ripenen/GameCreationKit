@@ -13,13 +13,19 @@ namespace gck::detail3d {
 // and the compute pipelines used to bake them from procedural AtmosphereSettings.
 class IblBaker final {
 public:
-    explicit IblBaker(GpuContext& gpu);
+    IblBaker(GpuContext& gpu, nri::DescriptorPool* sharedPool);
     ~IblBaker() = default;
 
     IblBaker(const IblBaker&) = delete;
     IblBaker& operator=(const IblBaker&) = delete;
 
+    // Immediate synchronous bake (used during Warmup outside frame command recording).
     void Bake(const AtmosphereSettings& atmosphere, bool includeBrdfLut);
+
+    // Records IBL bake compute dispatches + barriers into an active frame command buffer
+    // (shared descriptor pool must already be bound on commands).
+    void RecordBake(nri::CommandBuffer& commands, const AtmosphereSettings& atmosphere, bool includeBrdfLut);
+
     bool IsInitialized() const noexcept { return initialized_; }
 
     nri::Descriptor* BrdfLutSrv() const noexcept { return brdfLutSrv_.Get(); }
@@ -28,11 +34,11 @@ public:
 
 private:
     GpuContext& gpu_;
+    nri::DescriptorPool* sharedPool_ = nullptr;
     bool initialized_ = false;
 
-    // Declared in destruction-safe order (layouts/pool destroyed after pipelines/textures/views).
+    // Declared in destruction-safe order (layouts destroyed after pipelines/textures/views).
     NriPipelineLayout bakeLayout_;
-    NriDescriptorPool pool_;
 
     NriTexture brdfLutTexture_;
     NriDescriptor brdfLutUav_;

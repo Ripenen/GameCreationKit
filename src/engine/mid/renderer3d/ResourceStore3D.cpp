@@ -27,11 +27,39 @@ nri::Format GtexFormatToNri(GtexPixelFormat format) noexcept {
     }
 }
 
-std::uint64_t ComputeTextureCacheKey(std::string_view assetPath) {
-    const std::string cookedPath = MapSourceToCookedPath(assetPath);
-    const std::uint64_t hash = HashAssetPath(cookedPath);
-    return hash != 0u ? hash : 1u;
+std::uint32_t GrowCapacitySafe(std::uint32_t current, std::uint32_t required, std::uint32_t initialMin,
+    std::uint64_t elementSize) {
+    std::uint32_t next = current ? current : initialMin;
+    while (next < required) {
+        if (next > std::numeric_limits<std::uint32_t>::max() / 2) {
+            next = required;
+            break;
+        }
+        next *= 2;
+    }
+    if (static_cast<std::uint64_t>(next) > std::numeric_limits<std::uint64_t>::max() / elementSize) {
+        throw std::overflow_error("GPU buffer capacity byte size overflow");
+    }
+    return next;
 }
+
+struct PreparedMeshBatchItem {
+    std::vector<std::uint32_t> combinedIndices;
+    std::span<const std::uint32_t> uploadIndices;
+    std::span<const Vertex3D> vertices;
+    std::span<const SkinVertexWeights> weights;
+    std::array<MeshLodRange, MaxMeshLods> lodRanges{};
+    std::uint32_t lodCount = 1;
+    std::uint32_t vCount = 0;
+    std::uint32_t lod0IndexCount = 0;
+    std::uint32_t totalICount = 0;
+    std::uint32_t baseVertex = 0;
+    std::uint32_t baseIndex = 0;
+    std::uint32_t baseSkinWeight = 0xFFFFFFFFu;
+    bool hasSkinning = false;
+    Vec3 center{0.0f, 0.0f, 0.0f};
+    float boundingRadius = 1.0f;
+};
 
 } // namespace
 
@@ -39,6 +67,24 @@ ResourceStore3D::ResourceStore3D(GpuContext& gpu, nri::DescriptorSet* materialTe
     : gpu_(gpu), materialTextureSet_(materialTextureSet) {
     CreateDefaultTextures();
     EnsureMeshBufferCapacity(2048, 6144);
+}
+
+void ResourceStore3D::ProcessDeferredFrees(bool forceAll) noexcept {
+    const std::uint64_t nowFrame = gpu_.FrameIndex();
+    while (!pendingMeshFrees_.empty() && (forceAll || nowFrame >= pendingMeshFrees_.front().readyFrame)) {
+        const PendingMeshFree& f = pendingMeshFrees_.front();
+        vertexAllocator_.Free(f.baseVertex, f.vertexCount);
+        indexAllocator_.Free(f.baseIndex, f.totalIndexCount);
+        if (f.hasSkinning) {
+            skinWeightAllocator_.Free(f.baseSkinWeight, f.vertexCount);
+        }
+        pendingMeshFrees_.erase(pendingMeshFrees_.begin());
+    }
+    while (!pendingTextureSlotFrees_.empty() &&
+        (forceAll || nowFrame >= pendingTextureSlotFrees_.front().readyFrame)) {
+        freeTextureSlots_.push_back(pendingTextureSlotFrees_.front().slotIndex);
+        pendingTextureSlotFrees_.erase(pendingTextureSlotFrees_.begin());
+    }
 }
 
 void ResourceStore3D::CreateDefaultTextures() {
@@ -82,7 +128,6 @@ void ResourceStore3D::CreateDefaultTextures() {
         };
     }
 
-    // Batch-upload all 3 neutral defaults in a single GPU submit.
     gpu_.UploadResources(uploads, {});
 
     for (const DefaultSpec& spec : specs) {
@@ -120,15 +165,8 @@ void ResourceStore3D::EnsureMeshBufferCapacity(std::uint32_t requiredVertices, s
         return;
     }
 
-    if (meshBuffersInitialized_) {
-        gpu_.WaitIdle();
-    }
-
     if (growVertices) {
-        std::uint32_t newCapacity = vertexCapacity_ ? vertexCapacity_ : 2048;
-        while (newCapacity < requiredVertices) {
-            newCapacity *= 2;
-        }
+        const std::uint32_t newCapacity = GrowCapacitySafe(vertexCapacity_, requiredVertices, 2048u, sizeof(Vertex3D));
         NriBuffer newBuffer;
         const std::uint64_t bytes = static_cast<std::uint64_t>(newCapacity) * sizeof(Vertex3D);
         CheckNri(core.CreateCommittedBuffer(gpu_.Device(), nri::MemoryLocation::DEVICE, 0.0f,
@@ -158,6 +196,8 @@ void ResourceStore3D::EnsureMeshBufferCapacity(std::uint32_t requiredVertices, s
                 gpu_.CopyBufferRegion(*newBuffer, 0, *vertexBuffer_, 0, copyBytes, kVertexAccess, kVertexAccess);
             }
         }
+        if (vertexBufferSrv_) gpu_.DeferRelease(std::move(vertexBufferSrv_));
+        if (vertexBuffer_) gpu_.DeferRelease(std::move(vertexBuffer_));
         vertexBufferSrv_ = std::move(newSrv);
         vertexBuffer_ = std::move(newBuffer);
         vertexCapacity_ = newCapacity;
@@ -165,10 +205,7 @@ void ResourceStore3D::EnsureMeshBufferCapacity(std::uint32_t requiredVertices, s
     }
 
     if (growIndices) {
-        std::uint32_t newCapacity = indexCapacity_ ? indexCapacity_ : 6144;
-        while (newCapacity < requiredIndices) {
-            newCapacity *= 2;
-        }
+        const std::uint32_t newCapacity = GrowCapacitySafe(indexCapacity_, requiredIndices, 6144u, sizeof(std::uint32_t));
         NriBuffer newBuffer;
         const std::uint64_t bytes = static_cast<std::uint64_t>(newCapacity) * sizeof(std::uint32_t);
         CheckNri(core.CreateCommittedBuffer(gpu_.Device(), nri::MemoryLocation::DEVICE, 0.0f,
@@ -182,6 +219,7 @@ void ResourceStore3D::EnsureMeshBufferCapacity(std::uint32_t requiredVertices, s
                     {nri::AccessBits::INDEX_BUFFER, nri::StageBits::INDEX_INPUT});
             }
         }
+        if (indexBuffer_) gpu_.DeferRelease(std::move(indexBuffer_));
         indexBuffer_ = std::move(newBuffer);
         indexCapacity_ = newCapacity;
     }
@@ -192,14 +230,8 @@ void ResourceStore3D::EnsureSkinWeightCapacity(std::uint32_t requiredSkinVertice
         return;
     }
 
-    if (skinWeightsInitialized_) {
-        gpu_.WaitIdle();
-    }
-
-    std::uint32_t newCapacity = skinWeightCapacity_ ? skinWeightCapacity_ : 2048;
-    while (newCapacity < requiredSkinVertices) {
-        newCapacity *= 2;
-    }
+    const std::uint32_t newCapacity =
+        GrowCapacitySafe(skinWeightCapacity_, requiredSkinVertices, 2048u, sizeof(SkinVertexWeights));
 
     const auto& core = gpu_.Core();
     NriBuffer newBuffer;
@@ -229,6 +261,8 @@ void ResourceStore3D::EnsureSkinWeightCapacity(std::uint32_t requiredSkinVertice
         }
     }
 
+    if (skinWeightSrv_) gpu_.DeferRelease(std::move(skinWeightSrv_));
+    if (skinWeightBuffer_) gpu_.DeferRelease(std::move(skinWeightBuffer_));
     skinWeightSrv_ = std::move(newSrv);
     skinWeightBuffer_ = std::move(newBuffer);
     skinWeightCapacity_ = newCapacity;
@@ -237,103 +271,120 @@ void ResourceStore3D::EnsureSkinWeightCapacity(std::uint32_t requiredSkinVertice
 
 MeshHandle ResourceStore3D::RegisterMesh(const Mesh3DData& data, bool generateLods) {
     (void)generateLods;
-    return RegisterMeshInternal(data, {}, {}, 0.0f);
+    const MeshUploadRequest req{&data, {}, {}, 0.0f};
+    return RegisterMeshesWithLods(std::span<const MeshUploadRequest>(&req, 1))[0];
 }
 
 MeshHandle ResourceStore3D::RegisterMeshWithLods(const Mesh3DData& baseMesh, std::span<const MeshLodLevel> extraLods,
     float baseMinScreenSize) {
-    return RegisterMeshInternal(baseMesh, {}, extraLods, baseMinScreenSize);
+    const MeshUploadRequest req{&baseMesh, {}, extraLods, baseMinScreenSize};
+    return RegisterMeshesWithLods(std::span<const MeshUploadRequest>(&req, 1))[0];
 }
 
 MeshHandle ResourceStore3D::RegisterSkinnedMesh(const Mesh3DData& data, std::span<const SkinVertexWeights> weights,
     bool generateLods) {
     (void)generateLods;
-    return RegisterMeshInternal(data, weights, {}, 0.0f);
+    const MeshUploadRequest req{&data, weights, {}, 0.0f};
+    return RegisterMeshesWithLods(std::span<const MeshUploadRequest>(&req, 1))[0];
 }
 
 MeshHandle ResourceStore3D::RegisterSkinnedMeshWithLods(const Mesh3DData& baseMesh,
     std::span<const SkinVertexWeights> weights, std::span<const MeshLodLevel> extraLods, float baseMinScreenSize) {
-    return RegisterMeshInternal(baseMesh, weights, extraLods, baseMinScreenSize);
+    const MeshUploadRequest req{&baseMesh, weights, extraLods, baseMinScreenSize};
+    return RegisterMeshesWithLods(std::span<const MeshUploadRequest>(&req, 1))[0];
 }
 
-MeshHandle ResourceStore3D::RegisterMeshInternal(const Mesh3DData& data, std::span<const SkinVertexWeights> weights,
-    std::span<const MeshLodLevel> explicitExtraLods, float baseMinScreenSize) {
-    if (data.vertices.empty() || data.indices.empty()) {
-        throw std::invalid_argument("3D mesh must contain vertices and indices");
+std::vector<MeshHandle> ResourceStore3D::RegisterMeshesWithLods(std::span<const MeshUploadRequest> requests) {
+    if (requests.empty()) {
+        return {};
     }
-    if ((data.indices.size() % 3u) != 0u) {
-        throw std::invalid_argument("3D mesh index count must be a multiple of 3");
-    }
-    const bool hasSkinning = !weights.empty();
-    if (hasSkinning && weights.size() != data.vertices.size()) {
-        throw std::invalid_argument("3D skinned mesh weights count must match vertex count");
-    }
+    ProcessDeferredFrees(false);
 
-    // Compute tight AABB center and bounding sphere radius around that center.
-    Vec3 minPos = data.vertices[0].position;
-    Vec3 maxPos = data.vertices[0].position;
-    for (const Vertex3D& v : data.vertices) {
-        minPos.x = std::min(minPos.x, v.position.x);
-        minPos.y = std::min(minPos.y, v.position.y);
-        minPos.z = std::min(minPos.z, v.position.z);
-        maxPos.x = std::max(maxPos.x, v.position.x);
-        maxPos.y = std::max(maxPos.y, v.position.y);
-        maxPos.z = std::max(maxPos.z, v.position.z);
-    }
-    const Vec3 center = (minPos + maxPos) * 0.5f;
-    float maxRadiusSq = 0.0f;
-    for (const Vertex3D& v : data.vertices) {
-        maxRadiusSq = std::max(maxRadiusSq, LengthSq(v.position - center));
-    }
-    const float boundingRadius = std::sqrt(maxRadiusSq);
+    std::vector<PreparedMeshBatchItem> prepared(requests.size());
+    bool anySkinning = false;
+    for (std::size_t idx = 0; idx < requests.size(); ++idx) {
+        const MeshUploadRequest& req = requests[idx];
+        if (!req.baseMesh || req.baseMesh->vertices.empty() || req.baseMesh->indices.empty()) {
+            throw std::invalid_argument("3D mesh must contain vertices and indices");
+        }
+        const Mesh3DData& data = *req.baseMesh;
+        if ((data.indices.size() % 3u) != 0u) {
+            throw std::invalid_argument("3D mesh index count must be a multiple of 3");
+        }
+        const bool hasSkinning = !req.weights.empty();
+        if (hasSkinning && req.weights.size() != data.vertices.size()) {
+            throw std::invalid_argument("3D skinned mesh weights count must match vertex count");
+        }
+        anySkinning = anySkinning || hasSkinning;
 
-    const auto vCount = static_cast<std::uint32_t>(data.vertices.size());
-    const auto lod0IndexCount = static_cast<std::uint32_t>(data.indices.size());
+        PreparedMeshBatchItem& item = prepared[idx];
+        item.vertices = data.vertices;
+        item.weights = req.weights;
+        item.hasSkinning = hasSkinning;
+        item.vCount = static_cast<std::uint32_t>(data.vertices.size());
+        item.lod0IndexCount = static_cast<std::uint32_t>(data.indices.size());
 
-    // Build contiguous LOD index stream [LOD0 | LOD1 | ... | LODk] sharing the same LOD0 vertex range.
-    std::vector<std::uint32_t> combinedIndices;
-    std::array<MeshLodRange, MaxMeshLods> lodRanges{};
-    std::uint32_t lodCount = 1u;
-    lodRanges[0] = {.baseIndex = 0u, .indexCount = lod0IndexCount, .minScreenSize = 0.0f};
+        Vec3 minPos = data.vertices[0].position;
+        Vec3 maxPos = data.vertices[0].position;
+        for (const Vertex3D& v : data.vertices) {
+            minPos.x = std::min(minPos.x, v.position.x);
+            minPos.y = std::min(minPos.y, v.position.y);
+            minPos.z = std::min(minPos.z, v.position.z);
+            maxPos.x = std::max(maxPos.x, v.position.x);
+            maxPos.y = std::max(maxPos.y, v.position.y);
+            maxPos.z = std::max(maxPos.z, v.position.z);
+        }
+        item.center = (minPos + maxPos) * 0.5f;
+        float maxRadiusSq = 0.0f;
+        for (const Vertex3D& v : data.vertices) {
+            maxRadiusSq = std::max(maxRadiusSq, LengthSq(v.position - item.center));
+        }
+        item.boundingRadius = std::sqrt(maxRadiusSq);
 
-    if (!explicitExtraLods.empty()) {
-        const std::size_t extraCount = std::min<std::size_t>(explicitExtraLods.size(), MaxMeshLods - 1u);
-        std::size_t totalIndices = data.indices.size();
-        for (std::size_t l = 0; l < extraCount; ++l) {
-            const auto& level = explicitExtraLods[l];
-            if (level.indices.empty() || (level.indices.size() % 3u) != 0u) {
-                throw std::invalid_argument("Explicit mesh LOD indices must be non-empty and a multiple of 3");
+        item.lodCount = 1u;
+        item.lodRanges[0] = {.baseIndex = 0u, .indexCount = item.lod0IndexCount, .minScreenSize = 0.0f};
+        if (!req.extraLods.empty()) {
+            const std::size_t extraCount = std::min<std::size_t>(req.extraLods.size(), MaxMeshLods - 1u);
+            std::size_t totalIndices = data.indices.size();
+            for (std::size_t l = 0; l < extraCount; ++l) {
+                const auto& level = req.extraLods[l];
+                if (level.indices.empty() || (level.indices.size() % 3u) != 0u) {
+                    throw std::invalid_argument("Explicit mesh LOD indices must be non-empty and a multiple of 3");
+                }
+                totalIndices += level.indices.size();
             }
-            totalIndices += level.indices.size();
+            item.combinedIndices.reserve(totalIndices);
+            item.combinedIndices.insert(item.combinedIndices.end(), data.indices.begin(), data.indices.end());
+            item.lodRanges[0].minScreenSize = req.baseMinScreenSize;
+            for (std::size_t l = 0; l < extraCount; ++l) {
+                const auto& level = req.extraLods[l];
+                const auto relBase = static_cast<std::uint32_t>(item.combinedIndices.size());
+                const auto count = static_cast<std::uint32_t>(level.indices.size());
+                item.combinedIndices.insert(item.combinedIndices.end(), level.indices.begin(), level.indices.end());
+                item.lodRanges[item.lodCount++] = {.baseIndex = relBase, .indexCount = count,
+                    .minScreenSize = level.minScreenSize};
+            }
+            item.lodRanges[item.lodCount - 1u].minScreenSize = 0.0f;
         }
-        combinedIndices.reserve(totalIndices);
-        combinedIndices.insert(combinedIndices.end(), data.indices.begin(), data.indices.end());
-        lodRanges[0].minScreenSize = baseMinScreenSize;
-        for (std::size_t l = 0; l < extraCount; ++l) {
-            const auto& level = explicitExtraLods[l];
-            const auto relBase = static_cast<std::uint32_t>(combinedIndices.size());
-            const auto count = static_cast<std::uint32_t>(level.indices.size());
-            combinedIndices.insert(combinedIndices.end(), level.indices.begin(), level.indices.end());
-            lodRanges[lodCount++] = {.baseIndex = relBase, .indexCount = count, .minScreenSize = level.minScreenSize};
-        }
-        lodRanges[lodCount - 1u].minScreenSize = 0.0f;
+
+        item.uploadIndices = item.combinedIndices.empty()
+            ? std::span<const std::uint32_t>(data.indices)
+            : std::span<const std::uint32_t>(item.combinedIndices);
+        item.totalICount = static_cast<std::uint32_t>(item.uploadIndices.size());
     }
 
-    const std::span<const std::uint32_t> uploadIndices =
-        combinedIndices.empty() ? std::span<const std::uint32_t>(data.indices) : std::span<const std::uint32_t>(combinedIndices);
-    const auto totalICount = static_cast<std::uint32_t>(uploadIndices.size());
-
-    const std::uint32_t baseVertex = vertexAllocator_.Allocate(vCount);
-    const std::uint32_t baseIndex = indexAllocator_.Allocate(totalICount);
-    const std::uint32_t baseSkinWeight = hasSkinning ? skinWeightAllocator_.Allocate(vCount) : 0xFFFFFFFFu;
-
-    for (std::uint32_t l = 0; l < lodCount; ++l) {
-        lodRanges[l].baseIndex += baseIndex;
+    for (PreparedMeshBatchItem& item : prepared) {
+        item.baseVertex = vertexAllocator_.Allocate(item.vCount);
+        item.baseIndex = indexAllocator_.Allocate(item.totalICount);
+        item.baseSkinWeight = item.hasSkinning ? skinWeightAllocator_.Allocate(item.vCount) : 0xFFFFFFFFu;
+        for (std::uint32_t l = 0; l < item.lodCount; ++l) {
+            item.lodRanges[l].baseIndex += item.baseIndex;
+        }
     }
 
     try {
         EnsureMeshBufferCapacity(vertexAllocator_.HighWaterMark(), indexAllocator_.HighWaterMark());
-        if (hasSkinning) {
+        if (anySkinning) {
             EnsureSkinWeightCapacity(skinWeightAllocator_.HighWaterMark());
         }
 
@@ -348,95 +399,117 @@ MeshHandle ResourceStore3D::RegisterMeshInternal(const Mesh3DData& data, std::sp
             ? nri::AccessStage{nri::AccessBits::SHADER_RESOURCE, nri::StageBits::COMPUTE_SHADER}
             : nri::AccessStage{nri::AccessBits::NONE, nri::StageBits::NONE};
 
-        std::array<BufferUploadSlice, 3> uploads{};
-        uploads[0] = {
-            .dst = vertexBuffer_.Get(),
-            .dstOffset = static_cast<std::uint64_t>(baseVertex) * sizeof(Vertex3D),
-            .data = data.vertices.data(),
-            .size = static_cast<std::uint64_t>(vCount) * sizeof(Vertex3D),
-            .before = vertexBefore,
-            .after = {nri::AccessBits::VERTEX_BUFFER | nri::AccessBits::SHADER_RESOURCE,
-                nri::StageBits::VERTEX_SHADER | nri::StageBits::COMPUTE_SHADER},
-        };
-        uploads[1] = {
-            .dst = indexBuffer_.Get(),
-            .dstOffset = static_cast<std::uint64_t>(baseIndex) * sizeof(std::uint32_t),
-            .data = uploadIndices.data(),
-            .size = static_cast<std::uint64_t>(totalICount) * sizeof(std::uint32_t),
-            .before = indexBefore,
-            .after = {nri::AccessBits::INDEX_BUFFER, nri::StageBits::INDEX_INPUT},
-        };
-        std::size_t uploadCount = 2;
-        if (hasSkinning) {
-            uploads[2] = {
-                .dst = skinWeightBuffer_.Get(),
-                .dstOffset = static_cast<std::uint64_t>(baseSkinWeight) * sizeof(SkinVertexWeights),
-                .data = weights.data(),
-                .size = static_cast<std::uint64_t>(vCount) * sizeof(SkinVertexWeights),
-                .before = skinBefore,
-                .after = {nri::AccessBits::SHADER_RESOURCE, nri::StageBits::COMPUTE_SHADER},
-            };
-            uploadCount = 3;
+        std::vector<BufferUploadSlice> uploads;
+        uploads.reserve(prepared.size() * 3u);
+        for (const PreparedMeshBatchItem& item : prepared) {
+            uploads.push_back({
+                .dst = vertexBuffer_.Get(),
+                .dstOffset = static_cast<std::uint64_t>(item.baseVertex) * sizeof(Vertex3D),
+                .data = item.vertices.data(),
+                .size = static_cast<std::uint64_t>(item.vCount) * sizeof(Vertex3D),
+                .before = vertexBefore,
+                .after = {nri::AccessBits::VERTEX_BUFFER | nri::AccessBits::SHADER_RESOURCE,
+                    nri::StageBits::VERTEX_SHADER | nri::StageBits::COMPUTE_SHADER},
+            });
+            uploads.push_back({
+                .dst = indexBuffer_.Get(),
+                .dstOffset = static_cast<std::uint64_t>(item.baseIndex) * sizeof(std::uint32_t),
+                .data = item.uploadIndices.data(),
+                .size = static_cast<std::uint64_t>(item.totalICount) * sizeof(std::uint32_t),
+                .before = indexBefore,
+                .after = {nri::AccessBits::INDEX_BUFFER, nri::StageBits::INDEX_INPUT},
+            });
+            if (item.hasSkinning) {
+                uploads.push_back({
+                    .dst = skinWeightBuffer_.Get(),
+                    .dstOffset = static_cast<std::uint64_t>(item.baseSkinWeight) * sizeof(SkinVertexWeights),
+                    .data = item.weights.data(),
+                    .size = static_cast<std::uint64_t>(item.vCount) * sizeof(SkinVertexWeights),
+                    .before = skinBefore,
+                    .after = {nri::AccessBits::SHADER_RESOURCE, nri::StageBits::COMPUTE_SHADER},
+                });
+            }
         }
 
-        gpu_.UploadResources({}, std::span<const BufferUploadSlice>(uploads.data(), uploadCount));
+        gpu_.UploadResources({}, uploads);
         meshBuffersInitialized_ = true;
-        if (hasSkinning) {
+        if (anySkinning) {
             skinWeightsInitialized_ = true;
         }
 
-        std::uint32_t slotIndex = 0;
-        if (!freeMeshIndices_.empty()) {
-            slotIndex = freeMeshIndices_.back();
-            freeMeshIndices_.pop_back();
-        } else {
-            slotIndex = static_cast<std::uint32_t>(meshSlots_.size());
-            meshSlots_.emplace_back();
+        std::vector<MeshHandle> handles;
+        handles.reserve(prepared.size());
+        for (const PreparedMeshBatchItem& item : prepared) {
+            std::uint32_t slotIndex = 0;
+            if (!freeMeshIndices_.empty()) {
+                slotIndex = freeMeshIndices_.back();
+                freeMeshIndices_.pop_back();
+            } else {
+                slotIndex = static_cast<std::uint32_t>(meshSlots_.size());
+                meshSlots_.emplace_back();
+            }
+            MeshSlot& slot = meshSlots_[slotIndex];
+            slot.mesh = {
+                item.baseVertex,
+                item.vCount,
+                item.baseIndex,
+                item.lod0IndexCount,
+                item.totalICount,
+                item.lodCount,
+                item.lodRanges,
+                item.baseSkinWeight,
+                item.hasSkinning,
+                item.center,
+                item.boundingRadius,
+            };
+            slot.occupied = true;
+            handles.push_back(MeshHandle{slotIndex, slot.generation});
         }
-        MeshSlot& slot = meshSlots_[slotIndex];
-        slot.mesh = {
-            baseVertex,
-            vCount,
-            baseIndex,
-            lod0IndexCount,
-            totalICount,
-            lodCount,
-            lodRanges,
-            baseSkinWeight,
-            hasSkinning,
-            center,
-            boundingRadius,
-        };
-        slot.occupied = true;
-        return MeshHandle{slotIndex, slot.generation};
+        return handles;
     } catch (...) {
-        vertexAllocator_.Free(baseVertex, vCount);
-        indexAllocator_.Free(baseIndex, totalICount);
-        if (hasSkinning) {
-            skinWeightAllocator_.Free(baseSkinWeight, vCount);
+        for (const PreparedMeshBatchItem& item : prepared) {
+            if (item.vCount > 0) {
+                vertexAllocator_.Free(item.baseVertex, item.vCount);
+                indexAllocator_.Free(item.baseIndex, item.totalICount);
+                if (item.hasSkinning) {
+                    skinWeightAllocator_.Free(item.baseSkinWeight, item.vCount);
+                }
+            }
         }
         throw;
     }
 }
 
 bool ResourceStore3D::UnregisterMesh(MeshHandle handle) {
-    if (!handle.IsValid() || handle.index >= meshSlots_.size()) {
-        return false;
+    return UnregisterMeshes(std::span<const MeshHandle>(&handle, 1)) > 0u;
+}
+
+std::uint32_t ResourceStore3D::UnregisterMeshes(std::span<const MeshHandle> handles) {
+    const std::uint64_t readyFrame = gpu_.FrameIndex() + GpuContext::FramesInFlight + 1ull;
+    std::uint32_t removed = 0;
+    for (MeshHandle handle : handles) {
+        if (!handle.IsValid() || handle.index >= meshSlots_.size()) {
+            continue;
+        }
+        MeshSlot& slot = meshSlots_[handle.index];
+        if (!slot.occupied || slot.generation != handle.generation) {
+            continue;
+        }
+        pendingMeshFrees_.push_back({
+            .readyFrame = readyFrame,
+            .baseVertex = slot.mesh.baseVertex,
+            .vertexCount = slot.mesh.vertexCount,
+            .baseIndex = slot.mesh.baseIndex,
+            .totalIndexCount = slot.mesh.totalIndexCount,
+            .baseSkinWeight = slot.mesh.baseSkinWeight,
+            .hasSkinning = slot.mesh.hasSkinning,
+        });
+        slot.occupied = false;
+        ++slot.generation;
+        freeMeshIndices_.push_back(handle.index);
+        ++removed;
     }
-    MeshSlot& slot = meshSlots_[handle.index];
-    if (!slot.occupied || slot.generation != handle.generation) {
-        return false;
-    }
-    gpu_.WaitIdle();
-    vertexAllocator_.Free(slot.mesh.baseVertex, slot.mesh.vertexCount);
-    indexAllocator_.Free(slot.mesh.baseIndex, slot.mesh.totalIndexCount);
-    if (slot.mesh.hasSkinning) {
-        skinWeightAllocator_.Free(slot.mesh.baseSkinWeight, slot.mesh.vertexCount);
-    }
-    slot.occupied = false;
-    ++slot.generation;
-    freeMeshIndices_.push_back(handle.index);
-    return true;
+    return removed;
 }
 
 const GpuMesh* ResourceStore3D::FindMesh(MeshHandle handle) const noexcept {
@@ -451,16 +524,26 @@ const GpuMesh* ResourceStore3D::FindMesh(MeshHandle handle) const noexcept {
 }
 
 std::uint32_t ResourceStore3D::AcquireTextureSlot() {
+    ProcessDeferredFrees(false);
     if (!freeTextureSlots_.empty()) {
         const std::uint32_t slot = freeTextureSlots_.back();
         freeTextureSlots_.pop_back();
         return slot;
     }
-    if (nextTextureSlot_ >= MaxMaterialTextures) {
-        throw std::runtime_error("SceneRenderer3D material texture capacity exceeded (max " +
-            std::to_string(MaxMaterialTextures) + ")");
+    if (nextTextureSlot_ < MaxMaterialTextures) {
+        return nextTextureSlot_++;
     }
-    return nextTextureSlot_++;
+    if (!pendingTextureSlotFrees_.empty()) {
+        gpu_.WaitIdle();
+        ProcessDeferredFrees(true);
+        if (!freeTextureSlots_.empty()) {
+            const std::uint32_t slot = freeTextureSlots_.back();
+            freeTextureSlots_.pop_back();
+            return slot;
+        }
+    }
+    throw std::runtime_error("SceneRenderer3D material texture capacity exceeded (max " +
+        std::to_string(MaxMaterialTextures) + ")");
 }
 
 TextureHandle ResourceStore3D::LoadTexture(std::string_view assetPath, bool srgb) {
@@ -522,7 +605,6 @@ void ResourceStore3D::CommitGtexUploadBatch(std::span<const PendingGtexUpload> p
             }
         }
 
-        // Single batched GPU upload for all newly loaded .gtex textures and their pre-baked mips.
         gpu_.UploadResources(slices, {});
 
         std::vector<const nri::Descriptor*> srvPtrs(pending.size());
@@ -545,7 +627,6 @@ void ResourceStore3D::CommitGtexUploadBatch(std::span<const PendingGtexUpload> p
             });
         }
 
-        // Reserve cache capacity before updating descriptors & committing slots for strong exception safety.
         textureCache_.reserve(textureCache_.size() + pending.size());
         core.UpdateDescriptorRanges(updates.data(), static_cast<std::uint32_t>(updates.size()));
 
@@ -554,10 +635,10 @@ void ResourceStore3D::CommitGtexUploadBatch(std::span<const PendingGtexUpload> p
             TextureSlot& slot = textureSlots_[slotIndex];
             slot.texture = std::move(createdTextures[k]);
             slot.srv = std::move(createdSrvs[k]);
-            slot.cacheKey = pending[k].cacheKey;
+            slot.canonicalPath = pending[k].canonicalPath;
             slot.refCount = pending[k].refCount;
             slot.occupied = true;
-            textureCache_[slot.cacheKey] = slotIndex;
+            textureCache_[slot.canonicalPath] = slotIndex;
 
             const TextureHandle handle{slotIndex, slot.generation};
             for (const std::size_t outIdx : pending[k].outputIndices) {
@@ -587,8 +668,8 @@ std::vector<TextureHandle> ResourceStore3D::LoadTextures(std::span<const std::st
     loadedStorage.reserve(assetPaths.size());
     std::vector<PendingGtexUpload> pending;
     pending.reserve(assetPaths.size());
-    std::unordered_map<std::uint64_t, std::size_t> pendingIndexByKey;
-    pendingIndexByKey.reserve(assetPaths.size());
+    std::unordered_map<std::string, std::size_t, TransparentStringHash, std::equal_to<>> pendingIndexByPath;
+    pendingIndexByPath.reserve(assetPaths.size());
     std::vector<std::uint32_t> incrementedCachedSlots;
     incrementedCachedSlots.reserve(assetPaths.size());
 
@@ -599,8 +680,8 @@ std::vector<TextureHandle> ResourceStore3D::LoadTextures(std::span<const std::st
                 throw std::invalid_argument("3D texture asset path must not be empty");
             }
 
-            const std::uint64_t cacheKey = ComputeTextureCacheKey(path);
-            if (const auto cacheIt = textureCache_.find(cacheKey); cacheIt != textureCache_.end()) {
+            std::string canonicalPath = MapSourceToCookedPath(path);
+            if (const auto cacheIt = textureCache_.find(canonicalPath); cacheIt != textureCache_.end()) {
                 const std::uint32_t slotIndex = cacheIt->second;
                 TextureSlot& slot = textureSlots_[slotIndex];
                 ++slot.refCount;
@@ -609,7 +690,7 @@ std::vector<TextureHandle> ResourceStore3D::LoadTextures(std::span<const std::st
                 continue;
             }
 
-            if (const auto pendIt = pendingIndexByKey.find(cacheKey); pendIt != pendingIndexByKey.end()) {
+            if (const auto pendIt = pendingIndexByPath.find(canonicalPath); pendIt != pendingIndexByPath.end()) {
                 PendingGtexUpload& existing = pending[pendIt->second];
                 ++existing.refCount;
                 existing.outputIndices.push_back(i);
@@ -628,13 +709,13 @@ std::vector<TextureHandle> ResourceStore3D::LoadTextures(std::span<const std::st
 
             loadedStorage.push_back(std::move(gtex));
             const std::size_t pendingIdx = pending.size();
+            pendingIndexByPath.emplace(canonicalPath, pendingIdx);
             PendingGtexUpload item{};
-            item.cacheKey = cacheKey;
+            item.canonicalPath = std::move(canonicalPath);
             item.gtex = &loadedStorage.back();
             item.refCount = 1u;
             item.outputIndices.push_back(i);
             pending.push_back(std::move(item));
-            pendingIndexByKey.emplace(cacheKey, pendingIdx);
         }
     } catch (...) {
         for (std::uint32_t slotIndex : incrementedCachedSlots) {
@@ -657,8 +738,8 @@ std::vector<TextureHandle> ResourceStore3D::UploadPreparedTextures(std::span<con
     std::vector<TextureHandle> results(items.size());
     std::vector<PendingGtexUpload> pending;
     pending.reserve(items.size());
-    std::unordered_map<std::uint64_t, std::size_t> pendingIndexByKey;
-    pendingIndexByKey.reserve(items.size());
+    std::unordered_map<std::string, std::size_t, TransparentStringHash, std::equal_to<>> pendingIndexByPath;
+    pendingIndexByPath.reserve(items.size());
     std::vector<std::uint32_t> incrementedCachedSlots;
     incrementedCachedSlots.reserve(items.size());
 
@@ -669,8 +750,8 @@ std::vector<TextureHandle> ResourceStore3D::UploadPreparedTextures(std::span<con
                 throw std::invalid_argument("3D texture asset path must not be empty");
             }
 
-            const std::uint64_t cacheKey = ComputeTextureCacheKey(req.assetPath);
-            if (const auto cacheIt = textureCache_.find(cacheKey); cacheIt != textureCache_.end()) {
+            std::string canonicalPath = MapSourceToCookedPath(req.assetPath);
+            if (const auto cacheIt = textureCache_.find(canonicalPath); cacheIt != textureCache_.end()) {
                 const std::uint32_t slotIndex = cacheIt->second;
                 TextureSlot& slot = textureSlots_[slotIndex];
                 ++slot.refCount;
@@ -679,7 +760,7 @@ std::vector<TextureHandle> ResourceStore3D::UploadPreparedTextures(std::span<con
                 continue;
             }
 
-            if (const auto pendIt = pendingIndexByKey.find(cacheKey); pendIt != pendingIndexByKey.end()) {
+            if (const auto pendIt = pendingIndexByPath.find(canonicalPath); pendIt != pendingIndexByPath.end()) {
                 PendingGtexUpload& existing = pending[pendIt->second];
                 ++existing.refCount;
                 existing.outputIndices.push_back(i);
@@ -699,13 +780,13 @@ std::vector<TextureHandle> ResourceStore3D::UploadPreparedTextures(std::span<con
             }
 
             const std::size_t pendingIdx = pending.size();
+            pendingIndexByPath.emplace(canonicalPath, pendingIdx);
             PendingGtexUpload item{};
-            item.cacheKey = cacheKey;
+            item.canonicalPath = std::move(canonicalPath);
             item.gtex = req.gtex;
             item.refCount = 1u;
             item.outputIndices.push_back(i);
             pending.push_back(std::move(item));
-            pendingIndexByKey.emplace(cacheKey, pendingIdx);
         }
     } catch (...) {
         for (std::uint32_t slotIndex : incrementedCachedSlots) {
@@ -778,7 +859,6 @@ std::vector<TextureHandle> ResourceStore3D::CreateTextures(std::span<const Textu
             });
         }
 
-        // Single batched GPU upload for all procedural textures.
         gpu_.UploadResources(slices, {});
 
         std::vector<const nri::Descriptor*> srvPtrs(requests.size());
@@ -808,7 +888,7 @@ std::vector<TextureHandle> ResourceStore3D::CreateTextures(std::span<const Textu
             TextureSlot& slot = textureSlots_[acquiredSlots[i]];
             slot.texture = std::move(createdTextures[i]);
             slot.srv = std::move(createdSrvs[i]);
-            slot.cacheKey = 0;
+            slot.canonicalPath.clear();
             slot.refCount = 1;
             slot.occupied = true;
             handles.push_back(TextureHandle{acquiredSlots[i], slot.generation});
@@ -823,44 +903,59 @@ std::vector<TextureHandle> ResourceStore3D::CreateTextures(std::span<const Textu
 }
 
 bool ResourceStore3D::UnloadTexture(TextureHandle handle) {
-    if (!handle.IsValid() || handle.slot < 3 || handle.slot >= MaxMaterialTextures) {
-        return false;
-    }
-    TextureSlot& slot = textureSlots_[handle.slot];
-    if (!slot.occupied || slot.generation != handle.generation) {
-        return false;
-    }
-    if (slot.refCount > 1u) {
-        --slot.refCount;
-        return true;
-    }
+    return UnloadTextures(std::span<const TextureHandle>(&handle, 1)) > 0u;
+}
 
-    if (slot.cacheKey != 0u) {
-        const auto cacheIt = textureCache_.find(slot.cacheKey);
-        if (cacheIt != textureCache_.end() && cacheIt->second == handle.slot) {
-            textureCache_.erase(cacheIt);
-        }
-        slot.cacheKey = 0u;
-    }
-
-    gpu_.WaitIdle();
+std::uint32_t ResourceStore3D::UnloadTextures(std::span<const TextureHandle> handles) {
+    const std::uint64_t readyFrame = gpu_.FrameIndex() + GpuContext::FramesInFlight + 1ull;
     const nri::Descriptor* fallback = textureSlots_[DefaultAlbedoSlot].srv.Get();
-    const nri::UpdateDescriptorRangeDesc reset{
-        .descriptorSet = materialTextureSet_,
-        .rangeIndex = 0,
-        .baseDescriptor = handle.slot,
-        .descriptors = &fallback,
-        .descriptorNum = 1,
-    };
-    gpu_.Core().UpdateDescriptorRanges(&reset, 1);
+    std::vector<nri::UpdateDescriptorRangeDesc> resets;
+    resets.reserve(handles.size());
+    std::uint32_t unloaded = 0;
 
-    slot.srv.Reset();
-    slot.texture.Reset();
-    slot.refCount = 0;
-    slot.occupied = false;
-    ++slot.generation;
-    freeTextureSlots_.push_back(handle.slot);
-    return true;
+    for (TextureHandle handle : handles) {
+        if (!handle.IsValid() || handle.slot < 3 || handle.slot >= MaxMaterialTextures) {
+            continue;
+        }
+        TextureSlot& slot = textureSlots_[handle.slot];
+        if (!slot.occupied || slot.generation != handle.generation) {
+            continue;
+        }
+        if (slot.refCount > 1u) {
+            --slot.refCount;
+            ++unloaded;
+            continue;
+        }
+
+        if (!slot.canonicalPath.empty()) {
+            const auto cacheIt = textureCache_.find(slot.canonicalPath);
+            if (cacheIt != textureCache_.end() && cacheIt->second == handle.slot) {
+                textureCache_.erase(cacheIt);
+            }
+            slot.canonicalPath.clear();
+        }
+
+        resets.push_back({
+            .descriptorSet = materialTextureSet_,
+            .rangeIndex = 0,
+            .baseDescriptor = handle.slot,
+            .descriptors = &fallback,
+            .descriptorNum = 1,
+        });
+
+        if (slot.srv) gpu_.DeferRelease(std::move(slot.srv));
+        if (slot.texture) gpu_.DeferRelease(std::move(slot.texture));
+        slot.refCount = 0;
+        slot.occupied = false;
+        ++slot.generation;
+        pendingTextureSlotFrees_.push_back({readyFrame, handle.slot});
+        ++unloaded;
+    }
+
+    if (!resets.empty()) {
+        gpu_.Core().UpdateDescriptorRanges(resets.data(), static_cast<std::uint32_t>(resets.size()));
+    }
+    return unloaded;
 }
 
 std::uint32_t ResourceStore3D::ResolveTextureSlot(TextureHandle handle, std::uint32_t fallbackSlot) const noexcept {

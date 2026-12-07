@@ -105,7 +105,7 @@ void SkinningMain(uint3 tid : SV_DispatchThreadID) {
     outV.tx = outT.x;
     outV.ty = outT.y;
     outV.tz = outT.z;
-    outV.tw = v.tw;
+    outV.tw = v.tw * detSign;
     outV.u = v.u;
     outV.v = v.v;
     dstVertices[dstVertexOffset + tid.x] = outV;

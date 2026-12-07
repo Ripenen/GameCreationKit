@@ -34,6 +34,9 @@ inline void DestroyNriCommandBuffer(const nri::CoreInterface& core, nri::Command
 inline void DestroyNriFence(const nri::CoreInterface& core, nri::Fence* p) noexcept {
     core.DestroyFence(p);
 }
+inline void DestroyNriQueryPool(const nri::CoreInterface& core, nri::QueryPool* p) noexcept {
+    core.DestroyQueryPool(p);
+}
 
 } // namespace detail
 
@@ -105,5 +108,6 @@ using NriPipelineLayout = NriUnique<nri::PipelineLayout, detail::DestroyNriPipel
 using NriCommandAllocator = NriUnique<nri::CommandAllocator, detail::DestroyNriCommandAllocator>;
 using NriCommandBuffer = NriUnique<nri::CommandBuffer, detail::DestroyNriCommandBuffer>;
 using NriFence = NriUnique<nri::Fence, detail::DestroyNriFence>;
+using NriQueryPool = NriUnique<nri::QueryPool, detail::DestroyNriQueryPool>;
 
 } // namespace gck

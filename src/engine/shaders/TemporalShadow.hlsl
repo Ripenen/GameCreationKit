@@ -4,8 +4,8 @@
 // - Resolve pass: depth-aware 3x3 variance clamping + depth-weighted bilinear history reprojection
 //   via prevViewProj -> RG16F (filteredShadow, linearZ) for zero-ghosting temporal shadow stability.
 
-static const float PI = 3.14159265359;
-static const float GOLDEN_ANGLE = 2.39996323;
+#include "CommonMath.hlsli"
+
 static const uint CASCADE_COUNT = 3u;
 static const uint FAR_SHADOW_SLOT = 3u;
 
@@ -32,7 +32,7 @@ Texture2D<float2> prevHistoryTex : register(t1, space0);
 #ifdef GCK_SINGLE_SAMPLE
 Texture2D<float> depthTex : register(t0, space0);
 #else
-Texture2DMSArray<float> depthMsaa : register(t0, space0);
+Texture2DMS<float> depthMsaa : register(t0, space0);
 #endif
 Texture2D<float> shadowMap0 : register(t1, space0);
 Texture2D<float> shadowMap1 : register(t2, space0);
@@ -49,17 +49,12 @@ struct FullscreenVertexOutput {
 
 #ifndef GCK_RESOLVE_PASS
 
-float InterleavedGradientNoise(float2 pixelPos) {
-    float3 magic = float3(0.06711056, 0.00583715, 52.9829189);
-    return frac(magic.z * frac(dot(pixelPos, magic.xy)));
-}
-
 float LoadDepth(int2 coord, int2 maxCoord) {
     int2 c = clamp(coord, int2(0, 0), maxCoord);
 #ifdef GCK_SINGLE_SAMPLE
     return depthTex.Load(int3(c, 0));
 #else
-    return depthMsaa.Load(int3(c, 0), 0);
+    return depthMsaa.Load(c, 0);
 #endif
 }
 
@@ -214,8 +209,22 @@ float2 TemporalShadowRawPixelMain(FullscreenVertexOutput input) : SV_Target0 {
 
     float3 geomNormal;
     if ((validL || validR) && (validU || validD)) {
-        bool pickR = validR && (!validL || abs(dR - centerDepth) < abs(centerDepth - dL));
-        bool pickD = validD && (!validU || abs(dD - centerDepth) < abs(centerDepth - dU));
+        bool pickR;
+        if (coord.x < 1) {
+            pickR = validR;
+        } else if (coord.x > maxCoord.x - 1) {
+            pickR = !validL;
+        } else {
+            pickR = validR && (!validL || abs(dR - centerDepth) < abs(centerDepth - dL));
+        }
+        bool pickD;
+        if (coord.y < 1) {
+            pickD = validD;
+        } else if (coord.y > maxCoord.y - 1) {
+            pickD = !validU;
+        } else {
+            pickD = validD && (!validU || abs(dD - centerDepth) < abs(centerDepth - dU));
+        }
         float3 dX = pickR
             ? (ReconstructWorldPos(coord + int2( 1, 0), dR) - worldPos)
             : (worldPos - ReconstructWorldPos(coord + int2(-1, 0), dL));
@@ -229,9 +238,9 @@ float2 TemporalShadowRawPixelMain(FullscreenVertexOutput input) : SV_Target0 {
         float rawLenSq = dot(rawNormal, rawNormal);
         geomNormal = (rawLenSq > 1e-8)
             ? (rawNormal * rsqrt(rawLenSq))
-            : normalize(cameraPosAndNormal.xyz - worldPos);
+            : SafeNormalize(cameraPosAndNormal.xyz - worldPos, float3(0.0, 1.0, 0.0));
     } else {
-        geomNormal = normalize(cameraPosAndNormal.xyz - worldPos);
+        geomNormal = SafeNormalize(cameraPosAndNormal.xyz - worldPos, float3(0.0, 1.0, 0.0));
     }
 
     if (dot(geomNormal, cameraPosAndNormal.xyz - worldPos) < 0.0) {
@@ -305,10 +314,10 @@ float2 TemporalShadowResolvePixelMain(FullscreenVertexOutput input) : SV_Target0
     float centerZ = center.g;
     float depthTol = max(0.04 * centerZ, 0.10);
 
-    // Depth-aware 3x3 neighborhood statistics for variance clamping & clean disocclusion fallback.
-    float m1 = 0.0;
-    float m2 = 0.0;
-    float statWeight = 0.0;
+    // Depth-aware 3x3 neighborhood statistics (center already loaded above).
+    float m1 = center.r;
+    float m2 = center.r * center.r;
+    float statWeight = 1.0;
     float spatialSum = center.r * 2.0;
     float spatialWeight = 2.0;
 
@@ -316,16 +325,17 @@ float2 TemporalShadowResolvePixelMain(FullscreenVertexOutput input) : SV_Target0
     for (int dy = -1; dy <= 1; ++dy) {
         [unroll]
         for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) {
+                continue;
+            }
             int2 nc = clamp(coord + int2(dx, dy), int2(0, 0), maxCoord);
             float2 s = rawShadowTex.Load(int3(nc, 0));
             if (s.g > 0.0 && abs(s.g - centerZ) <= depthTol) {
                 m1 += s.r;
                 m2 += s.r * s.r;
                 statWeight += 1.0;
-                if (dx != 0 || dy != 0) {
-                    spatialSum += s.r;
-                    spatialWeight += 1.0;
-                }
+                spatialSum += s.r;
+                spatialWeight += 1.0;
             }
         }
     }

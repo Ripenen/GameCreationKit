@@ -39,31 +39,37 @@ RegisteredEngineSystems RegisterEngineSystems(flecs::world& world) {
     RegisteredEngineSystems sys{};
 
     // 1. Sync dynamic Jolt rigid body poses into LocalTransform before gameplay/transform pass.
-    sys.physicsSync = world.system<LocalTransform, const RigidBodyComponent>("gck.ecs.PhysicsSyncSystem")
+    auto physicsSyncQuery = world.query_builder<LocalTransform, const RigidBodyComponent>().build();
+    sys.physicsSync = world.system("gck.ecs.PhysicsSyncSystem")
         .kind<PhasePhysics>()
-        .each([&world](LocalTransform& local, const RigidBodyComponent& rb) {
-            if (!rb.syncFromPhysics || !rb.bodyId.IsValid()) {
-                return;
-            }
-            const EngineServices* services = world.try_get<EngineServices>();
+        .run([physicsSyncQuery](flecs::iter& it) {
+            const EngineServices* services = it.world().try_get<EngineServices>();
             if (!services || !services->physics) {
                 return;
             }
-            Vec3 pos{};
-            Quat rot = QuatIdentity();
-            if (services->physics->TryGetInterpolatedTransform(rb.bodyId, pos, rot)) {
-                local.value.position = pos;
-                local.value.rotation = rot;
-            }
+            const Physics* physics = services->physics;
+            physicsSyncQuery.each([physics](LocalTransform& local, const RigidBodyComponent& rb) {
+                if (!rb.syncFromPhysics || !rb.bodyId.IsValid()) {
+                    return;
+                }
+                Vec3 pos{};
+                Quat rot = QuatIdentity();
+                if (physics->TryGetInterpolatedTransform(rb.bodyId, pos, rot)) {
+                    local.value.position = pos;
+                    local.value.rotation = rot;
+                }
+            });
         });
 
     // 1b. Automatic Detour obstacle cleanup when NavObstacleComponent is removed or entity destroyed.
     world.observer<NavObstacleComponent>("gck.ecs.NavObstacleCleanup")
         .event(flecs::OnRemove)
-        .each([&world](NavObstacleComponent& obs) {
-            const EngineServices* services = world.try_get<EngineServices>();
-            if (obs.active && obs.obstacleId.IsValid() && services && services->navMesh) {
-                services->navMesh->RemoveObstacle(obs.obstacleId);
+        .each([](flecs::iter& it, std::size_t, NavObstacleComponent& obs) {
+            if (!ecs_is_fini(it.world().c_ptr())) {
+                const EngineServices* services = it.world().try_get<EngineServices>();
+                if (obs.active && obs.obstacleId.IsValid() && services && services->navMesh) {
+                    services->navMesh->RemoveObstacle(obs.obstacleId);
+                }
             }
             obs.obstacleId = {};
             obs.active = false;
@@ -73,8 +79,8 @@ RegisteredEngineSystems RegisterEngineSystems(flecs::world& world) {
     auto navObstacleQuery = world.query_builder<const LocalTransform, NavObstacleComponent>().build();
     sys.navObstacleSync = world.system("gck.ecs.NavObstacleSystem")
         .kind<PhasePhysics>()
-        .run([&world, navObstacleQuery](flecs::iter& it) {
-            const EngineServices* services = world.try_get<EngineServices>();
+        .run([navObstacleQuery](flecs::iter& it) {
+            const EngineServices* services = it.world().try_get<EngineServices>();
             if (!services || !services->navMesh) {
                 return;
             }
@@ -91,7 +97,7 @@ RegisteredEngineSystems RegisterEngineSystems(flecs::world& world) {
                     return;
                 }
 
-                if (obs.currentSpeedMps < obs.enableBelowSpeedMps || !obs.active) {
+                if (obs.active || obs.currentSpeedMps < obs.enableBelowSpeedMps) {
                     const Vec3 fwd = QuatRotate(local.value.rotation, {0.0f, 0.0f, -1.0f});
                     const float yaw = std::atan2(fwd.x, fwd.z);
                     const float movedDist = Length(local.value.position - obs.lastPosition);
@@ -146,8 +152,8 @@ RegisteredEngineSystems RegisterEngineSystems(flecs::world& world) {
     // 3. Evaluate auto-updated skeletal animators in parallel via JobSystem.
     sys.animatorUpdate = world.system("gck.ecs.AnimatorUpdateSystem")
         .kind<PhaseAnimation>()
-        .run([&world, animatorQuery](flecs::iter& it) {
-            auto& scratch = world.ensure<AnimatorScratchState>();
+        .run([animatorQuery](flecs::iter& it) {
+            auto& scratch = it.world().ensure<AnimatorScratchState>();
             scratch.animators.clear();
             animatorQuery.each([&scratch](AnimatorComponent& ac) {
                 Animator* anim = ac.animator ? ac.animator : ac.ownedAnimator.get();
@@ -158,7 +164,7 @@ RegisteredEngineSystems RegisterEngineSystems(flecs::world& world) {
             if (scratch.animators.empty()) {
                 return;
             }
-            const EngineServices* services = world.try_get<EngineServices>();
+            const EngineServices* services = it.world().try_get<EngineServices>();
             if (services && services->jobs) {
                 UpdateAnimatorsParallel(*services->jobs, scratch.animators, it.delta_time());
             } else {
@@ -182,8 +188,8 @@ RegisteredEngineSystems RegisterEngineSystems(flecs::world& world) {
     // 5. Extract visible world meshes, viewmodel meshes, and active local lights into persistent arrays.
     sys.renderExtract = world.system("gck.ecs.RenderExtractSystem")
         .kind<PhaseRenderExtract>()
-        .run([&world, worldMeshQuery, viewmodelMeshQuery, localLightQuery](flecs::iter&) {
-            auto& state = world.ensure<RenderExtractState>();
+        .run([worldMeshQuery, viewmodelMeshQuery, localLightQuery](flecs::iter& it) {
+            auto& state = it.world().ensure<RenderExtractState>();
             state.worldObjects.clear();
             state.viewmodelObjects.clear();
             state.localLights.clear();

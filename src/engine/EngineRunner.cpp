@@ -25,10 +25,17 @@ int RunEngine(IGame& game, const wchar_t* windowTitle) {
     const EngineContextView engine{*window, *gpu, jobs};
     game.Initialize(engine);
 
-    const struct ShutdownGuard {
+    struct ShutdownGuard {
         IGame& target;
-        ~ShutdownGuard() { target.Shutdown(); }
-    } shutdownGuard{game};
+        GpuContext& gpu;
+        ~ShutdownGuard() {
+            try {
+                gpu.WaitIdle();
+            } catch (...) {
+            }
+            target.Shutdown();
+        }
+    } shutdownGuard{game, *gpu};
 
 #ifdef GCK_ENABLE_MCP
     McpServer mcp(*gpu, window->NativeHandle());
@@ -45,6 +52,13 @@ int RunEngine(IGame& game, const wchar_t* windowTitle) {
     auto lastTime = Clock::now();
 
     while (window->PollEvents()) {
+        const WindowSize size = window->ClientSize();
+        if (size.width == 0 || size.height == 0) {
+            window->WaitForEvents();
+            lastTime = Clock::now();
+            continue;
+        }
+
         const auto now = Clock::now();
         const float dt = std::min(std::chrono::duration<float>(now - lastTime).count(), 0.05f);
         lastTime = now;
@@ -53,12 +67,6 @@ int RunEngine(IGame& game, const wchar_t* windowTitle) {
         mcp.ProcessMainThread(engine, game);
 #endif
         game.Update(engine, dt);
-
-        const WindowSize size = window->ClientSize();
-        if (size.width == 0 || size.height == 0) {
-            window->WaitForEvents();
-            continue;
-        }
 
         gpu->RenderAndPresent(size, draw, prePass, false);
 #ifdef GCK_ENABLE_MCP

@@ -172,10 +172,6 @@ struct VehicleDesc {
     float maxPitchRollRadians = 1.186824f; // ~68 degrees anti-flip (prevents propping on 2 wheels on ramp edges).
     float frontLateralGrip = 2.10f;
     float rearLateralGrip = 2.25f;
-    float airborneGravityFactor = 1.25f; // Multiplies world -18 m/s^2 gravity -> -22.5 m/s^2 airborne.
-    float fallingGravityFactor = 1.55f;  // Multiplies world -18 m/s^2 gravity -> -27.9 m/s^2 falling.
-    float arcadeYawRate = 2.25f;         // Crisp arcade turn rate (rad/s) on grounded turns.
-    float arcadeGripAlignRate = 5.8f;    // Velocity carving alignment rate (1/s) when not handbraking.
 };
 
 struct VehicleWheelContact {

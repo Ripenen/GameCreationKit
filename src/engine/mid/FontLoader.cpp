@@ -10,6 +10,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -38,10 +40,51 @@ std::vector<std::uint8_t> DownsampleR8Box2x2(const std::vector<std::uint8_t>& sr
     return dst;
 }
 
+std::uint16_t ReadBe16(const std::uint8_t* p) noexcept {
+    return static_cast<std::uint16_t>((static_cast<unsigned>(p[0]) << 8u) | p[1]);
+}
+
+std::uint32_t ReadBe32(const std::uint8_t* p) noexcept {
+    return (static_cast<std::uint32_t>(p[0]) << 24u) |
+           (static_cast<std::uint32_t>(p[1]) << 16u) |
+           (static_cast<std::uint32_t>(p[2]) << 8u) |
+           static_cast<std::uint32_t>(p[3]);
+}
+
+bool ValidateTtfBufferBounds(std::span<const std::uint8_t> bytes, int fontOffset) noexcept {
+    if (fontOffset < 0) {
+        return false;
+    }
+    const auto base = static_cast<std::size_t>(fontOffset);
+    if (base > bytes.size() || bytes.size() - base < 12u) {
+        return false;
+    }
+    if (bytes.size() >= 12u && bytes[0] == 't' && bytes[1] == 't' && bytes[2] == 'c' && bytes[3] == 'f') {
+        const std::uint32_t numFonts = ReadBe32(bytes.data() + 8);
+        if (numFonts == 0u || numFonts > (bytes.size() - 12u) / 4u) {
+            return false;
+        }
+    }
+    const std::uint16_t numTables = ReadBe16(bytes.data() + base + 4u);
+    const std::size_t tableDirBytes = static_cast<std::size_t>(numTables) * 16u;
+    if (bytes.size() - (base + 12u) < tableDirBytes) {
+        return false;
+    }
+    for (std::uint16_t i = 0; i < numTables; ++i) {
+        const std::uint8_t* rec = bytes.data() + base + 12u + static_cast<std::size_t>(i) * 16u;
+        const std::uint32_t offset = ReadBe32(rec + 8u);
+        const std::uint32_t length = ReadBe32(rec + 12u);
+        if (offset > bytes.size() || length > bytes.size() - offset) {
+            return false;
+        }
+    }
+    return true;
+}
+
 BakedFontAtlas BakeFontFromMemory(const std::vector<std::uint8_t>& ttfBytes, const stbtt_fontinfo& fontInfo,
     std::string_view resourceName, float pixelHeight) {
-    if (pixelHeight <= 0.0f) {
-        throw std::invalid_argument("Font pixel height must be positive");
+    if (!std::isfinite(pixelHeight) || pixelHeight <= 0.0f) {
+        throw std::invalid_argument("Font pixel height must be finite and positive");
     }
 
     const float scale = stbtt_ScaleForPixelHeight(&fontInfo, pixelHeight);
@@ -170,13 +213,13 @@ std::vector<BakedFontAtlas> BakeAssetFontSizes(std::string_view resourceName, st
     }
 
     const std::vector<std::uint8_t> ttfBytes = ReadAssetBytesOrThrow(resourceName);
-    if (ttfBytes.empty()) {
-        throw std::runtime_error("Font asset is empty: " + std::string(resourceName));
+    if (ttfBytes.size() < 12u) {
+        throw std::runtime_error("Font asset is truncated or empty: " + std::string(resourceName));
     }
 
     const int fontOffset = stbtt_GetFontOffsetForIndex(ttfBytes.data(), 0);
-    if (fontOffset < 0) {
-        throw std::runtime_error("Invalid TrueType font file: " + std::string(resourceName));
+    if (!ValidateTtfBufferBounds(ttfBytes, fontOffset)) {
+        throw std::runtime_error("Invalid or truncated TrueType font tables: " + std::string(resourceName));
     }
     stbtt_fontinfo fontInfo{};
     if (!stbtt_InitFont(&fontInfo, ttfBytes.data(), fontOffset)) {

@@ -15,9 +15,12 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <limits>
+#include <mutex>
 #include <numbers>
 #include <stdexcept>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -85,7 +88,10 @@ struct LinearTileCacheAlloc final : dtTileCacheAlloc {
             return;
         }
         const auto* bytePtr = static_cast<const unsigned char*>(ptr);
-        if (bytePtr >= buffer.data() && bytePtr < buffer.data() + buffer.size()) {
+        const auto* beginPtr = buffer.data();
+        const auto* endPtr = beginPtr + buffer.size();
+        constexpr std::less<const unsigned char*> ptrLess{};
+        if (!ptrLess(bytePtr, beginPtr) && ptrLess(bytePtr, endPtr)) {
             return;
         }
         dtFree(ptr);
@@ -177,15 +183,14 @@ void NavMeshGeometry::AddHeightfield(std::span<const float> heights, std::uint32
         for (std::size_t gx = 0; gx < side; ++gx) {
             const std::uint32_t ix = gridCoords[gx];
             const float wx = origin.x + (static_cast<float>(ix) * invMaxIdx) * worldSizeX;
-            const float wy = heights[rowOffset + ix];
+            const float wy = origin.y + heights[rowOffset + ix];
             vertices_.push_back(wx);
             vertices_.push_back(wy);
             vertices_.push_back(wz);
         }
     }
 
-    // CCW winding when viewed from +Y so Recast computes +Y upward normals:
-    // Cross(v01 - v00, v10 - v00) = (0, 0, +1) x (+1, 0, 0) = (0, +1, 0).
+    // CCW winding when viewed from +Y along the (0,0)-(1,1) diagonal matching Terrain.cpp & Physics.
     for (std::size_t gz = 0; gz + 1u < side; ++gz) {
         for (std::size_t gx = 0; gx + 1u < side; ++gx) {
             const int v00 = baseVertex + static_cast<int>(gz * side + gx);
@@ -195,11 +200,11 @@ void NavMeshGeometry::AddHeightfield(std::span<const float> heights, std::uint32
 
             indices_.push_back(v00);
             indices_.push_back(v01);
-            indices_.push_back(v10);
-
-            indices_.push_back(v10);
-            indices_.push_back(v01);
             indices_.push_back(v11);
+
+            indices_.push_back(v00);
+            indices_.push_back(v11);
+            indices_.push_back(v10);
         }
     }
 }
@@ -251,7 +256,11 @@ void NavMeshGeometry::AddMesh(std::span<const Vec3> vertices, std::span<const st
     if (vertices.empty() || indices.size() < 3u) {
         return;
     }
-    const int baseVertex = static_cast<int>(vertices_.size() / 3u);
+    const std::size_t currentVerts = vertices_.size() / 3u;
+    if (currentVerts + vertices.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
+        return;
+    }
+    const int baseVertex = static_cast<int>(currentVerts);
     vertices_.reserve(vertices_.size() + vertices.size() * 3u);
     for (const Vec3& v : vertices) {
         const Vec4 w = worldTransform * Vec4{v.x, v.y, v.z, 1.0f};
@@ -260,10 +269,28 @@ void NavMeshGeometry::AddMesh(std::span<const Vec3> vertices, std::span<const st
         vertices_.push_back(w.z);
     }
 
+    const Vec4& c0 = worldTransform.cols[0];
+    const Vec4& c1 = worldTransform.cols[1];
+    const Vec4& c2 = worldTransform.cols[2];
+    const float det3x3 =
+        c0.x * (c1.y * c2.z - c2.y * c1.z) -
+        c1.x * (c0.y * c2.z - c2.y * c0.z) +
+        c2.x * (c0.y * c1.z - c1.y * c0.z);
+    const bool flipWinding = (det3x3 < 0.0f);
+
+    const std::size_t vertCount = vertices.size();
     const std::size_t triCount = indices.size() / 3u;
     indices_.reserve(indices_.size() + triCount * 3u);
-    for (std::size_t i = 0; i < triCount * 3u; ++i) {
-        indices_.push_back(baseVertex + static_cast<int>(indices[i]));
+    for (std::size_t t = 0; t < triCount; ++t) {
+        const std::uint32_t i0 = indices[t * 3u + 0u];
+        const std::uint32_t i1 = indices[t * 3u + 1u];
+        const std::uint32_t i2 = indices[t * 3u + 2u];
+        if (i0 >= vertCount || i1 >= vertCount || i2 >= vertCount) {
+            continue;
+        }
+        indices_.push_back(baseVertex + static_cast<int>(i0));
+        indices_.push_back(baseVertex + static_cast<int>(flipWinding ? i2 : i1));
+        indices_.push_back(baseVertex + static_cast<int>(flipWinding ? i1 : i2));
     }
 }
 
@@ -277,6 +304,7 @@ struct NavMesh::Impl {
         bool allocated = false;
         bool active = false;
         int crowdIndex = -1;
+        std::uint32_t generation = 1;
         NavAgentDesc desc{};
     };
 
@@ -291,17 +319,82 @@ struct NavMesh::Impl {
 
     dtQueryFilter defaultFilter{};
     std::vector<AgentSlot> agents;
+    std::unordered_set<dtObstacleRef> activeObstacles;
     std::uint32_t tileCount = 0;
-    std::uint32_t activeObstacles = 0;
     bool tileCacheDirty = false;
 
-    // Pre-allocated scratch buffers for FindPath & SetAgentTarget (zero per-query heap allocations).
-    mutable std::array<dtPolyRef, kMaxPathPolys> polyScratch_{};
-    mutable std::array<dtPolyRef, kMaxPathPolys> bestCorridor_{};
-    mutable std::array<dtPolyRef, kMaxPathPolys> candCorridor_{};
-    mutable std::array<dtPolyRef, kMaxPathPolys> leg1Scratch_{};
-    mutable std::array<dtPolyRef, kMaxPathPolys> leg2Scratch_{};
-    mutable std::array<float, kMaxPathPolys * 3> straightScratch_{};
+    mutable std::mutex queryPoolMutex;
+    mutable std::vector<DtNavMeshQueryPtr> queryPool;
+
+    // Pre-allocated scratch buffers for main-thread SetAgentTarget (zero per-call heap allocations).
+    std::array<dtPolyRef, kMaxPathPolys> polyScratch_{};
+    std::array<dtPolyRef, kMaxPathPolys> bestCorridor_{};
+    std::array<dtPolyRef, kMaxPathPolys> candCorridor_{};
+    std::array<dtPolyRef, kMaxPathPolys> leg1Scratch_{};
+    std::array<dtPolyRef, kMaxPathPolys> leg2Scratch_{};
+    std::array<float, kMaxPathPolys * 3> straightScratch_{};
+
+    AgentSlot* ResolveAgent(NavAgentId id) noexcept {
+        if (!id.IsValid()) {
+            return nullptr;
+        }
+        const auto idx = static_cast<std::size_t>(id.value);
+        if (idx >= agents.size()) {
+            return nullptr;
+        }
+        AgentSlot& slot = agents[idx];
+        if (!slot.allocated || slot.generation != id.generation) {
+            return nullptr;
+        }
+        return &slot;
+    }
+
+    const AgentSlot* ResolveAgent(NavAgentId id) const noexcept {
+        if (!id.IsValid()) {
+            return nullptr;
+        }
+        const auto idx = static_cast<std::size_t>(id.value);
+        if (idx >= agents.size()) {
+            return nullptr;
+        }
+        const AgentSlot& slot = agents[idx];
+        if (!slot.allocated || slot.generation != id.generation) {
+            return nullptr;
+        }
+        return &slot;
+    }
+
+    dtNavMeshQuery* AcquireQuery() const noexcept {
+        if (!navMesh) {
+            return nullptr;
+        }
+        {
+            std::lock_guard lock(queryPoolMutex);
+            if (!queryPool.empty()) {
+                DtNavMeshQueryPtr q = std::move(queryPool.back());
+                queryPool.pop_back();
+                return q.release();
+            }
+        }
+        DtNavMeshQueryPtr q(dtAllocNavMeshQuery());
+        if (!q || dtStatusFailed(q->init(navMesh.get(), 2048))) {
+            return nullptr;
+        }
+        return q.release();
+    }
+
+    void ReleaseQuery(dtNavMeshQuery* q) const noexcept {
+        if (!q) {
+            return;
+        }
+        try {
+            DtNavMeshQueryPtr ptr(q);
+            std::lock_guard lock(queryPoolMutex);
+            queryPool.push_back(std::move(ptr));
+        } catch (...) {
+            dtFreeNavMeshQuery(q);
+        }
+    }
 };
 
 NavMesh::NavMesh(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -345,9 +438,14 @@ std::unique_ptr<NavMesh> NavMesh::Build(const NavMeshGeometry& geometry, const N
     const int tw = std::max(1, (gw + tileCells - 1) / tileCells);
     const int th = std::max(1, (gh + tileCells - 1) / tileCells);
 
-    const int maxTiles = tw * th * kExpectedLayersPerTile;
-    const int tileBits = std::min(static_cast<int>(dtIlog2(dtNextPow2(static_cast<unsigned int>(std::max(maxTiles, 1))))), 14);
-    const int polyBits = std::min(22 - tileBits, 14);
+    const std::int64_t maxTiles64 = static_cast<std::int64_t>(tw) * th * kExpectedLayersPerTile;
+    if (maxTiles64 <= 0 || maxTiles64 > (1 << 14)) {
+        throw std::runtime_error(
+            "NavMesh tile count exceeds Detour 14-bit tile limit; increase cellSize or tileSizeCells");
+    }
+    const int maxTiles = static_cast<int>(maxTiles64);
+    const int tileBits = static_cast<int>(dtIlog2(dtNextPow2(static_cast<unsigned int>(std::max(maxTiles, 1)))));
+    const int polyBits = std::clamp(22 - tileBits, 1, 14);
     const int maxPolysPerTile = 1 << polyBits;
 
     auto impl = std::make_unique<Impl>();
@@ -576,7 +674,7 @@ NavObstacleId NavMesh::AddBoxObstacle(Vec3 center, Vec3 halfExtents, float yawRa
     if (dtStatusFailed(impl_->tileCache->addBoxObstacle(c, he, yawRadians, &ref)) || ref == 0) {
         return {};
     }
-    ++impl_->activeObstacles;
+    impl_->activeObstacles.insert(ref);
     impl_->tileCacheDirty = true;
     return NavObstacleId{ref};
 }
@@ -586,9 +684,7 @@ void NavMesh::RemoveObstacle(NavObstacleId id) {
         return;
     }
     if (dtStatusSucceed(impl_->tileCache->removeObstacle(id.value))) {
-        if (impl_->activeObstacles > 0u) {
-            --impl_->activeObstacles;
-        }
+        impl_->activeObstacles.erase(id.value);
         impl_->tileCacheDirty = true;
     }
 }
@@ -608,38 +704,43 @@ NavAgentId NavMesh::AddAgent(const NavAgentDesc& desc) {
         if (crowdIdx < 0) {
             return {};
         }
+        if (slot.generation == 0) {
+            slot.generation = 1;
+        }
         slot.allocated = true;
         slot.active = true;
         slot.crowdIndex = crowdIdx;
         slot.desc = desc;
-        return NavAgentId{static_cast<std::int32_t>(i)};
+        return NavAgentId{static_cast<std::int32_t>(i), slot.generation};
     }
     return {};
 }
 
 void NavMesh::RemoveAgent(NavAgentId id) noexcept {
-    if (!impl_ || !impl_->crowd || !id.IsValid()) {
+    if (!impl_ || !impl_->crowd) {
         return;
     }
-    const auto idx = static_cast<std::size_t>(id.value);
-    if (idx >= impl_->agents.size() || !impl_->agents[idx].allocated) {
+    Impl::AgentSlot* slot = impl_->ResolveAgent(id);
+    if (!slot) {
         return;
     }
-    if (impl_->agents[idx].crowdIndex >= 0) {
-        impl_->crowd->removeAgent(impl_->agents[idx].crowdIndex);
+    if (slot->crowdIndex >= 0) {
+        impl_->crowd->removeAgent(slot->crowdIndex);
     }
-    impl_->agents[idx] = {};
+    const std::uint32_t nextGen = (slot->generation + 1u == 0u) ? 1u : (slot->generation + 1u);
+    *slot = {};
+    slot->generation = nextGen;
 }
 
 void NavMesh::SetAgentActive(NavAgentId id, bool active, Vec3 teleportPosition) noexcept {
-    if (!impl_ || !impl_->crowd || !id.IsValid()) {
+    if (!impl_ || !impl_->crowd) {
         return;
     }
-    const auto idx = static_cast<std::size_t>(id.value);
-    if (idx >= impl_->agents.size() || !impl_->agents[idx].allocated) {
+    Impl::AgentSlot* slotPtr = impl_->ResolveAgent(id);
+    if (!slotPtr) {
         return;
     }
-    auto& slot = impl_->agents[idx];
+    auto& slot = *slotPtr;
     if (!active) {
         if (slot.crowdIndex >= 0) {
             impl_->crowd->removeAgent(slot.crowdIndex);
@@ -662,17 +763,14 @@ void NavMesh::SetAgentActive(NavAgentId id, bool active, Vec3 teleportPosition) 
 }
 
 void NavMesh::SyncAgentPosition(NavAgentId id, Vec3 position, bool resetVelocity) noexcept {
-    if (!impl_ || !impl_->crowd || !impl_->navQuery || !id.IsValid()) {
+    if (!impl_ || !impl_->crowd || !impl_->navQuery) {
         return;
     }
-    const auto idx = static_cast<std::size_t>(id.value);
-    if (idx >= impl_->agents.size()) {
+    const Impl::AgentSlot* slotPtr = impl_->ResolveAgent(id);
+    if (!slotPtr || !slotPtr->active || slotPtr->crowdIndex < 0) {
         return;
     }
-    const auto& slot = impl_->agents[idx];
-    if (!slot.active || slot.crowdIndex < 0) {
-        return;
-    }
+    const auto& slot = *slotPtr;
     dtCrowdAgent* ag = impl_->crowd->getEditableAgent(slot.crowdIndex);
     if (!ag || !ag->active) {
         return;
@@ -715,17 +813,14 @@ void NavMesh::SyncAgentPosition(NavAgentId id, Vec3 position, bool resetVelocity
 }
 
 void NavMesh::SetAgentTarget(NavAgentId id, Vec3 targetPosition) noexcept {
-    if (!impl_ || !impl_->crowd || !impl_->navQuery || !id.IsValid()) {
+    if (!impl_ || !impl_->crowd || !impl_->navQuery) {
         return;
     }
-    const auto idx = static_cast<std::size_t>(id.value);
-    if (idx >= impl_->agents.size()) {
+    const Impl::AgentSlot* slotPtr = impl_->ResolveAgent(id);
+    if (!slotPtr || !slotPtr->active || slotPtr->crowdIndex < 0) {
         return;
     }
-    const auto& slot = impl_->agents[idx];
-    if (!slot.active || slot.crowdIndex < 0) {
-        return;
-    }
+    const auto& slot = *slotPtr;
 
     const float target[3]{targetPosition.x, targetPosition.y, targetPosition.z};
     const float extents[3]{6.0f, 10.0f, 6.0f};
@@ -870,21 +965,33 @@ void NavMesh::SetAgentTarget(NavAgentId id, Vec3 targetPosition) noexcept {
                         impl_->leg2Scratch_[static_cast<std::size_t>(i)];
                 }
 
-                // Collapse simple polygon loops so DetourPathCorridor receives a clean manifold strip.
+                // Collapse simple polygon loops in O(N) using a stack-allocated linear-probe index table.
+                constexpr std::size_t kLoopTableMask = 511u;
+                std::array<dtPolyRef, kLoopTableMask + 1u> tableKeys{};
+                std::array<int, kLoopTableMask + 1u> tableIndices{};
+                int cleanCount = 0;
                 for (int i = 0; i < candCount; ++i) {
-                    for (int j = candCount - 1; j > i; --j) {
-                        if (impl_->candCorridor_[static_cast<std::size_t>(i)] ==
-                            impl_->candCorridor_[static_cast<std::size_t>(j)]) {
-                            const int removeCount = j - i;
-                            for (int k = j + 1; k < candCount; ++k) {
-                                impl_->candCorridor_[static_cast<std::size_t>(k - removeCount)] =
-                                    impl_->candCorridor_[static_cast<std::size_t>(k)];
-                            }
-                            candCount -= removeCount;
-                            break;
+                    const dtPolyRef p = impl_->candCorridor_[static_cast<std::size_t>(i)];
+                    if (p == 0) {
+                        continue;
+                    }
+                    std::size_t h = static_cast<std::size_t>((p * 11400714819323198485ull) >> 55u) & kLoopTableMask;
+                    while (tableKeys[h] != 0 && tableKeys[h] != p) {
+                        h = (h + 1u) & kLoopTableMask;
+                    }
+                    if (tableKeys[h] == p) {
+                        const int prevIdx = tableIndices[h];
+                        if (prevIdx >= 0 && prevIdx < cleanCount &&
+                            impl_->candCorridor_[static_cast<std::size_t>(prevIdx)] == p) {
+                            cleanCount = prevIdx + 1;
+                            continue;
                         }
                     }
+                    tableKeys[h] = p;
+                    tableIndices[h] = cleanCount;
+                    impl_->candCorridor_[static_cast<std::size_t>(cleanCount++)] = p;
                 }
+                candCount = cleanCount;
                 if (candCount <= 0
                     || impl_->candCorridor_[static_cast<std::size_t>(candCount - 1)] != targetRef) {
                     continue;
@@ -905,17 +1012,14 @@ void NavMesh::SetAgentTarget(NavAgentId id, Vec3 targetPosition) noexcept {
 }
 
 void NavMesh::StopAgent(NavAgentId id) noexcept {
-    if (!impl_ || !impl_->crowd || !id.IsValid()) {
+    if (!impl_ || !impl_->crowd) {
         return;
     }
-    const auto idx = static_cast<std::size_t>(id.value);
-    if (idx >= impl_->agents.size()) {
+    const Impl::AgentSlot* slotPtr = impl_->ResolveAgent(id);
+    if (!slotPtr || !slotPtr->active || slotPtr->crowdIndex < 0) {
         return;
     }
-    const auto& slot = impl_->agents[idx];
-    if (!slot.active || slot.crowdIndex < 0) {
-        return;
-    }
+    const auto& slot = *slotPtr;
     impl_->crowd->resetMoveTarget(slot.crowdIndex);
     if (dtCrowdAgent* ag = impl_->crowd->getEditableAgent(slot.crowdIndex)) {
         dtVset(ag->vel, 0.0f, 0.0f, 0.0f);
@@ -925,14 +1029,14 @@ void NavMesh::StopAgent(NavAgentId id) noexcept {
 }
 
 void NavMesh::SetAgentMaxSpeed(NavAgentId id, float maxSpeed) noexcept {
-    if (!impl_ || !impl_->crowd || !id.IsValid()) {
+    if (!impl_ || !impl_->crowd) {
         return;
     }
-    const auto idx = static_cast<std::size_t>(id.value);
-    if (idx >= impl_->agents.size() || !impl_->agents[idx].allocated) {
+    Impl::AgentSlot* slotPtr = impl_->ResolveAgent(id);
+    if (!slotPtr) {
         return;
     }
-    auto& slot = impl_->agents[idx];
+    auto& slot = *slotPtr;
     slot.desc.maxSpeed = std::max(maxSpeed, 0.1f);
     if (slot.active && slot.crowdIndex >= 0) {
         if (const dtCrowdAgent* ag = impl_->crowd->getAgent(slot.crowdIndex)) {
@@ -944,17 +1048,14 @@ void NavMesh::SetAgentMaxSpeed(NavAgentId id, float maxSpeed) noexcept {
 }
 
 NavAgentState NavMesh::GetAgentState(NavAgentId id) const noexcept {
-    if (!impl_ || !impl_->crowd || !id.IsValid()) {
+    if (!impl_ || !impl_->crowd) {
         return {};
     }
-    const auto idx = static_cast<std::size_t>(id.value);
-    if (idx >= impl_->agents.size()) {
+    const Impl::AgentSlot* slotPtr = impl_->ResolveAgent(id);
+    if (!slotPtr || !slotPtr->active || slotPtr->crowdIndex < 0) {
         return {};
     }
-    const auto& slot = impl_->agents[idx];
-    if (!slot.active || slot.crowdIndex < 0) {
-        return {};
-    }
+    const auto& slot = *slotPtr;
     const dtCrowdAgent* ag = impl_->crowd->getAgent(slot.crowdIndex);
     if (!ag || !ag->active) {
         return {};
@@ -987,9 +1088,19 @@ void NavMesh::Update(float dt) {
 }
 
 std::size_t NavMesh::FindPath(Vec3 start, Vec3 end, std::span<Vec3> outWaypoints) const noexcept {
-    if (!impl_ || !impl_->navQuery || outWaypoints.empty()) {
+    if (!impl_ || outWaypoints.empty()) {
         return 0;
     }
+    dtNavMeshQuery* query = impl_->AcquireQuery();
+    if (!query) {
+        return 0;
+    }
+    struct QueryGuard {
+        const Impl* impl;
+        dtNavMeshQuery* q;
+        ~QueryGuard() noexcept { impl->ReleaseQuery(q); }
+    } guard{impl_.get(), query};
+
     const float sPos[3]{start.x, start.y, start.z};
     const float ePos[3]{end.x, end.y, end.z};
     const float extents[3]{6.0f, 10.0f, 6.0f};
@@ -998,54 +1109,66 @@ std::size_t NavMesh::FindPath(Vec3 start, Vec3 end, std::span<Vec3> outWaypoints
     dtPolyRef endRef = 0;
     float sNearest[3]{};
     float eNearest[3]{};
-    if (dtStatusFailed(impl_->navQuery->findNearestPoly(sPos, extents, &impl_->defaultFilter, &startRef, sNearest))
+    if (dtStatusFailed(query->findNearestPoly(sPos, extents, &impl_->defaultFilter, &startRef, sNearest))
         || startRef == 0) {
         return 0;
     }
-    if (dtStatusFailed(impl_->navQuery->findNearestPoly(ePos, extents, &impl_->defaultFilter, &endRef, eNearest))
+    if (dtStatusFailed(query->findNearestPoly(ePos, extents, &impl_->defaultFilter, &endRef, eNearest))
         || endRef == 0) {
         return 0;
     }
 
+    std::array<dtPolyRef, kMaxPathPolys> polyScratch{};
     int polyCount = 0;
-    if (dtStatusFailed(impl_->navQuery->findPath(startRef, endRef, sNearest, eNearest, &impl_->defaultFilter,
-            impl_->polyScratch_.data(), &polyCount, kMaxPathPolys)) || polyCount <= 0) {
+    if (dtStatusFailed(query->findPath(startRef, endRef, sNearest, eNearest, &impl_->defaultFilter,
+            polyScratch.data(), &polyCount, kMaxPathPolys)) || polyCount <= 0) {
         return 0;
     }
 
     float actualEnd[3]{eNearest[0], eNearest[1], eNearest[2]};
-    if (impl_->polyScratch_[static_cast<std::size_t>(polyCount - 1)] != endRef) {
-        impl_->navQuery->closestPointOnPoly(impl_->polyScratch_[static_cast<std::size_t>(polyCount - 1)],
+    if (polyScratch[static_cast<std::size_t>(polyCount - 1)] != endRef) {
+        query->closestPointOnPoly(polyScratch[static_cast<std::size_t>(polyCount - 1)],
             eNearest, actualEnd, nullptr);
     }
 
+    std::array<float, kMaxPathPolys * 3> straightScratch{};
     int straightCount = 0;
     const int maxOut = std::min(static_cast<int>(outWaypoints.size()), kMaxPathPolys);
-    if (dtStatusFailed(impl_->navQuery->findStraightPath(sNearest, actualEnd, impl_->polyScratch_.data(), polyCount,
-            impl_->straightScratch_.data(), nullptr, nullptr, &straightCount, maxOut, 0)) || straightCount <= 0) {
+    if (dtStatusFailed(query->findStraightPath(sNearest, actualEnd, polyScratch.data(), polyCount,
+            straightScratch.data(), nullptr, nullptr, &straightCount, maxOut, 0)) || straightCount <= 0) {
         return 0;
     }
 
     const std::size_t count = static_cast<std::size_t>(straightCount);
     for (std::size_t i = 0; i < count; ++i) {
         outWaypoints[i] = {
-            impl_->straightScratch_[i * 3u + 0u],
-            impl_->straightScratch_[i * 3u + 1u],
-            impl_->straightScratch_[i * 3u + 2u],
+            straightScratch[i * 3u + 0u],
+            straightScratch[i * 3u + 1u],
+            straightScratch[i * 3u + 2u],
         };
     }
     return count;
 }
 
 std::optional<Vec3> NavMesh::FindNearestPoint(Vec3 position, Vec3 searchExtents) const noexcept {
-    if (!impl_ || !impl_->navQuery) {
+    if (!impl_) {
         return std::nullopt;
     }
+    dtNavMeshQuery* query = impl_->AcquireQuery();
+    if (!query) {
+        return std::nullopt;
+    }
+    struct QueryGuard {
+        const Impl* impl;
+        dtNavMeshQuery* q;
+        ~QueryGuard() noexcept { impl->ReleaseQuery(q); }
+    } guard{impl_.get(), query};
+
     const float pos[3]{position.x, position.y, position.z};
     const float ext[3]{searchExtents.x, searchExtents.y, searchExtents.z};
     dtPolyRef ref = 0;
     float nearest[3]{};
-    if (dtStatusFailed(impl_->navQuery->findNearestPoly(pos, ext, &impl_->defaultFilter, &ref, nearest)) || ref == 0) {
+    if (dtStatusFailed(query->findNearestPoly(pos, ext, &impl_->defaultFilter, &ref, nearest)) || ref == 0) {
         return std::nullopt;
     }
     return Vec3{nearest[0], nearest[1], nearest[2]};
@@ -1056,7 +1179,7 @@ std::uint32_t NavMesh::TileCount() const noexcept {
 }
 
 std::uint32_t NavMesh::ActiveObstacleCount() const noexcept {
-    return impl_ ? impl_->activeObstacles : 0u;
+    return impl_ ? static_cast<std::uint32_t>(impl_->activeObstacles.size()) : 0u;
 }
 
 } // namespace gck

@@ -2,22 +2,15 @@ Texture2D<float4> sourceTexture : register(t0, space0);
 Texture2DMS<float4> sourceMsaaTexture : register(t0, space0);
 Texture2D<float4> bloomTexture : register(t1, space0);
 #ifdef GCK_SINGLE_SAMPLE
-Texture2D<float4> normalTex : register(t2, space0);
-Texture2D<float4> hdrTex : register(t3, space0);
+Texture2D<float4> hdrTex : register(t2, space0);
 #else
-Texture2DMS<float4> normalMsaa : register(t2, space0);
-Texture2DMS<float4> hdrMsaaTexture : register(t3, space0);
+Texture2DMS<float4> hdrMsaaTexture : register(t2, space0);
 #endif
 SamplerState linearClampSampler : register(s0, space1);
 
 cbuffer CompositeConstants : register(b0, space0) {
     float4 toneParams;    // x = exposure, y = bloomIntensity, z = vignetteIntensity, w = toneMappingMode
     float4 screenParams;  // x = offscreenW, y = offscreenH, z = 1/offscreenW, w = 1/offscreenH
-    float4 projParams;    // x = 1/proj00, y = 1/proj11, z = proj22, w = proj23
-    float4 outlineParams; // x = outlineEnabled, y = thicknessPx, z = depthThreshold, w = normalThreshold
-    float4 outlineExtra;  // x = reserved, y = fadeStart, z = fadeEnd, w = stylizedEnabled
-    float4 outlineColor;  // rgb = outlineColor, w = 0
-    float4 fogParams;     // x = fogStart, y = fogEnd, z = fogDensity, w = fogMaxOpacity
 };
 
 cbuffer PostConstants : register(b0, space1) {
@@ -41,6 +34,14 @@ FullscreenVertexOutput FullscreenVertexMain(uint vertexId : SV_VertexID) {
     return output;
 }
 
+float3 SanitizeHdr(float3 c) {
+    bool3 valid = isfinite(c);
+    return float3(
+        valid.x ? clamp(c.x, 0.0, 65504.0) : 0.0,
+        valid.y ? clamp(c.y, 0.0, 65504.0) : 0.0,
+        valid.z ? clamp(c.z, 0.0, 65504.0) : 0.0);
+}
+
 float Luminance(float3 c) {
     return dot(c, float3(0.2126, 0.7152, 0.0722));
 }
@@ -52,7 +53,7 @@ float3 ResolveHdrMsaaKaris(Texture2DMS<float4> msaaTex, int2 p) {
     float3 sumColor = float3(0.0, 0.0, 0.0);
     float sumWeight = 0.0;
     for (uint s = 0u; s < numSamples; ++s) {
-        float3 c = msaaTex.Load(p, s).rgb;
+        float3 c = SanitizeHdr(msaaTex.Load(p, s).rgb);
         float weight = 1.0 / (1.0 + max(c.r, max(c.g, c.b)));
         sumColor += c * weight;
         sumWeight += weight;
@@ -96,18 +97,18 @@ float4 BloomPrefilterPixelMain(FullscreenVertexOutput input) : SV_Target0 {
     float3 l = sourceTexture.SampleLevel(linearClampSampler, uv + texel * float2(-1.0, -1.0), 0).rgb;
     float3 m = sourceTexture.SampleLevel(linearClampSampler, uv + texel * float2( 1.0, -1.0), 0).rgb;
 
-    float3 g0 = (a + b + d + e) * 0.25;
-    float3 g1 = (b + c + e + f) * 0.25;
-    float3 g2 = (d + e + g + h) * 0.25;
-    float3 g3 = (e + f + h + i) * 0.25;
-    float3 g4 = (j + k + l + m) * 0.25;
+    float3 g0 = SanitizeHdr((a + b + d + e) * 0.25);
+    float3 g1 = SanitizeHdr((b + c + e + f) * 0.25);
+    float3 g2 = SanitizeHdr((d + e + g + h) * 0.25);
+    float3 g3 = SanitizeHdr((e + f + h + i) * 0.25);
+    float3 g4 = SanitizeHdr((j + k + l + m) * 0.25);
 
     float w0 = 0.125 / (1.0 + Luminance(g0));
     float w1 = 0.125 / (1.0 + Luminance(g1));
     float w2 = 0.125 / (1.0 + Luminance(g2));
     float w3 = 0.125 / (1.0 + Luminance(g3));
     float w4 = 0.500 / (1.0 + Luminance(g4));
-    float3 avg = (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) / (w0 + w1 + w2 + w3 + w4);
+    float3 avg = (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) / max(w0 + w1 + w2 + w3 + w4, 1e-5);
 
     return float4(PrefilterColor(avg, params.z, params.w), 1.0);
 }
@@ -135,7 +136,7 @@ float4 BloomDownsamplePixelMain(FullscreenVertexOutput input) : SV_Target0 {
     color += (a + c + g + i) * 0.03125;
     color += (b + d + f + h) * 0.0625;
     color += (j + k + l + m) * 0.125;
-    return float4(color, 1.0);
+    return float4(SanitizeHdr(color), 1.0);
 }
 
 // 9-tap tent filter blended additively into the higher-resolution bloom mip.
@@ -154,7 +155,7 @@ float4 BloomUpsamplePixelMain(FullscreenVertexOutput input) : SV_Target0 {
     float3 i = sourceTexture.SampleLevel(linearClampSampler, uv + float2( offset.x, -offset.y), 0).rgb;
 
     float3 upsample = (e * 4.0 + (b + d + f + h) * 2.0 + (a + c + g + i)) * (1.0 / 16.0);
-    return float4(upsample, 1.0);
+    return float4(SanitizeHdr(upsample), 1.0);
 }
 
 // ACES Filmic Tone Mapping (Stephen Hill / Krzysztof Narkowicz RRT+ODT fit).
@@ -196,10 +197,6 @@ float3 LinearToSrgb(float3 linearColor) {
     return lerp(hi, lo, step(c, 0.0031308));
 }
 
-#ifdef GCK_STYLIZED_OUTLINE
-#include "StylizedOutline.hlsli"
-#endif
-
 float4 CompositePixelMain(FullscreenVertexOutput input) : SV_Target0 {
 #ifdef GCK_DIRECT_MSAA
 #ifdef GCK_SINGLE_SAMPLE
@@ -215,17 +212,13 @@ float4 CompositePixelMain(FullscreenVertexOutput input) : SV_Target0 {
 #endif
 
     // Gentle radial vignette in linear space before tone mapping.
+    combined = SanitizeHdr(combined);
     float2 centered = input.uv * 2.0 - 1.0;
     float vignette = 1.0 - dot(centered, centered) * toneParams.z;
     combined *= saturate(vignette);
 
     float3 mapped = toneParams.w > 0.5 ? NeutralToneMap(combined) : AcesFilmicToneMap(combined);
     float3 srgb = LinearToSrgb(mapped);
-
-#ifdef GCK_STYLIZED_OUTLINE
-    float ink = EvaluateComicOutline(int2(input.position.xy));
-    srgb = lerp(srgb, outlineColor.rgb, ink);
-#endif
 
     // Store Rec.601 luma in alpha for zero-cost luma reads in the subsequent FXAA/SMAA pass.
     float luma = dot(srgb, float3(0.299, 0.587, 0.114));

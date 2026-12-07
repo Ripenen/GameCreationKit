@@ -22,7 +22,8 @@
 
 namespace gck::detail3d {
 
-PostProcess3D::PostProcess3D(GpuContext& gpu) : gpu_(gpu) {
+PostProcess3D::PostProcess3D(GpuContext& gpu, nri::DescriptorPool* sharedPool)
+    : gpu_(gpu), sharedPool_(sharedPool) {
     const auto& core = gpu_.Core();
 
     // Shared linear clamp sampler for SSAO, Bloom, and Composite.
@@ -74,7 +75,7 @@ PostProcess3D::PostProcess3D(GpuContext& gpu) : gpu_(gpu) {
 
     const nri::DescriptorRangeDesc compositeRanges[] = {
         {0, 1, nri::DescriptorType::CONSTANT_BUFFER, nri::StageBits::FRAGMENT_SHADER},
-        {0, 4, nri::DescriptorType::TEXTURE, nri::StageBits::FRAGMENT_SHADER},
+        {0, 3, nri::DescriptorType::TEXTURE, nri::StageBits::FRAGMENT_SHADER},
     };
     const nri::DescriptorSetDesc compositeSetDesc{0, compositeRanges, 2};
     const nri::PipelineLayoutDesc compositeLayoutDesc{
@@ -88,75 +89,27 @@ PostProcess3D::PostProcess3D(GpuContext& gpu) : gpu_(gpu) {
     CheckNri(core.CreatePipelineLayout(gpu_.Device(), compositeLayoutDesc, compositeLayout_.Out(core)),
         "Create composite pipeline layout");
 
-    constexpr std::uint32_t ssaoSetCount = GpuContext::FramesInFlight * 3;
-    constexpr std::uint32_t compositeSetCount = GpuContext::FramesInFlight;
-    constexpr std::uint32_t postSetCount = BloomMipCount + (BloomMipCount - 1) + compositeSetCount + 2;
-    constexpr std::uint32_t postTexCount = BloomMipCount + (BloomMipCount - 1) + compositeSetCount * 4 + 2;
-    const nri::DescriptorPoolDesc poolDesc{
-        .descriptorSetMaxNum = ssaoSetCount + postSetCount,
-        .constantBufferMaxNum = ssaoSetCount + compositeSetCount,
-        .textureMaxNum = ssaoSetCount * 2 + postTexCount,
-    };
-    CheckNri(core.CreateDescriptorPool(gpu_.Device(), poolDesc, pool_.Out(core)),
-        "Create post-process descriptor pool");
-
-    CheckNri(core.AllocateDescriptorSets(*pool_, *ssaoLayout_, 0, ssaoSets_.data(), GpuContext::FramesInFlight, 0),
+    CheckNri(core.AllocateDescriptorSets(*sharedPool_, *ssaoLayout_, 0, ssaoSets_.data(), GpuContext::FramesInFlight, 0),
         "Allocate SSAO descriptor sets");
-    CheckNri(core.AllocateDescriptorSets(*pool_, *ssaoLayout_, 0, ssaoBlurHSets_.data(), GpuContext::FramesInFlight, 0),
-        "Allocate SSAO horizontal blur descriptor sets");
-    CheckNri(core.AllocateDescriptorSets(*pool_, *ssaoLayout_, 0, ssaoBlurVSets_.data(), GpuContext::FramesInFlight, 0),
-        "Allocate SSAO vertical blur descriptor sets");
-    CheckNri(core.AllocateDescriptorSets(*pool_, *bloomLayout_, 0, bloomDownsampleSets_.data(), BloomMipCount, 0),
-        "Allocate bloom downsample descriptor sets");
-    CheckNri(core.AllocateDescriptorSets(*pool_, *bloomLayout_, 0, bloomUpsampleSets_.data(), BloomMipCount - 1, 0),
-        "Allocate bloom upsample descriptor sets");
-    CheckNri(core.AllocateDescriptorSets(*pool_, *compositeLayout_, 0, compositeSets_.data(),
+    CheckNri(core.AllocateDescriptorSets(*sharedPool_, *ssaoLayout_, 0, ssaoBlurHSets_.data(),
+        GpuContext::FramesInFlight, 0), "Allocate SSAO horizontal blur descriptor sets");
+    CheckNri(core.AllocateDescriptorSets(*sharedPool_, *ssaoLayout_, 0, ssaoBlurVSets_.data(),
+        GpuContext::FramesInFlight, 0), "Allocate SSAO vertical blur descriptor sets");
+    for (std::uint32_t f = 0; f < GpuContext::FramesInFlight; ++f) {
+        CheckNri(core.AllocateDescriptorSets(*sharedPool_, *bloomLayout_, 0, bloomDownsampleSets_[f].data(),
+            BloomMipCount, 0), "Allocate bloom downsample descriptor sets");
+        CheckNri(core.AllocateDescriptorSets(*sharedPool_, *bloomLayout_, 0, bloomUpsampleSets_[f].data(),
+            BloomMipCount - 1, 0), "Allocate bloom upsample descriptor sets");
+    }
+    CheckNri(core.AllocateDescriptorSets(*sharedPool_, *compositeLayout_, 0, compositeSets_.data(),
         GpuContext::FramesInFlight, 0), "Allocate composite descriptor sets");
-    CheckNri(core.AllocateDescriptorSets(*pool_, *bloomLayout_, 0, &hdrResolveSet_, 1, 0),
-        "Allocate HDR resolve descriptor set");
-    CheckNri(core.AllocateDescriptorSets(*pool_, *bloomLayout_, 0, &fxaaSet_, 1, 0),
-        "Allocate FXAA descriptor set");
+    CheckNri(core.AllocateDescriptorSets(*sharedPool_, *bloomLayout_, 0, hdrResolveSets_.data(),
+        GpuContext::FramesInFlight, 0), "Allocate HDR resolve descriptor sets");
+    CheckNri(core.AllocateDescriptorSets(*sharedPool_, *bloomLayout_, 0, fxaaSets_.data(),
+        GpuContext::FramesInFlight, 0), "Allocate FXAA descriptor sets");
 
-    // Persistently mapped SSAO constant buffer
-    const auto cbAlign =
-        std::max<std::uint64_t>(256, core.GetDeviceDesc(gpu_.Device()).memoryAlignment.constantBufferOffset);
-    ssaoConstantStride_ = AlignUp(sizeof(GpuSsaoConstants), cbAlign);
-    const std::uint64_t totalSsaoCbBytes = ssaoConstantStride_ * GpuContext::FramesInFlight;
-    CheckNri(core.CreateCommittedBuffer(gpu_.Device(), nri::MemoryLocation::HOST_UPLOAD, 0.0f,
-        {.size = totalSsaoCbBytes, .usage = nri::BufferUsageBits::CONSTANT}, ssaoConstantBuffer_.Out(core)),
-        "Create SSAO constant buffer");
-    ssaoConstantMapped_ = static_cast<std::uint8_t*>(core.MapBuffer(*ssaoConstantBuffer_, 0, totalSsaoCbBytes));
-    if (!ssaoConstantMapped_) {
-        throw std::runtime_error("Could not persistently map SSAO constant buffer");
-    }
-    for (std::uint32_t i = 0; i < GpuContext::FramesInFlight; ++i) {
-        CheckNri(core.CreateBufferView({
-            .buffer = ssaoConstantBuffer_.Get(),
-            .type = nri::BufferView::CONSTANT_BUFFER,
-            .offset = ssaoConstantStride_ * i,
-            .size = ssaoConstantStride_,
-        }, ssaoConstantViews_[i].Out(core)), "Create SSAO constant buffer view");
-    }
-
-    // Persistently mapped Composite constant buffer
-    compositeConstantStride_ = AlignUp(sizeof(GpuPostCompositeConstants), cbAlign);
-    const std::uint64_t totalCompositeCbBytes = compositeConstantStride_ * GpuContext::FramesInFlight;
-    CheckNri(core.CreateCommittedBuffer(gpu_.Device(), nri::MemoryLocation::HOST_UPLOAD, 0.0f,
-        {.size = totalCompositeCbBytes, .usage = nri::BufferUsageBits::CONSTANT},
-        compositeConstantBuffer_.Out(core)), "Create composite constant buffer");
-    compositeConstantMapped_ = static_cast<std::uint8_t*>(
-        core.MapBuffer(*compositeConstantBuffer_, 0, totalCompositeCbBytes));
-    if (!compositeConstantMapped_) {
-        throw std::runtime_error("Could not persistently map composite constant buffer");
-    }
-    for (std::uint32_t i = 0; i < GpuContext::FramesInFlight; ++i) {
-        CheckNri(core.CreateBufferView({
-            .buffer = compositeConstantBuffer_.Get(),
-            .type = nri::BufferView::CONSTANT_BUFFER,
-            .offset = compositeConstantStride_ * i,
-            .size = compositeConstantStride_,
-        }, compositeConstantViews_[i].Out(core)), "Create composite constant buffer view");
-    }
+    ssaoConstants_.Init(gpu_, "SSAO constant buffer");
+    compositeConstants_.Init(gpu_, "Composite constant buffer");
 
     // SSAO & Bilateral Blur pipelines
     const auto makeSsaoPipeline = [&](const void* psBytecode, std::uint64_t psSize, const char* label,
@@ -252,8 +205,6 @@ PostProcess3D::PostProcess3D(GpuContext& gpu) : gpu_(gpu) {
         "Create HDR single-sample bloom composite pipeline", compositeSingleResolvedPipeline_);
     makeCompositePipeline(CompositeSinglePS, sizeof(CompositeSinglePS),
         "Create HDR single-sample direct composite pipeline", compositeSinglePipeline_);
-
-    stylizedPass_ = std::make_unique<StylizedPostPass>(gpu_, *compositeLayout_);
 }
 
 bool PostProcess3D::SetMsaaSamples(std::uint8_t samples) {
@@ -261,22 +212,9 @@ bool PostProcess3D::SetMsaaSamples(std::uint8_t samples) {
     if (sanitized == msaaSamples_) {
         return false;
     }
-    gpu_.WaitIdle();
-    DestroyTargets();
+    DeferDestroyTargets();
     msaaSamples_ = sanitized;
-    stylizedPass_->SetMsaaSamples(sanitized);
     return true;
-}
-
-PostProcess3D::~PostProcess3D() {
-    if (compositeConstantMapped_ && compositeConstantBuffer_) {
-        gpu_.Core().UnmapBuffer(*compositeConstantBuffer_);
-        compositeConstantMapped_ = nullptr;
-    }
-    if (ssaoConstantMapped_ && ssaoConstantBuffer_) {
-        gpu_.Core().UnmapBuffer(*ssaoConstantBuffer_);
-        ssaoConstantMapped_ = nullptr;
-    }
 }
 
 bool PostProcess3D::EnsureTargets(WindowSize viewport, nri::Descriptor* fallbackWhiteSrv) {
@@ -285,8 +223,7 @@ bool PostProcess3D::EnsureTargets(WindowSize viewport, nri::Descriptor* fallback
     }
 
     if (hdrMsaaTexture_) {
-        gpu_.WaitIdle();
-        DestroyTargets();
+        DeferDestroyTargets();
     }
 
     const auto& core = gpu_.Core();
@@ -446,72 +383,64 @@ bool PostProcess3D::EnsureTargets(WindowSize viewport, nri::Descriptor* fallback
     ldrReady_ = false;
     ssaoReady_ = false;
     bloomReady_ = false;
-    UpdateDescriptorSets(fallbackWhiteSrv);
+    cachedFallbackWhiteSrv_ = fallbackWhiteSrv;
+    setsDirty_.fill(true);
     return true;
 }
 
-void PostProcess3D::EnsureStylizedNormalTarget() {
-    if (offscreenSize_.width == 0 || offscreenSize_.height == 0) {
-        return;
-    }
-    if (stylizedPass_->EnsureNormalTarget(offscreenSize_)) {
-        UpdateCompositeNormalDescriptors();
-    }
-}
-
 bool PostProcess3D::Warmup(WindowSize viewport, nri::Descriptor* fallbackWhiteSrv, nri::Format swapChainFormat,
-    const PostProcessSettings& postProcess, const StylizedPostEffects& stylized) {
+    const PostProcessSettings& postProcess) {
     bool targetsRecreated = false;
     if (viewport.width > 0 && viewport.height > 0) {
         targetsRecreated = EnsureTargets(viewport, fallbackWhiteSrv);
-        if (stylized.IsOutlineActive()) {
-            EnsureStylizedNormalTarget();
-        }
+        SyncFrameDescriptors(gpu_.FrameSlot());
     }
 
     activeAaMode_ = postProcess.aaMode;
     if (activeAaMode_ == PostAaMode::Smaa) {
         if (!smaaPass_) {
-            smaaPass_ = std::make_unique<SmaaPass>(gpu_);
+            smaaPass_ = std::make_unique<SmaaPass>(gpu_, sharedPool_);
         }
         smaaPass_->Warmup(offscreenSize_, ldrSrv_.Get(), swapChainFormat);
-    }
-    if (swapChainFormat != nri::Format::UNKNOWN && swapChainFormat != fxaaPipelineFormat_) {
+    } else if (activeAaMode_ == PostAaMode::Off) {
+        if (swapChainFormat != nri::Format::UNKNOWN && swapChainFormat != compositeSwapFormat_) {
+            CreateSwapCompositePipelines(swapChainFormat);
+        }
+    } else if (swapChainFormat != nri::Format::UNKNOWN && swapChainFormat != fxaaPipelineFormat_) {
         CreateFxaaPipeline(swapChainFormat);
     }
     return targetsRecreated;
 }
 
-void PostProcess3D::DestroyTargets() {
-    stylizedPass_->DestroyTarget();
+void PostProcess3D::DeferDestroyTargets() {
     if (smaaPass_) {
         smaaPass_->InvalidateLdrBinding();
     }
     for (BloomMip& mip : bloomMips_) {
-        mip.srv.Reset();
-        mip.rtv.Reset();
-        mip.texture.Reset();
+        if (mip.srv) gpu_.DeferRelease(std::move(mip.srv));
+        if (mip.rtv) gpu_.DeferRelease(std::move(mip.rtv));
+        if (mip.texture) gpu_.DeferRelease(std::move(mip.texture));
         mip.width = 0;
         mip.height = 0;
     }
-    ssaoBlurTempSrv_.Reset();
-    ssaoBlurTempRtv_.Reset();
-    ssaoBlurTemp_.Reset();
-    ssaoSrv_.Reset();
-    ssaoRtv_.Reset();
-    ssaoTexture_.Reset();
-    ldrSrv_.Reset();
-    ldrRtv_.Reset();
-    ldrTexture_.Reset();
-    hdrResolvedSrv_.Reset();
-    hdrResolvedRtv_.Reset();
-    hdrResolvedTexture_.Reset();
-    hdrDepthMsaaSrv_.Reset();
-    hdrDepthMsaaDsv_.Reset();
-    hdrDepthMsaaTexture_.Reset();
-    hdrMsaaSrv_.Reset();
-    hdrMsaaRtv_.Reset();
-    hdrMsaaTexture_.Reset();
+    if (ssaoBlurTempSrv_) gpu_.DeferRelease(std::move(ssaoBlurTempSrv_));
+    if (ssaoBlurTempRtv_) gpu_.DeferRelease(std::move(ssaoBlurTempRtv_));
+    if (ssaoBlurTemp_) gpu_.DeferRelease(std::move(ssaoBlurTemp_));
+    if (ssaoSrv_) gpu_.DeferRelease(std::move(ssaoSrv_));
+    if (ssaoRtv_) gpu_.DeferRelease(std::move(ssaoRtv_));
+    if (ssaoTexture_) gpu_.DeferRelease(std::move(ssaoTexture_));
+    if (ldrSrv_) gpu_.DeferRelease(std::move(ldrSrv_));
+    if (ldrRtv_) gpu_.DeferRelease(std::move(ldrRtv_));
+    if (ldrTexture_) gpu_.DeferRelease(std::move(ldrTexture_));
+    if (hdrResolvedSrv_) gpu_.DeferRelease(std::move(hdrResolvedSrv_));
+    if (hdrResolvedRtv_) gpu_.DeferRelease(std::move(hdrResolvedRtv_));
+    if (hdrResolvedTexture_) gpu_.DeferRelease(std::move(hdrResolvedTexture_));
+    if (hdrDepthMsaaSrv_) gpu_.DeferRelease(std::move(hdrDepthMsaaSrv_));
+    if (hdrDepthMsaaDsv_) gpu_.DeferRelease(std::move(hdrDepthMsaaDsv_));
+    if (hdrDepthMsaaTexture_) gpu_.DeferRelease(std::move(hdrDepthMsaaTexture_));
+    if (hdrMsaaSrv_) gpu_.DeferRelease(std::move(hdrMsaaSrv_));
+    if (hdrMsaaRtv_) gpu_.DeferRelease(std::move(hdrMsaaRtv_));
+    if (hdrMsaaTexture_) gpu_.DeferRelease(std::move(hdrMsaaTexture_));
     offscreenSize_ = {};
     ssaoWidth_ = 0;
     ssaoHeight_ = 0;
@@ -522,26 +451,28 @@ void PostProcess3D::DestroyTargets() {
     ldrReady_ = false;
     ssaoReady_ = false;
     bloomReady_ = false;
+    setsDirty_.fill(true);
 }
 
-void PostProcess3D::UpdateDescriptorSets(nri::Descriptor* fallbackWhiteSrv) {
+void PostProcess3D::SyncFrameDescriptors(std::uint32_t frameSlot) {
+    if (!setsDirty_[frameSlot] || !hdrMsaaTexture_) {
+        return;
+    }
+
     const auto& core = gpu_.Core();
     std::vector<nri::UpdateDescriptorRangeDesc> updates;
-    updates.reserve(GpuContext::FramesInFlight * 8 + BloomMipCount + (BloomMipCount - 1) + 2);
+    updates.reserve(8 + BloomMipCount + (BloomMipCount - 1) + 2);
 
-    const nri::Descriptor* ssaoGenTex[2] = {hdrDepthMsaaSrv_.Get(), fallbackWhiteSrv};
+    const nri::Descriptor* ssaoGenTex[2] = {hdrDepthMsaaSrv_.Get(), cachedFallbackWhiteSrv_};
     const nri::Descriptor* ssaoBlurHTex[2] = {hdrDepthMsaaSrv_.Get(), ssaoSrv_.Get()};
     const nri::Descriptor* ssaoBlurVTex[2] = {hdrDepthMsaaSrv_.Get(), ssaoBlurTempSrv_.Get()};
-    std::array<const nri::Descriptor*, GpuContext::FramesInFlight> cbPtrs{};
-    for (std::uint32_t i = 0; i < GpuContext::FramesInFlight; ++i) {
-        cbPtrs[i] = ssaoConstantViews_[i].Get();
-        updates.push_back({.descriptorSet = ssaoSets_[i], .rangeIndex = 0, .descriptors = &cbPtrs[i], .descriptorNum = 1});
-        updates.push_back({.descriptorSet = ssaoSets_[i], .rangeIndex = 1, .descriptors = ssaoGenTex, .descriptorNum = 2});
-        updates.push_back({.descriptorSet = ssaoBlurHSets_[i], .rangeIndex = 0, .descriptors = &cbPtrs[i], .descriptorNum = 1});
-        updates.push_back({.descriptorSet = ssaoBlurHSets_[i], .rangeIndex = 1, .descriptors = ssaoBlurHTex, .descriptorNum = 2});
-        updates.push_back({.descriptorSet = ssaoBlurVSets_[i], .rangeIndex = 0, .descriptors = &cbPtrs[i], .descriptorNum = 1});
-        updates.push_back({.descriptorSet = ssaoBlurVSets_[i], .rangeIndex = 1, .descriptors = ssaoBlurVTex, .descriptorNum = 2});
-    }
+    const nri::Descriptor* ssaoCb = ssaoConstants_.View(frameSlot);
+    updates.push_back({.descriptorSet = ssaoSets_[frameSlot], .rangeIndex = 0, .descriptors = &ssaoCb, .descriptorNum = 1});
+    updates.push_back({.descriptorSet = ssaoSets_[frameSlot], .rangeIndex = 1, .descriptors = ssaoGenTex, .descriptorNum = 2});
+    updates.push_back({.descriptorSet = ssaoBlurHSets_[frameSlot], .rangeIndex = 0, .descriptors = &ssaoCb, .descriptorNum = 1});
+    updates.push_back({.descriptorSet = ssaoBlurHSets_[frameSlot], .rangeIndex = 1, .descriptors = ssaoBlurHTex, .descriptorNum = 2});
+    updates.push_back({.descriptorSet = ssaoBlurVSets_[frameSlot], .rangeIndex = 0, .descriptors = &ssaoCb, .descriptorNum = 1});
+    updates.push_back({.descriptorSet = ssaoBlurVSets_[frameSlot], .rangeIndex = 1, .descriptors = ssaoBlurVTex, .descriptorNum = 2});
 
     const nri::Descriptor* resolvedPtr = (msaaSamples_ > 1) ? hdrResolvedSrv_.Get() : hdrMsaaSrv_.Get();
     std::array<const nri::Descriptor*, BloomMipCount> mipSrvs{};
@@ -550,14 +481,14 @@ void PostProcess3D::UpdateDescriptorSets(nri::Descriptor* fallbackWhiteSrv) {
     }
 
     updates.push_back({
-        .descriptorSet = bloomDownsampleSets_[0],
+        .descriptorSet = bloomDownsampleSets_[frameSlot][0],
         .rangeIndex = 0,
         .descriptors = &resolvedPtr,
         .descriptorNum = 1,
     });
     for (std::uint32_t i = 1; i < BloomMipCount; ++i) {
         updates.push_back({
-            .descriptorSet = bloomDownsampleSets_[i],
+            .descriptorSet = bloomDownsampleSets_[frameSlot][i],
             .rangeIndex = 0,
             .descriptors = &mipSrvs[i - 1],
             .descriptorNum = 1,
@@ -565,7 +496,7 @@ void PostProcess3D::UpdateDescriptorSets(nri::Descriptor* fallbackWhiteSrv) {
     }
     for (std::uint32_t i = 0; i < BloomMipCount - 1; ++i) {
         updates.push_back({
-            .descriptorSet = bloomUpsampleSets_[i],
+            .descriptorSet = bloomUpsampleSets_[frameSlot][i],
             .rangeIndex = 0,
             .descriptors = &mipSrvs[i + 1],
             .descriptorNum = 1,
@@ -573,33 +504,27 @@ void PostProcess3D::UpdateDescriptorSets(nri::Descriptor* fallbackWhiteSrv) {
     }
 
     const nri::Descriptor* hdrMsaaPtr = hdrMsaaSrv_.Get();
-    const nri::Descriptor* normalSrvOrPlaceholder =
-        stylizedPass_->HasTarget() ? stylizedPass_->NormalMsaaSrv() : hdrMsaaPtr;
-    const nri::Descriptor* compositeTextures[4] = {
+    const nri::Descriptor* compositeTextures[3] = {
         resolvedPtr,
         mipSrvs[0],
-        normalSrvOrPlaceholder,
         hdrMsaaPtr,
     };
-    std::array<const nri::Descriptor*, GpuContext::FramesInFlight> compCbPtrs{};
-    for (std::uint32_t i = 0; i < GpuContext::FramesInFlight; ++i) {
-        compCbPtrs[i] = compositeConstantViews_[i].Get();
-        updates.push_back({
-            .descriptorSet = compositeSets_[i],
-            .rangeIndex = 0,
-            .descriptors = &compCbPtrs[i],
-            .descriptorNum = 1,
-        });
-        updates.push_back({
-            .descriptorSet = compositeSets_[i],
-            .rangeIndex = 1,
-            .descriptors = compositeTextures,
-            .descriptorNum = 4,
-        });
-    }
+    const nri::Descriptor* compCb = compositeConstants_.View(frameSlot);
+    updates.push_back({
+        .descriptorSet = compositeSets_[frameSlot],
+        .rangeIndex = 0,
+        .descriptors = &compCb,
+        .descriptorNum = 1,
+    });
+    updates.push_back({
+        .descriptorSet = compositeSets_[frameSlot],
+        .rangeIndex = 1,
+        .descriptors = compositeTextures,
+        .descriptorNum = 3,
+    });
     if (msaaSamples_ > 1) {
         updates.push_back({
-            .descriptorSet = hdrResolveSet_,
+            .descriptorSet = hdrResolveSets_[frameSlot],
             .rangeIndex = 0,
             .descriptors = &hdrMsaaPtr,
             .descriptorNum = 1,
@@ -607,30 +532,13 @@ void PostProcess3D::UpdateDescriptorSets(nri::Descriptor* fallbackWhiteSrv) {
     }
     const nri::Descriptor* ldrPtr = ldrSrv_.Get();
     updates.push_back({
-        .descriptorSet = fxaaSet_,
+        .descriptorSet = fxaaSets_[frameSlot],
         .rangeIndex = 0,
         .descriptors = &ldrPtr,
         .descriptorNum = 1,
     });
     core.UpdateDescriptorRanges(updates.data(), static_cast<std::uint32_t>(updates.size()));
-}
-
-void PostProcess3D::UpdateCompositeNormalDescriptors() {
-    const nri::Descriptor* normalPtr = stylizedPass_->NormalMsaaSrv();
-    if (!normalPtr) {
-        return;
-    }
-    std::array<nri::UpdateDescriptorRangeDesc, GpuContext::FramesInFlight> updates{};
-    for (std::uint32_t i = 0; i < GpuContext::FramesInFlight; ++i) {
-        updates[i] = {
-            .descriptorSet = compositeSets_[i],
-            .rangeIndex = 1,
-            .baseDescriptor = 2,
-            .descriptors = &normalPtr,
-            .descriptorNum = 1,
-        };
-    }
-    gpu_.Core().UpdateDescriptorRanges(updates.data(), static_cast<std::uint32_t>(updates.size()));
+    setsDirty_[frameSlot] = false;
 }
 
 void PostProcess3D::CreateFxaaPipeline(nri::Format format) {
@@ -658,15 +566,55 @@ void PostProcess3D::CreateFxaaPipeline(nri::Format format) {
     CheckNri(core.CreateGraphicsPipeline(gpu_.Device(), desc, replacement.Out(core)),
         "Create FXAA presentation pipeline");
     if (fxaaPipeline_) {
-        gpu_.WaitIdle();
+        gpu_.DeferRelease(std::move(fxaaPipeline_));
     }
     fxaaPipeline_ = std::move(replacement);
     fxaaPipelineFormat_ = format;
 }
 
-void PostProcess3D::TransitionDepthForPrepass(nri::CommandBuffer& commands, bool writeNormals) {
-    nri::TextureBarrierDesc barriers[2]{};
-    barriers[0] = {
+void PostProcess3D::CreateSwapCompositePipelines(nri::Format format) {
+    const auto& core = gpu_.Core();
+    const auto makeSwapPipeline = [&](const void* psCode, std::uint64_t psSize, const char* label,
+        NriPipeline& out) {
+        const nri::ShaderDesc shaders[] = {
+            {nri::StageBits::VERTEX_SHADER, FullscreenVS, sizeof(FullscreenVS)},
+            {nri::StageBits::FRAGMENT_SHADER, psCode, psSize},
+        };
+        const nri::ColorAttachmentDesc color{
+            .format = format,
+            .colorWriteMask = nri::ColorWriteBits::RGBA,
+            .blendEnabled = false,
+        };
+        const nri::GraphicsPipelineDesc desc{
+            .pipelineLayout = compositeLayout_.Get(),
+            .vertexInput = nullptr,
+            .inputAssembly = {.topology = nri::Topology::TRIANGLE_LIST},
+            .rasterization = {.fillMode = nri::FillMode::SOLID, .cullMode = nri::CullMode::NONE},
+            .outputMerger = {.colors = &color, .colorNum = 1},
+            .shaders = shaders,
+            .shaderNum = 2,
+        };
+        NriPipeline replacement;
+        CheckNri(core.CreateGraphicsPipeline(gpu_.Device(), desc, replacement.Out(core)), label);
+        if (out) {
+            gpu_.DeferRelease(std::move(out));
+        }
+        out = std::move(replacement);
+    };
+
+    makeSwapPipeline(CompositeResolvedPS, sizeof(CompositeResolvedPS),
+        "Create swapchain HDR resolved composite pipeline", compositeResolvedSwapPipeline_);
+    makeSwapPipeline(CompositeMsaaPS, sizeof(CompositeMsaaPS),
+        "Create swapchain HDR direct MSAA composite pipeline", compositeMsaaSwapPipeline_);
+    makeSwapPipeline(CompositeSingleResolvedPS, sizeof(CompositeSingleResolvedPS),
+        "Create swapchain HDR single-sample bloom composite pipeline", compositeSingleResolvedSwapPipeline_);
+    makeSwapPipeline(CompositeSinglePS, sizeof(CompositeSinglePS),
+        "Create swapchain HDR single-sample direct composite pipeline", compositeSingleSwapPipeline_);
+    compositeSwapFormat_ = format;
+}
+
+void PostProcess3D::TransitionDepthForPrepass(nri::CommandBuffer& commands) {
+    const nri::TextureBarrierDesc barrier{
         .texture = hdrDepthMsaaTexture_.Get(),
         .before = !depthReady_
             ? nri::AccessLayoutStage{nri::AccessBits::NONE, nri::Layout::UNDEFINED, nri::StageBits::NONE}
@@ -681,25 +629,20 @@ void PostProcess3D::TransitionDepthForPrepass(nri::CommandBuffer& commands, bool
         .layerNum = 1,
         .planes = nri::PlaneBits::DEPTH,
     };
-    std::uint32_t barrierCount = 1;
-    if (writeNormals) {
-        barriers[1] = stylizedPass_->MakePrepassBarrier();
-        barrierCount = 2;
-    }
-    gpu_.Core().CmdBarrier(commands, {.textures = barriers, .textureNum = barrierCount});
+    gpu_.Core().CmdBarrier(commands, {.textures = &barrier, .textureNum = 1});
     depthReady_ = true;
     depthInShaderRead_ = false;
 }
 
 void PostProcess3D::ExecuteSsao(nri::CommandBuffer& commands, std::uint32_t frameSlot, const Mat4& proj,
-    const Mat4& invProj, const SsaoSettings& ssao) {
+    const SsaoSettings& ssao) {
     if (!ssao.enabled) {
         return;
     }
+    SyncFrameDescriptors(frameSlot);
 
     const GpuSsaoConstants ssaoData{
         .proj = proj,
-        .invProj = invProj,
         .screenParams = {
             static_cast<float>(offscreenSize_.width),
             static_cast<float>(offscreenSize_.height),
@@ -713,7 +656,7 @@ void PostProcess3D::ExecuteSsao(nri::CommandBuffer& commands, std::uint32_t fram
             1.0f,
         },
     };
-    std::memcpy(ssaoConstantMapped_ + ssaoConstantStride_ * frameSlot, &ssaoData, sizeof(GpuSsaoConstants));
+    ssaoConstants_.Write(frameSlot, ssaoData);
 
     const auto& core = gpu_.Core();
     const nri::TextureBarrierDesc preSsao[] = {
@@ -762,7 +705,6 @@ void PostProcess3D::ExecuteSsao(nri::CommandBuffer& commands, std::uint32_t fram
 
         core.CmdSetViewports(commands, &ssaoVp, 1);
         core.CmdSetScissors(commands, &ssaoScissor, 1);
-        core.CmdSetDescriptorPool(commands, *pool_);
         core.CmdSetPipelineLayout(commands, nri::BindPoint::GRAPHICS, *ssaoLayout_);
         core.CmdSetPipeline(commands, msaaSamples_ == 1 ? *ssaoSinglePipeline_ : *ssaoPipeline_);
         core.CmdSetDescriptorSet(commands, {.setIndex = 0, .descriptorSet = ssaoSets_[frameSlot]});
@@ -941,38 +883,55 @@ void PostProcess3D::TransitionForViewmodelPrepass(nri::CommandBuffer& commands) 
     gpu_.Core().CmdBarrier(commands, {.textures = &barrier, .textureNum = 1});
 }
 
-void PostProcess3D::TransitionForViewmodelHdr(nri::CommandBuffer& commands) {
-    const nri::TextureBarrierDesc barrier{
-        .texture = hdrDepthMsaaTexture_.Get(),
-        .before = {nri::AccessBits::DEPTH_STENCIL_ATTACHMENT_WRITE, nri::Layout::DEPTH_STENCIL_ATTACHMENT,
-            nri::StageBits::DEPTH_STENCIL_ATTACHMENT},
-        .after = {nri::AccessBits::DEPTH_STENCIL_ATTACHMENT, nri::Layout::DEPTH_STENCIL_ATTACHMENT,
-            nri::StageBits::DEPTH_STENCIL_ATTACHMENT},
-        .mipNum = 1,
-        .layerNum = 1,
-        .planes = nri::PlaneBits::DEPTH,
+void PostProcess3D::TransitionForViewmodelHdr(nri::CommandBuffer& commands, bool depthPrepassRan) {
+    const nri::TextureBarrierDesc barriers[] = {
+        {
+            .texture = hdrDepthMsaaTexture_.Get(),
+            .before = depthPrepassRan
+                ? nri::AccessLayoutStage{nri::AccessBits::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                      nri::Layout::DEPTH_STENCIL_ATTACHMENT, nri::StageBits::DEPTH_STENCIL_ATTACHMENT}
+                : nri::AccessLayoutStage{nri::AccessBits::DEPTH_STENCIL_ATTACHMENT,
+                      nri::Layout::DEPTH_STENCIL_ATTACHMENT, nri::StageBits::DEPTH_STENCIL_ATTACHMENT},
+            .after = depthPrepassRan
+                ? nri::AccessLayoutStage{nri::AccessBits::DEPTH_STENCIL_ATTACHMENT,
+                      nri::Layout::DEPTH_STENCIL_ATTACHMENT, nri::StageBits::DEPTH_STENCIL_ATTACHMENT}
+                : nri::AccessLayoutStage{nri::AccessBits::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                      nri::Layout::DEPTH_STENCIL_ATTACHMENT, nri::StageBits::DEPTH_STENCIL_ATTACHMENT},
+            .mipNum = 1,
+            .layerNum = 1,
+            .planes = nri::PlaneBits::DEPTH,
+        },
+        {
+            .texture = hdrMsaaTexture_.Get(),
+            .before = {nri::AccessBits::COLOR_ATTACHMENT_WRITE, nri::Layout::COLOR_ATTACHMENT,
+                nri::StageBits::COLOR_ATTACHMENT},
+            .after = {nri::AccessBits::COLOR_ATTACHMENT, nri::Layout::COLOR_ATTACHMENT,
+                nri::StageBits::COLOR_ATTACHMENT},
+            .mipNum = 1,
+            .layerNum = 1,
+            .planes = nri::PlaneBits::COLOR,
+        },
     };
-    gpu_.Core().CmdBarrier(commands, {.textures = &barrier, .textureNum = 1});
+    gpu_.Core().CmdBarrier(commands, {.textures = barriers, .textureNum = 2});
 }
 
-void PostProcess3D::ExecuteResolveAndBloom(nri::CommandBuffer& commands, std::uint32_t frameSlot, const Mat4& proj,
-    const AtmosphereSettings& atmosphere, const PostProcessSettings& postProcess,
-    const StylizedPostEffects& stylized, bool resolveOutlines) {
+void PostProcess3D::ExecuteResolveAndBloom(nri::CommandBuffer& commands, std::uint32_t frameSlot,
+    const PostProcessSettings& postProcess) {
+    SyncFrameDescriptors(frameSlot);
+
     const auto& core = gpu_.Core();
     const bool runBloom = postProcess.bloomIntensity > 0.0f;
     const bool singleSample = (msaaSamples_ == 1);
     const bool needResolvePass = runBloom && !singleSample;
     activeAaMode_ = postProcess.aaMode;
+    lastRunBloom_ = runBloom;
 
-    const ToneMappingMode effectiveToneMapping =
-        (stylized.enabled && stylized.useNeutralToneMapping) ? ToneMappingMode::Neutral : postProcess.toneMapping;
-
-    GpuPostCompositeConstants compositeData{
+    const GpuPostCompositeConstants compositeData{
         .toneParams = {
             postProcess.exposure,
             postProcess.bloomIntensity,
             postProcess.vignetteIntensity,
-            effectiveToneMapping == ToneMappingMode::Neutral ? 1.0f : 0.0f,
+            postProcess.toneMapping == ToneMappingMode::Neutral ? 1.0f : 0.0f,
         },
         .screenParams = {
             static_cast<float>(offscreenSize_.width),
@@ -980,27 +939,13 @@ void PostProcess3D::ExecuteResolveAndBloom(nri::CommandBuffer& commands, std::ui
             1.0f / static_cast<float>(offscreenSize_.width),
             1.0f / static_cast<float>(offscreenSize_.height),
         },
-        .projParams = {
-            1.0f / std::max(proj.cols[0].x, 1e-5f),
-            1.0f / std::max(proj.cols[1].y, 1e-5f),
-            proj.cols[2].z,
-            proj.cols[3].z,
-        },
-        .fogParams = {
-            atmosphere.fogStart,
-            atmosphere.fogEnd,
-            atmosphere.fogDensity,
-            atmosphere.fogMaxOpacity,
-        },
     };
-    StylizedPostPass::FillOutlineConstants(stylized, resolveOutlines, compositeData);
-    std::memcpy(compositeConstantMapped_ + compositeConstantStride_ * frameSlot, &compositeData,
-        sizeof(GpuPostCompositeConstants));
+    compositeConstants_.Write(frameSlot, compositeData);
 
-    // 1. Transition HDR target (and stylized view-normal target if active) to SHADER_RESOURCE.
+    // 1. Transition HDR target to SHADER_RESOURCE.
     //    When Bloom + MSAA are enabled, also prepare hdrResolvedTexture_ for Karis resolve.
     {
-        nri::TextureBarrierDesc preBarriers[3]{};
+        nri::TextureBarrierDesc preBarriers[2]{};
         std::uint32_t barrierCount = 0;
         preBarriers[barrierCount++] = {
             .texture = hdrMsaaTexture_.Get(),
@@ -1024,9 +969,6 @@ void PostProcess3D::ExecuteResolveAndBloom(nri::CommandBuffer& commands, std::ui
                 .layerNum = 1,
                 .planes = nri::PlaneBits::COLOR,
             };
-        }
-        if (resolveOutlines) {
-            preBarriers[barrierCount++] = stylizedPass_->MakeShaderReadBarrier(true);
         }
         core.CmdBarrier(commands, {.textures = preBarriers, .textureNum = barrierCount});
         hdrMsaaReady_ = true;
@@ -1052,10 +994,9 @@ void PostProcess3D::ExecuteResolveAndBloom(nri::CommandBuffer& commands, std::ui
             };
             core.CmdSetViewports(commands, &vp, 1);
             core.CmdSetScissors(commands, &scissor, 1);
-            core.CmdSetDescriptorPool(commands, *pool_);
             core.CmdSetPipelineLayout(commands, nri::BindPoint::GRAPHICS, *bloomLayout_);
             core.CmdSetPipeline(commands, *hdrResolvePipeline_);
-            core.CmdSetDescriptorSet(commands, {.setIndex = 0, .descriptorSet = hdrResolveSet_});
+            core.CmdSetDescriptorSet(commands, {.setIndex = 0, .descriptorSet = hdrResolveSets_[frameSlot]});
             const Vec4 dummy{0.0f, 0.0f, 0.0f, 0.0f};
             core.CmdSetRootConstants(commands, {.rootConstantIndex = 0, .data = &dummy, .size = sizeof(dummy)});
             core.CmdDraw(commands, {.vertexNum = 3, .instanceNum = 1});
@@ -1075,16 +1016,12 @@ void PostProcess3D::ExecuteResolveAndBloom(nri::CommandBuffer& commands, std::ui
             hdrResolvedReady_ = true;
         }
 
-        core.CmdSetDescriptorPool(commands, *pool_);
         core.CmdSetPipelineLayout(commands, nri::BindPoint::GRAPHICS, *bloomLayout_);
 
+        std::array<nri::TextureBarrierDesc, BloomMipCount> bloomToColor{};
         for (std::uint32_t i = 0; i < BloomMipCount; ++i) {
-            const BloomMip& dst = bloomMips_[i];
-            const std::uint32_t srcW = (i == 0) ? offscreenSize_.width : bloomMips_[i - 1].width;
-            const std::uint32_t srcH = (i == 0) ? offscreenSize_.height : bloomMips_[i - 1].height;
-
-            const nri::TextureBarrierDesc toColor{
-                .texture = dst.texture.Get(),
+            bloomToColor[i] = {
+                .texture = bloomMips_[i].texture.Get(),
                 .before = bloomReady_
                     ? nri::AccessLayoutStage{nri::AccessBits::SHADER_RESOURCE, nri::Layout::SHADER_RESOURCE,
                           nri::StageBits::FRAGMENT_SHADER}
@@ -1095,7 +1032,13 @@ void PostProcess3D::ExecuteResolveAndBloom(nri::CommandBuffer& commands, std::ui
                 .layerNum = 1,
                 .planes = nri::PlaneBits::COLOR,
             };
-            core.CmdBarrier(commands, {.textures = &toColor, .textureNum = 1});
+        }
+        core.CmdBarrier(commands, {.textures = bloomToColor.data(), .textureNum = BloomMipCount});
+
+        for (std::uint32_t i = 0; i < BloomMipCount; ++i) {
+            const BloomMip& dst = bloomMips_[i];
+            const std::uint32_t srcW = (i == 0) ? offscreenSize_.width : bloomMips_[i - 1].width;
+            const std::uint32_t srcH = (i == 0) ? offscreenSize_.height : bloomMips_[i - 1].height;
 
             nri::AttachmentDesc color{};
             color.descriptor = dst.rtv.Get();
@@ -1115,7 +1058,7 @@ void PostProcess3D::ExecuteResolveAndBloom(nri::CommandBuffer& commands, std::ui
             core.CmdSetViewports(commands, &vp, 1);
             core.CmdSetScissors(commands, &scissor, 1);
             core.CmdSetPipeline(commands, i == 0 ? *bloomPrefilterPipeline_ : *bloomDownsamplePipeline_);
-            core.CmdSetDescriptorSet(commands, {.setIndex = 0, .descriptorSet = bloomDownsampleSets_[i]});
+            core.CmdSetDescriptorSet(commands, {.setIndex = 0, .descriptorSet = bloomDownsampleSets_[frameSlot][i]});
 
             const Vec4 params{
                 1.0f / static_cast<float>(srcW),
@@ -1175,7 +1118,7 @@ void PostProcess3D::ExecuteResolveAndBloom(nri::CommandBuffer& commands, std::ui
             };
             core.CmdSetViewports(commands, &vp, 1);
             core.CmdSetScissors(commands, &scissor, 1);
-            core.CmdSetDescriptorSet(commands, {.setIndex = 0, .descriptorSet = bloomUpsampleSets_[idx]});
+            core.CmdSetDescriptorSet(commands, {.setIndex = 0, .descriptorSet = bloomUpsampleSets_[frameSlot][idx]});
 
             const Vec4 params{
                 1.0f / static_cast<float>(src.width),
@@ -1203,9 +1146,8 @@ void PostProcess3D::ExecuteResolveAndBloom(nri::CommandBuffer& commands, std::ui
         bloomReady_ = true;
     }
 
-    // 3. Offscreen Tone Mapping + optional Stylized 4x MSAA Sobel Outline -> LDR sRGB+Luma buffer.
-    //    When Bloom is off, directly Karis-resolves hdrMsaaTexture_ inline without an intermediate pass.
-    {
+    // 3. Offscreen Tone Mapping -> LDR sRGB+Luma buffer (skipped when AA is Off; composited directly to swapchain).
+    if (activeAaMode_ != PostAaMode::Off) {
         const nri::TextureBarrierDesc toLdrColor{
             .texture = ldrTexture_.Get(),
             .before = ldrReady_
@@ -1236,15 +1178,12 @@ void PostProcess3D::ExecuteResolveAndBloom(nri::CommandBuffer& commands, std::ui
             .height = static_cast<nri::Dim_t>(offscreenSize_.height),
         };
         const bool directMsaa = !runBloom;
-        nri::Pipeline* activeComposite = resolveOutlines
-            ? stylizedPass_->CompositePipeline(directMsaa, singleSample)
-            : (singleSample
-                  ? (directMsaa ? compositeSinglePipeline_.Get() : compositeSingleResolvedPipeline_.Get())
-                  : (directMsaa ? compositeMsaaPipeline_.Get() : compositeResolvedPipeline_.Get()));
+        nri::Pipeline* activeComposite = singleSample
+            ? (directMsaa ? compositeSinglePipeline_.Get() : compositeSingleResolvedPipeline_.Get())
+            : (directMsaa ? compositeMsaaPipeline_.Get() : compositeResolvedPipeline_.Get());
 
         core.CmdSetViewports(commands, &vp, 1);
         core.CmdSetScissors(commands, &scissor, 1);
-        core.CmdSetDescriptorPool(commands, *pool_);
         core.CmdSetPipelineLayout(commands, nri::BindPoint::GRAPHICS, *compositeLayout_);
         core.CmdSetPipeline(commands, *activeComposite);
         core.CmdSetDescriptorSet(commands, {.setIndex = 0, .descriptorSet = compositeSets_[frameSlot]});
@@ -1267,15 +1206,34 @@ void PostProcess3D::ExecuteResolveAndBloom(nri::CommandBuffer& commands, std::ui
     // 4. Optional offscreen SMAA Edge Detection + Blending Weight passes.
     if (activeAaMode_ == PostAaMode::Smaa) {
         if (!smaaPass_) {
-            smaaPass_ = std::make_unique<SmaaPass>(gpu_);
+            smaaPass_ = std::make_unique<SmaaPass>(gpu_, sharedPool_);
         }
-        smaaPass_->ExecuteOffscreen(commands, offscreenSize_, ldrSrv_.Get());
+        smaaPass_->ExecuteOffscreen(commands, frameSlot, offscreenSize_, ldrSrv_.Get());
     }
 }
 
-void PostProcess3D::DrawComposite(nri::CommandBuffer& commands, std::uint32_t /*frameSlot*/, nri::Format colorFormat) {
+void PostProcess3D::DrawComposite(nri::CommandBuffer& commands, std::uint32_t frameSlot, nri::Format colorFormat) {
+    SyncFrameDescriptors(frameSlot);
+
+    if (activeAaMode_ == PostAaMode::Off) {
+        if (colorFormat != compositeSwapFormat_) {
+            CreateSwapCompositePipelines(colorFormat);
+        }
+        const bool singleSample = (msaaSamples_ == 1);
+        const bool directMsaa = !lastRunBloom_;
+        nri::Pipeline* activeComposite = singleSample
+            ? (directMsaa ? compositeSingleSwapPipeline_.Get() : compositeSingleResolvedSwapPipeline_.Get())
+            : (directMsaa ? compositeMsaaSwapPipeline_.Get() : compositeResolvedSwapPipeline_.Get());
+        const auto& core = gpu_.Core();
+        core.CmdSetPipelineLayout(commands, nri::BindPoint::GRAPHICS, *compositeLayout_);
+        core.CmdSetPipeline(commands, *activeComposite);
+        core.CmdSetDescriptorSet(commands, {.setIndex = 0, .descriptorSet = compositeSets_[frameSlot]});
+        core.CmdDraw(commands, {.vertexNum = 3, .instanceNum = 1});
+        return;
+    }
+
     if (activeAaMode_ == PostAaMode::Smaa && smaaPass_) {
-        smaaPass_->DrawNeighborhood(commands, colorFormat);
+        smaaPass_->DrawNeighborhood(commands, frameSlot, colorFormat);
         return;
     }
 
@@ -1283,12 +1241,7 @@ void PostProcess3D::DrawComposite(nri::CommandBuffer& commands, std::uint32_t /*
         CreateFxaaPipeline(colorFormat);
     }
 
-    float aaParam = 0.0f;
-    if (activeAaMode_ == PostAaMode::Fxaa) {
-        aaParam = 1.0f;
-    } else if (activeAaMode_ == PostAaMode::FxaaHigh) {
-        aaParam = 2.0f;
-    }
+    const float aaParam = (activeAaMode_ == PostAaMode::FxaaHigh) ? 2.0f : 1.0f;
 
     const auto& core = gpu_.Core();
     const Vec4 fxaaParams{
@@ -1297,10 +1250,9 @@ void PostProcess3D::DrawComposite(nri::CommandBuffer& commands, std::uint32_t /*
         aaParam,
         0.0f,
     };
-    core.CmdSetDescriptorPool(commands, *pool_);
     core.CmdSetPipelineLayout(commands, nri::BindPoint::GRAPHICS, *bloomLayout_);
     core.CmdSetPipeline(commands, *fxaaPipeline_);
-    core.CmdSetDescriptorSet(commands, {.setIndex = 0, .descriptorSet = fxaaSet_});
+    core.CmdSetDescriptorSet(commands, {.setIndex = 0, .descriptorSet = fxaaSets_[frameSlot]});
     core.CmdSetRootConstants(commands, {.rootConstantIndex = 0, .data = &fxaaParams, .size = sizeof(fxaaParams)});
     core.CmdDraw(commands, {.vertexNum = 3, .instanceNum = 1});
 }

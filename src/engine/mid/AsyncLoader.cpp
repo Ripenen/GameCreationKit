@@ -50,7 +50,8 @@ struct AsyncLoader::Impl {
         return weight > 0.01f ? static_cast<double>(weight) : 0.01;
     }
 
-    void SubmitWaveLocked(std::uint32_t waveIndex) {
+    void PrepareWaveLocked(std::uint32_t waveIndex, std::vector<Job>& outBatch) {
+        outBatch.clear();
         BackgroundWave& wave = waves[waveIndex];
         const std::uint32_t count = static_cast<std::uint32_t>(wave.steps.size());
         if (count == 0u) {
@@ -63,15 +64,13 @@ struct AsyncLoader::Impl {
         wave.remaining.store(count, std::memory_order_release);
         activeWorkers.fetch_add(count, std::memory_order_acq_rel);
 
-        std::vector<Job> batch;
-        batch.reserve(count);
+        outBatch.reserve(count);
         for (std::uint32_t i = 0; i < count; ++i) {
             const WorkerDispatch dispatch{this, waveIndex, i};
-            batch.push_back(JobSystem::MakeJob([dispatch]() {
+            outBatch.push_back(JobSystem::MakeJob([dispatch]() {
                 dispatch.impl->ExecuteWorkerStep(dispatch.waveIndex, dispatch.stepIndex);
             }));
         }
-        jobs.SubmitBatchRaw(batch, JobPriority::Background);
     }
 
     void ExecuteWorkerStep(std::uint32_t waveIndex, std::uint32_t stepIndex) noexcept {
@@ -79,9 +78,12 @@ struct AsyncLoader::Impl {
 
         if (!stopRequested.load(std::memory_order_acquire)) {
             if (!step.label.empty()) {
-                std::lock_guard<std::mutex> lock(mu);
-                if (!stopRequested.load(std::memory_order_relaxed)) {
-                    currentLabel = step.label;
+                try {
+                    std::lock_guard<std::mutex> lock(mu);
+                    if (!stopRequested.load(std::memory_order_relaxed)) {
+                        currentLabel = step.label;
+                    }
+                } catch (...) {
                 }
             }
 
@@ -111,23 +113,36 @@ struct AsyncLoader::Impl {
         // Release worker callable once execution finishes to drop captured state early when safe.
         step.fn = {};
 
+        std::vector<Job> nextBatch;
         BackgroundWave& wave = waves[waveIndex];
         if (wave.remaining.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
-            std::lock_guard<std::mutex> lock(mu);
-            if (!stopRequested.load(std::memory_order_acquire)) {
-                const std::uint32_t nextWave = waveIndex + 1u;
-                if (nextWave < static_cast<std::uint32_t>(waves.size()) && !waves[nextWave].steps.empty()) {
-                    SubmitWaveLocked(nextWave);
-                } else {
-                    backgroundDone.store(true, std::memory_order_release);
-                    if (mainSteps.empty()) {
-                        progressAtomic.store(1.0f, std::memory_order_release);
-                        stateAtomic.store(AsyncLoadState::Succeeded, std::memory_order_release);
-                    } else if (nextMainStep < mainSteps.size() && !mainSteps[nextMainStep].label.empty()) {
-                        currentLabel = mainSteps[nextMainStep].label;
+            try {
+                std::lock_guard<std::mutex> lock(mu);
+                if (!stopRequested.load(std::memory_order_acquire)) {
+                    const std::uint32_t nextWave = waveIndex + 1u;
+                    if (nextWave < static_cast<std::uint32_t>(waves.size()) && !waves[nextWave].steps.empty()) {
+                        PrepareWaveLocked(nextWave, nextBatch);
+                    } else {
+                        backgroundDone.store(true, std::memory_order_release);
+                        if (mainSteps.empty()) {
+                            progressAtomic.store(1.0f, std::memory_order_release);
+                            stateAtomic.store(AsyncLoadState::Succeeded, std::memory_order_release);
+                        } else if (nextMainStep < mainSteps.size() && !mainSteps[nextMainStep].label.empty()) {
+                            currentLabel = mainSteps[nextMainStep].label;
+                        }
                     }
                 }
+            } catch (const std::exception& e) {
+                RecordWorkerFailure(e.what());
+                nextBatch.clear();
+            } catch (...) {
+                RecordWorkerFailure("AsyncLoader wave transition failed");
+                nextBatch.clear();
             }
+        }
+
+        if (!nextBatch.empty()) {
+            jobs.SubmitBatchRaw(nextBatch, JobPriority::Background);
         }
 
         if (activeWorkers.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
@@ -142,7 +157,10 @@ struct AsyncLoader::Impl {
     void RecordWorkerFailure(const char* msg) noexcept {
         std::lock_guard<std::mutex> lock(mu);
         if (errorMessage.empty()) {
-            errorMessage = (msg && msg[0] != '\0') ? msg : "Async load failed";
+            try {
+                errorMessage = (msg && msg[0] != '\0') ? msg : "Async load failed";
+            } catch (...) {
+            }
         }
         hasFailure.store(true, std::memory_order_release);
         stopRequested.store(true, std::memory_order_release);
@@ -190,7 +208,16 @@ AsyncLoader::~AsyncLoader() {
 }
 
 AsyncLoader::AsyncLoader(AsyncLoader&& other) noexcept = default;
-AsyncLoader& AsyncLoader::operator=(AsyncLoader&& other) noexcept = default;
+
+AsyncLoader& AsyncLoader::operator=(AsyncLoader&& other) noexcept {
+    if (this != &other) {
+        if (impl_) {
+            CancelAndWait();
+        }
+        impl_ = std::move(other.impl_);
+    }
+    return *this;
+}
 
 void AsyncLoader::AddBackgroundStep(std::string label, std::function<void()> fn, float weight) {
     if (!impl_) {
@@ -242,55 +269,62 @@ void AsyncLoader::Start() {
     if (!impl_) {
         return;
     }
-    std::lock_guard<std::mutex> lock(impl_->mu);
-    if (impl_->stateAtomic.load(std::memory_order_acquire) != AsyncLoadState::Idle) {
-        return;
-    }
+    std::vector<Job> firstBatch;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mu);
+        if (impl_->stateAtomic.load(std::memory_order_acquire) != AsyncLoadState::Idle) {
+            return;
+        }
 
-    // Drop trailing empty wave left by a trailing AddBackgroundBarrier().
-    while (!impl_->waves.empty() && impl_->waves.back().steps.empty()) {
-        impl_->waves.pop_back();
-    }
+        // Drop trailing empty wave left by a trailing AddBackgroundBarrier().
+        while (!impl_->waves.empty() && impl_->waves.back().steps.empty()) {
+            impl_->waves.pop_back();
+        }
 
-    impl_->totalSteps = 0;
-    impl_->completedSteps = 0;
-    impl_->totalWeight = 0.0;
-    impl_->completedWeight = 0.0;
-    impl_->nextMainStep = 0;
-    impl_->errorMessage.clear();
-    impl_->currentLabel.clear();
-    impl_->cancelRequested.store(false, std::memory_order_release);
-    impl_->hasFailure.store(false, std::memory_order_release);
-    impl_->stopRequested.store(false, std::memory_order_release);
-    impl_->progressAtomic.store(0.0f, std::memory_order_release);
+        impl_->totalSteps = 0;
+        impl_->completedSteps = 0;
+        impl_->totalWeight = 0.0;
+        impl_->completedWeight = 0.0;
+        impl_->nextMainStep = 0;
+        impl_->errorMessage.clear();
+        impl_->currentLabel.clear();
+        impl_->cancelRequested.store(false, std::memory_order_release);
+        impl_->hasFailure.store(false, std::memory_order_release);
+        impl_->stopRequested.store(false, std::memory_order_release);
+        impl_->progressAtomic.store(0.0f, std::memory_order_release);
 
-    for (const auto& wave : impl_->waves) {
-        impl_->totalSteps += static_cast<std::uint32_t>(wave.steps.size());
-        for (const auto& s : wave.steps) {
+        for (const auto& wave : impl_->waves) {
+            impl_->totalSteps += static_cast<std::uint32_t>(wave.steps.size());
+            for (const auto& s : wave.steps) {
+                impl_->totalWeight += s.weight;
+            }
+        }
+        impl_->totalSteps += static_cast<std::uint32_t>(impl_->mainSteps.size());
+        for (const auto& s : impl_->mainSteps) {
             impl_->totalWeight += s.weight;
         }
-    }
-    impl_->totalSteps += static_cast<std::uint32_t>(impl_->mainSteps.size());
-    for (const auto& s : impl_->mainSteps) {
-        impl_->totalWeight += s.weight;
-    }
 
-    if (impl_->totalSteps == 0u) {
-        impl_->backgroundDone.store(true, std::memory_order_release);
-        impl_->progressAtomic.store(1.0f, std::memory_order_release);
-        impl_->stateAtomic.store(AsyncLoadState::Succeeded, std::memory_order_release);
-        return;
-    }
-
-    impl_->stateAtomic.store(AsyncLoadState::Running, std::memory_order_release);
-    if (!impl_->waves.empty()) {
-        impl_->backgroundDone.store(false, std::memory_order_release);
-        impl_->SubmitWaveLocked(0u);
-    } else {
-        impl_->backgroundDone.store(true, std::memory_order_release);
-        if (!impl_->mainSteps.empty() && !impl_->mainSteps[0].label.empty()) {
-            impl_->currentLabel = impl_->mainSteps[0].label;
+        if (impl_->totalSteps == 0u) {
+            impl_->backgroundDone.store(true, std::memory_order_release);
+            impl_->progressAtomic.store(1.0f, std::memory_order_release);
+            impl_->stateAtomic.store(AsyncLoadState::Succeeded, std::memory_order_release);
+            return;
         }
+
+        impl_->stateAtomic.store(AsyncLoadState::Running, std::memory_order_release);
+        if (!impl_->waves.empty()) {
+            impl_->backgroundDone.store(false, std::memory_order_release);
+            impl_->PrepareWaveLocked(0u, firstBatch);
+        } else {
+            impl_->backgroundDone.store(true, std::memory_order_release);
+            if (!impl_->mainSteps.empty() && !impl_->mainSteps[0].label.empty()) {
+                impl_->currentLabel = impl_->mainSteps[0].label;
+            }
+        }
+    }
+
+    if (!firstBatch.empty()) {
+        impl_->jobs.SubmitBatchRaw(firstBatch, JobPriority::Background);
     }
 }
 
@@ -425,11 +459,10 @@ void AsyncLoader::Cancel() noexcept {
     }
     impl_->cancelRequested.store(true, std::memory_order_release);
     impl_->stopRequested.store(true, std::memory_order_release);
-    if (impl_->activeWorkers.load(std::memory_order_acquire) == 0u) {
-        std::lock_guard<std::mutex> lock(impl_->mu);
-        if (impl_->stateAtomic.load(std::memory_order_acquire) == AsyncLoadState::Running) {
-            impl_->FinalizeStoppedLocked();
-        }
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    if (impl_->activeWorkers.load(std::memory_order_acquire) == 0u &&
+        impl_->stateAtomic.load(std::memory_order_acquire) == AsyncLoadState::Running) {
+        impl_->FinalizeStoppedLocked();
     }
 }
 
@@ -439,6 +472,14 @@ void AsyncLoader::CancelAndWait() noexcept {
     }
     impl_->cancelRequested.store(true, std::memory_order_release);
     impl_->stopRequested.store(true, std::memory_order_release);
+
+    if (JobSystem::CurrentWorkerIndex() > 0u) {
+        while (impl_->activeWorkers.load(std::memory_order_acquire) > 0u) {
+            if (!impl_->jobs.TryHelpOne(JobPriority::Background)) {
+                std::this_thread::yield();
+            }
+        }
+    }
 
     std::unique_lock<std::mutex> lock(impl_->mu);
     impl_->workerDoneCv.wait(lock, [this]() {

@@ -1,5 +1,5 @@
 // Pure PBR 3D scene shader: CSM PCF shadows, split-sum IBL, local lights, skybox,
-// depth/normal pre-passes, and wireframe debug pass (no stylized/cel branching).
+// depth pre-pass, and wireframe debug pass.
 
 #include "Scene3DCommon.hlsli"
 
@@ -31,7 +31,7 @@ float3 EvaluatePbrDirect(float3 N, float3 V, float3 L, float3 albedo, float meta
     if (NdotL <= 0.0) {
         return 0.0;
     }
-    float3 H = normalize(L + V);
+    float3 H = SafeNormalize(L + V, N);
     float NdotH = max(dot(N, H), 0.0);
     float HdotV = max(dot(H, V), 0.0);
 
@@ -59,50 +59,19 @@ precise float4 DepthOnlyVertexMain(VertexInput input) : SV_Position {
     return ComputeInvariantClipPos(worldPos);
 }
 
-DepthNormalVertexOutput DepthNormalVertexMain(VertexInput input) {
-    uint idx = instanceIndices[baseInstance + input.instanceId];
-    ObjectData obj = objects[idx];
-    precise float4 worldPos = ComputeInvariantWorldPos(obj.world, input.position);
-    float4 viewPos = mul(view, worldPos);
-    float3 worldN = normalize(mul((float3x3)obj.normalMatrix, input.normal));
-
-    DepthNormalVertexOutput output;
-    output.position = ComputeInvariantClipPos(worldPos);
-    output.viewNormal = normalize(mul((float3x3)view, worldN));
-    output.viewDist = max(-viewPos.z, 0.0);
-    output.outlineMask = (obj.baseColorAndLit.a >= 0.5) ? 1.0 : 0.0;
-    return output;
-}
-
-float4 DepthNormalPixelMain(DepthNormalVertexOutput input) : SV_Target0 {
-    if (input.outlineMask < 0.5) {
-        return float4(0.0, 0.0, 0.0, -1.0);
-    }
-    // Exact inverse view distance (1/Z) is strictly linear across every flat plane in screen
-    // space, so second-derivative depth edge detection stays zero on grazing floors and roads.
-    float invDist = 1.0 / max(input.viewDist, 0.05);
-    return float4(normalize(input.viewNormal), invDist);
-}
-
 VertexOutput VertexMain(VertexInput input) {
     uint idx = instanceIndices[baseInstance + input.instanceId];
     ObjectData obj = objects[idx];
     precise float4 worldPos = ComputeInvariantWorldPos(obj.world, input.position);
 
-    float3 col0 = float3(obj.world[0][0], obj.world[1][0], obj.world[2][0]);
-    float3 col1 = float3(obj.world[0][1], obj.world[1][1], obj.world[2][1]);
-    float3 col2 = float3(obj.world[0][2], obj.world[1][2], obj.world[2][2]);
-    float3 objScale = float3(length(col0), length(col1), length(col2));
-
     VertexOutput output;
     output.position = ComputeInvariantClipPos(worldPos);
     output.worldPos = worldPos.xyz;
-    output.worldNormal = normalize(mul((float3x3)obj.normalMatrix, input.normal));
-    output.worldTangent = float4(normalize(mul((float3x3)obj.world, input.tangent.xyz)), input.tangent.w);
+    output.worldNormal = SafeNormalize(mul((float3x3)obj.normalMatrix, input.normal), float3(0.0, 1.0, 0.0));
+    output.worldTangent = float4(SafeNormalize(mul((float3x3)obj.world, input.tangent.xyz), float3(1.0, 0.0, 0.0)),
+        input.tangent.w);
     output.uv = input.uv;
     output.objectIdx = idx;
-    output.hatchPos = input.position * objScale;
-    output.localNormal = normalize(input.normal);
     return output;
 }
 
@@ -113,9 +82,11 @@ float4 PixelMain(VertexOutput input) : SV_Target0 {
     }
 
     SurfaceData s = EvaluateSurface(input, obj);
+#if defined(GCK_DEBUG_VIEW) && GCK_DEBUG_VIEW
     if (cloudColorAndPad.w > 0.5) {
         return float4(EvaluateDebugView(s), 1.0);
     }
+#endif
 
     // 1. Directional Global Light + Cascaded 4x MSAA EVSM4 Shadows.
     float3 direct = EvaluatePbrDirect(s.N, s.V, s.L, s.albedo, s.metallic, s.roughness, s.F0, s.directRadiance) *
@@ -134,17 +105,15 @@ float4 PixelMain(VertexOutput input) : SV_Target0 {
         float d = sqrt(max(distSq, 1e-6));
         float3 lDir = toLight / d;
 
-        float ratio2 = distSq / rangeSq;
-        float smoothWindow = saturate(1.0 - ratio2 * ratio2);
-        float attenuation = (smoothWindow * smoothWindow) / (distSq + 1.0);
+        float attenuation = ComputeLocalLightWindowedAttenuation(distSq, range);
 
         if (ll.dirAndType.w > 0.5) {
-            float theta = dot(-lDir, normalize(ll.dirAndType.xyz));
+            float theta = dot(-lDir, SafeNormalize(ll.dirAndType.xyz, float3(0.0, -1.0, 0.0)));
             attenuation *= smoothstep(ll.coneParams.y, ll.coneParams.x, theta);
         }
 
         if (attenuation > 1e-5) {
-            float3 radiance = SrgbToLinear(ll.colorAndPower.rgb) * (ll.colorAndPower.w * attenuation);
+            float3 radiance = ll.colorAndPower.rgb * (ll.colorAndPower.w * attenuation);
             direct += EvaluatePbrDirect(s.N, s.V, lDir, s.albedo, s.metallic, s.roughness, s.F0, radiance);
         }
     }

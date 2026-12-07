@@ -3,12 +3,32 @@
 #include "core/Math3D.hpp"
 #include "low/GpuContext.hpp"
 #include "low/NriUnique.hpp"
+#include "mid/renderer3d/GpuRingBuffer.hpp"
 #include "mid/renderer3d/SceneGpuTypes.hpp"
 
 #include <array>
 #include <cstdint>
 
 namespace gck::detail3d {
+
+struct alignas(16) GpuTemporalShadowConstants {
+    Mat4 invView;
+    Mat4 prevView;
+    Mat4 prevViewProj;
+    Mat4 cascadeViewProj[ShadowMapCount];
+    Vec4 cascadeSplits;
+    Vec4 cascadeTexelSizes;
+    Vec4 cascadeInvSizes;
+    Vec4 farShadowParams;
+    Vec4 lightDirAndBias;
+    Vec4 screenParams;
+    Vec4 projParams;
+    Vec4 temporalParams;
+    Vec4 cameraPosAndNormal;
+};
+
+static_assert(sizeof(GpuTemporalShadowConstants) == 592,
+    "GpuTemporalShadowConstants must match TemporalShadow.hlsl");
 
 struct TemporalShadowInput {
     Mat4 view;
@@ -32,8 +52,8 @@ struct TemporalShadowInput {
 //    history reprojection into ping-pong RG16_SFLOAT history targets indexed by frameSlot.
 class TemporalShadowPass final {
 public:
-    explicit TemporalShadowPass(GpuContext& gpu);
-    ~TemporalShadowPass();
+    TemporalShadowPass(GpuContext& gpu, nri::DescriptorPool* sharedPool);
+    ~TemporalShadowPass() = default;
 
     TemporalShadowPass(const TemporalShadowPass&) = delete;
     TemporalShadowPass& operator=(const TemporalShadowPass&) = delete;
@@ -59,8 +79,8 @@ public:
     nri::Descriptor* HistorySrv(std::uint32_t frameSlot) const noexcept { return historySrvs_[frameSlot].Get(); }
 
 private:
-    void DestroyTargets() noexcept;
-    void UpdateResolveDescriptors();
+    void DeferDestroyTargets() noexcept;
+    void SyncFrameDescriptors(std::uint32_t frameSlot);
 
     GpuContext& gpu_;
     WindowSize targetSize_{};
@@ -72,10 +92,14 @@ private:
     Vec3 prevCameraPos_{};
     std::uint32_t frameCounter_ = 0;
 
-    // Destruction order: pipelines/textures/views/buffers destroyed before pool and layouts.
+    nri::Descriptor* cachedDepthSrv_ = nullptr;
+    std::array<nri::Descriptor*, ShadowMapCount> cachedShadowSrvs_{};
+    std::array<bool, GpuContext::FramesInFlight> rawDirty_{{true, true}};
+    std::array<bool, GpuContext::FramesInFlight> resolveDirty_{{true, true}};
+
+    // Destruction order: pipelines/textures/views/buffers destroyed before layouts.
     NriPipelineLayout rawLayout_;
     NriPipelineLayout resolveLayout_;
-    NriDescriptorPool pool_;
 
     NriPipeline rawMsaaPipeline_;
     NriPipeline rawSinglePipeline_;
@@ -84,10 +108,7 @@ private:
     std::array<nri::DescriptorSet*, GpuContext::FramesInFlight> rawSets_{};
     std::array<nri::DescriptorSet*, GpuContext::FramesInFlight> resolveSets_{};
 
-    NriBuffer constantBuffer_;
-    std::uint8_t* constantMapped_ = nullptr;
-    std::uint64_t constantStride_ = 0;
-    std::array<NriDescriptor, GpuContext::FramesInFlight> constantViews_{};
+    ConstantRingBuffer<GpuTemporalShadowConstants> constants_;
 
     NriTexture rawTexture_;
     NriDescriptor rawRtv_;
