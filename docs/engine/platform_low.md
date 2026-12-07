@@ -1,0 +1,136 @@
+# Слои Platform и Low (`src/engine/platform/`, `src/engine/low/`)
+
+Платформенный слой (окно ОС и ввод) и низкоуровневая графическая обёртка поверх NRI (D3D12).
+
+---
+
+## `src/engine/platform/Window.hpp`
+
+**Назначение:** Абстрактный интерфейс окна ОС, размеров клиентской области, управления курсором и доступа к `InputState`.  
+**Пространство имён:** `gck`  
+**Ключевые типы / макросы:**
+- `WindowSize` — `{ std::uint32_t width; std::uint32_t height; }` с `bool operator==(const WindowSize&) const = default`.
+- `Window` — абстрактный базовый класс окна.
+
+### Класс `Window`
+
+- `virtual ~Window() = default` — виртуальный деструктор.
+- `virtual bool PollEvents() = 0` — сбрасывает покадровые флаги ввода и обрабатывает накопленные сообщения ОС; возвращает `false`, если окно должно закрыться.
+- `virtual void WaitForEvents() = 0` — блокируется до прихода нового события ОС (используется при свёрнутом/нулевом окне).
+- `virtual void RequestClose() = 0` — запрашивает закрытие окна на следующем `PollEvents()`.
+- `virtual WindowSize ClientSize() const = 0` — возвращает текущие размеры клиентской области в пикселях (`{0, 0}` при минимизации).
+- `virtual void* NativeHandle() const = 0` — возвращает платформенный дескриптор окна (`HWND` на Win32).
+- `virtual const InputState& Input() const = 0` — возвращает константную ссылку на состояние ввода текущего кадра.
+- `virtual void SetCursorLocked(bool locked) = 0` — включает или выключает захват и скрытие курсора внутри окна.
+- `virtual bool IsCursorLocked() const = 0` — возвращает состояние флага захвата курсора.
+- `#ifdef GCK_ENABLE_MCP` `virtual void InjectMouseInput(const SyntheticMouseEvent& /*event*/)` — опциональная инъекция синтетических событий мыши из MCP.
+
+### Свободные функции
+
+- `GCK_ENGINE_API std::unique_ptr<Window> CreatePlatformWindow(const wchar_t* title)` — создаёт экземпляр платформенного окна с заголовком `title`.
+
+---
+
+## `src/engine/platform/Win32Window.cpp`
+
+**Назначение:** Win32-реализация `Window` (полноэкранное окно `WS_POPUP` без рамки, Per-Monitor DPI V2, `WM_INPUT` Raw Input мыши, захват курсора).  
+**Пространство имён:** `gck`
+
+### Реализуемые сущности и ключевые внутренние функции
+
+- Реализует `CreatePlatformWindow(const wchar_t* title)` (включает `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` и создаёт `Win32Window`).
+- `(anon) void ThrowWin32Error(const char* operation)` — выбрасывает `std::system_error` по коду `GetLastError()`.
+- `(anon) std::optional<Key> TranslateVirtualKey(WPARAM wParam) noexcept` — преобразует виртуальный код клавиши Win32 в `gck::Key`.
+- `(anon) class Win32Window final : public Window` — реализация окна с классом `L"GameCreationKit.Window"`, регистрацией Raw Input для мыши и методами:
+  - `void ApplyCursorLock(bool active) noexcept` — ограничивает курсор через `ClipCursor`, центрирует и скрывает/показывает через `ShowCursor`.
+  - `void HandleRawMouseInput(LPARAM lParam) noexcept` — читает `RAWINPUT` (`RIM_TYPEMOUSE`) при активном фокусе окна и добавляет относительную дельту в `InputState`.
+  - `static LRESULT CALLBACK HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)` — оконная процедура, обрабатывающая клавиатуру, мышь, фокус (`WM_SETFOCUS`/`WM_KILLFOCUS`), закрытие (`WM_CLOSE`) и смену дисплея (`WM_DISPLAYCHANGE`).
+
+---
+
+## `src/engine/low/NriUnique.hpp`
+
+**Назначение:** Лёгкие RAII-обёртки с нулевыми накладными расходами для объектов NRI (`nri::Buffer`, `nri::Texture`, `nri::Descriptor` и др.).  
+**Пространство имён:** `gck`, `gck::detail`  
+**Ключевые типы / макросы:**
+- `NriUnique<T, DestroyFn>` — некопируемый, перемещаемый владеющий указатель на объект NRI.
+- Псевдонимы: `NriBuffer`, `NriTexture`, `NriDescriptor`, `NriDescriptorPool`, `NriPipeline`, `NriPipelineLayout`, `NriCommandAllocator`, `NriCommandBuffer`, `NriFence`.
+
+### Функции уничтожения (`gck::detail`)
+
+- `inline void DestroyNriBuffer(const nri::CoreInterface& core, nri::Buffer* p) noexcept`
+- `inline void DestroyNriTexture(const nri::CoreInterface& core, nri::Texture* p) noexcept`
+- `inline void DestroyNriDescriptor(const nri::CoreInterface& core, nri::Descriptor* p) noexcept`
+- `inline void DestroyNriDescriptorPool(const nri::CoreInterface& core, nri::DescriptorPool* p) noexcept`
+- `inline void DestroyNriPipeline(const nri::CoreInterface& core, nri::Pipeline* p) noexcept`
+- `inline void DestroyNriPipelineLayout(const nri::CoreInterface& core, nri::PipelineLayout* p) noexcept`
+- `inline void DestroyNriCommandAllocator(const nri::CoreInterface& core, nri::CommandAllocator* p) noexcept`
+- `inline void DestroyNriCommandBuffer(const nri::CoreInterface& core, nri::CommandBuffer* p) noexcept`
+- `inline void DestroyNriFence(const nri::CoreInterface& core, nri::Fence* p) noexcept`
+  *(Девять inline-адаптеров для передачи указателя на соответствующую функцию `core.Destroy*` в шаблон `NriUnique`.)*
+
+### Шаблон класса `NriUnique<T, DestroyFn>`
+
+- `NriUnique() noexcept = default` — создаёт пустую обёртку.
+- `NriUnique(const nri::CoreInterface& core, T* ptr) noexcept` — принимает владение объектом `ptr` с интерфейсом уничтожения `core`.
+- `~NriUnique()` — освобождает ресурс вызовом `Reset()`.
+- `void Reset() noexcept` — уничтожает текущий ресурс (если есть) и обнуляет указатель.
+- `void Reset(const nri::CoreInterface& core, T* ptr) noexcept` — освобождает прежний ресурс и принимает владение новым `ptr`.
+- `T*& Out(const nri::CoreInterface& core) noexcept` — сбрасывает текущий ресурс, сохраняет `core` и возвращает `T*&` для передачи в функции создания NRI `Create*`.
+- `T* Release() noexcept` — передаёт владение наружу без уничтожения ресурса.
+- `T* Get() const noexcept`, `T& operator*() const noexcept`, `T* operator->() const noexcept`, `explicit operator bool() const noexcept` — доступ к хранимому указателю и проверка на ненулевой указатель.
+
+---
+
+## `src/engine/low/GpuContext.hpp`
+
+**Назначение:** Низкоуровневый GPU-контекст поверх NRI (D3D12), управляющий устройством, очередью, swapchain, пакетной загрузкой ресурсов, таймстампами и захватом кадра (MCP).  
+**Пространство имён:** `gck`  
+**Ключевые типы / макросы:**
+- `TextureUploadSlice` — описание загрузки 2D-среза/мипа текстуры через staging-буфер (поддерживает несжатые форматы и 4×4 BCn через опциональный `std::uint32_t rowCount = 0`, автоматически вычисляемый по `nriGetFormatProps` при значении `0`).
+- `BufferUploadSlice` — описание загрузки региона GPU-буфера с барьерами `before`/`after`.
+- `#ifdef GCK_ENABLE_MCP` `FramePixels` — `{ const std::uint8_t* rgba; std::uint32_t width; std::uint32_t height; std::uint32_t rowPitch; }`.
+- `GpuContext` — класс контекста (`FramesInFlight = 2`, `DepthFormat = nri::Format::D32_SFLOAT`, `PrePassCommands`, `DrawCommands`).
+
+### Свободные функции
+
+- `GCK_ENGINE_API void CheckNri(nri::Result result, const char* operation)` — проверяет `nri::Result` и выбрасывает `std::runtime_error` с описанием `operation` при ошибке.
+- `constexpr std::uint64_t AlignUp(std::uint64_t value, std::uint64_t alignment) noexcept` — выравнивает `value` вверх до кратности `alignment`.
+
+### Класс `GpuContext`
+
+- `GCK_ENGINE_API static std::unique_ptr<GpuContext> Create(const Window& window)` — создаёт и инициализирует D3D12-устройство, командные аллокаторы/буферы, staging и пул GPU-таймстампов.
+- `GCK_ENGINE_API ~GpuContext()` — дожидается завершения очереди и освобождает все NRI-ресурсы и swapchain.
+- `const nri::CoreInterface& Core() const noexcept` — возвращает базовый интерфейс NRI.
+- `const nri::HelperInterface& Helper() const noexcept` — возвращает вспомогательный интерфейс NRI.
+- `nri::Device& Device() const noexcept` — возвращает устройство NRI.
+- `nri::Queue& GraphicsQueue() const noexcept` — возвращает графическую очередь.
+- `std::uint32_t FrameSlot() const noexcept` — возвращает индекс текущего слота кадра (`0` или `1`).
+- `float LastGpuFrameTimeMs() const noexcept` — возвращает измеренную аппаратную длительность GPU-кадра в мс.
+- `nri::Format ColorFormat() const noexcept` — возвращает формат цветового буфера swapchain.
+- `GCK_ENGINE_API void EnsureSwapChain(WindowSize size)` — создаёт или пересоздаёт swapchain при изменении ненулевого размера окна.
+- `GCK_ENGINE_API void WaitIdle() const` — синхронизирует CPU до полного простоя графической очереди.
+- `GCK_ENGINE_API void UploadResources(std::span<const TextureUploadSlice> textures, std::span<const BufferUploadSlice> buffers)` — пакетно загружает текстуры (несжатые `RGBA8`/`R8` и блочно-сжатые `BC1`/`BC4`/`BC5`/`BC7` с выравниванием row pitch ≥ 256 Б, slice offset ≥ 512 Б, выравниванием D3D12 `TextureRegionDesc` по размеру блока и дедупликацией барьеров между мипами) и буферы через общий staging-буфер и одну отправку команд с ожиданием на `uploadFence_`.
+- `GCK_ENGINE_API void ExecuteImmediate(const std::function<void(nri::CommandBuffer&)>& record)` — записывает, отправляет и синхронно дожидается выполнения произвольных команд на `uploadCommandBuffer_`.
+- `GCK_ENGINE_API void CopyBufferRegion(nri::Buffer& dst, std::uint64_t dstOffset, const nri::Buffer& src, std::uint64_t srcOffset, std::uint64_t size, nri::AccessStage srcBefore, nri::AccessStage dstAfter)` — синхронно копирует участок между GPU-буферами с барьерами перехода состояний.
+- `GCK_ENGINE_API void RenderAndPresent(WindowSize size, const DrawCommands& draw, const PrePassCommands& prePass = {}, bool clearColor = true)` — обновляет swapchain при необходимости, ждёт освобождения слота кадра, читает GPU-таймстамп, записывает `prePass` + `draw`, отправляет команды и вызывает `QueuePresent`.
+- `#ifdef GCK_ENABLE_MCP` `GCK_ENGINE_API void CaptureFrame(std::stop_token stop, const std::function<void(const FramePixels&)>& readPixels)` — запрашивает readback следующего кадра swapchain, дожидается готовности по fence (до 2 с) и передаёт отображённый буфер пикселей в `readPixels`.
+
+---
+
+## `src/engine/low/GpuContext.cpp`
+
+**Назначение:** Реализация `GpuContext` и `CheckNri` поверх NRI D3D12 (triple-buffered DXGI Flip Model swapchain, `FramesInFlight = 2`, GPU Timestamp Queries, staging-загрузка и MCP readback).  
+**Пространство имён:** `gck`
+
+### Реализуемые сущности и ключевые внутренние функции
+
+- Реализует `CheckNri` и все публичные методы `GpuContext`.
+- Приватные методы `GpuContext`:
+  - `explicit GpuContext(const Window& window)` — сохраняет ссылку на окно.
+  - `void Initialize()` — создаёт D3D12-устройство (с `enableNRIValidation` в debug-сборке), получает интерфейсы и графическую очередь, создаёт ресурсы кадров, upload-буферы и readback-буфер таймстампов.
+  - `void CreateTargets(WindowSize size)` — создаёт triple-buffered `nri::SwapChain` (`VSYNC`, `BT709_G22_8BIT`) и `COLOR_ATTACHMENT` view для всех изображений.
+  - `void DestroyTargets()` — уничтожает view и swapchain.
+  - `void EnsureUploadStagingCapacity(std::uint64_t requiredBytes)` — переаллоцирует `HOST_UPLOAD` staging-буфер при нехватке места (минимум 256 КБ).
+  - `void RecordFrame(nri::CommandBuffer& commandBuffer, std::uint32_t imageIndex, const DrawCommands& draw, const PrePassCommands& prePass, bool clearColor)` — записывает `prePass`, барьеры `PRESENT ↔ COLOR_ATTACHMENT`, основной проход `draw`, MCP-захват и GPU timestamp queries.
+  - `#ifdef GCK_ENABLE_MCP` `void RecordCapture(nri::CommandBuffer& commandBuffer, nri::TextureBarrierDesc& colorBarrier)` — переводит swapchain-текстуру в `COPY_SOURCE` и записывает `CmdReadbackTextureToBuffer` в `HOST_READBACK` буфер.

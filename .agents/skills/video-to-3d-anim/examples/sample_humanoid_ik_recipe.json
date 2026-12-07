@@ -1,0 +1,67 @@
+{
+  "name": "CrouchWaveIK",
+  "duration": 2.0,
+  "fps": 30,
+  "euler_order": "XYZ",
+  "default_ease": "smoothstep",
+  "loop": true,
+  "fk_tracks": {
+    "Hips": [
+      { "t": 0.00, "pos": [0.0,  0.00, 0.00], "rot_deg": [0.0,  0.0, 0.0], "ease": "ease_in_out" },
+      { "t": 0.65, "pos": [0.0, -0.28, 0.04], "rot_deg": [-10.0, 0.0, 0.0], "ease": "ease_in_out" },
+      { "t": 1.35, "pos": [0.0, -0.24, 0.03], "rot_deg": [-8.0,  5.0, 0.0], "ease": "ease_in_out" },
+      { "t": 2.00, "pos": [0.0,  0.00, 0.00], "rot_deg": [0.0,  0.0, 0.0] }
+    ],
+    "Spine": [
+      { "t": 0.00, "rot_deg": [0.0, 0.0, 0.0] },
+      { "t": 0.65, "rot_deg": [12.0, -4.0, 0.0] },
+      { "t": 1.35, "rot_deg": [10.0,  6.0, 0.0] },
+      { "t": 2.00, "rot_deg": [0.0, 0.0, 0.0] }
+    ]
+  },
+  "ik_chains": [
+    {
+      "name": "LeftLeg",
+      "effector": "LeftFoot",
+      "chain_count": 2,
+      "space": "relative",
+      "match_rotation": true,
+      "pole": [-0.14, 0.55, -0.85],
+      "target_keys": [
+        { "t": 0.00, "pos": [0.0, 0.0, 0.0], "rot_deg": [0.0, 0.0, 0.0] },
+        { "t": 2.00, "pos": [0.0, 0.0, 0.0], "rot_deg": [0.0, 0.0, 0.0] }
+      ]
+    },
+    {
+      "name": "RightLeg",
+      "effector": "RightFoot",
+      "chain_count": 2,
+      "space": "relative",
+      "match_rotation": true,
+      "pole": [0.14, 0.55, -0.85],
+      "target_keys": [
+        { "t": 0.00, "pos": [0.0, 0.0, 0.0], "rot_deg": [0.0, 0.0, 0.0] },
+        { "t": 2.00, "pos": [0.0, 0.0, 0.0], "rot_deg": [0.0, 0.0, 0.0] }
+      ]
+    },
+    {
+      "name": "RightArm",
+      "effector": "RightHand",
+      "chain_count": 2,
+      "space": "world",
+      "pole": [0.65, 0.85, 0.45],
+      "target_keys": [
+        { "t": 0.00, "pos": [0.36, 0.92, -0.02], "ease": "ease_out_cubic" },
+        { "t": 0.50, "pos": [0.46, 1.48, -0.22], "ease": "ease_in_out" },
+        { "t": 0.85, "pos": [0.28, 1.56, -0.24], "ease": "ease_in_out" },
+        { "t": 1.20, "pos": [0.50, 1.46, -0.22], "ease": "ease_in_out" },
+        { "t": 1.55, "pos": [0.32, 1.52, -0.20], "ease": "ease_in_cubic" },
+        { "t": 2.00, "pos": [0.36, 0.92, -0.02] }
+      ]
+    }
+  ],
+  "events": [
+    { "t": 0.65, "name": "CrouchPeak" },
+    { "t": 1.20, "name": "WaveApex" }
+  ]
+}

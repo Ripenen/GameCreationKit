@@ -1,0 +1,154 @@
+#pragma once
+
+#include "core/Math3D.hpp"
+#include "core/RangeAllocator.hpp"
+#include "core/ResourceHandle.hpp"
+#include "low/GpuContext.hpp"
+#include "low/NriUnique.hpp"
+#include "mid/Mesh3D.hpp"
+#include "mid/TextureLoader.hpp"
+#include "mid/renderer3d/SceneGpuTypes.hpp"
+
+#include <array>
+#include <cstdint>
+#include <span>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace gck::detail3d {
+
+struct TextureCreateRequest {
+    std::uint16_t width = 0;
+    std::uint16_t height = 0;
+    std::span<const std::uint8_t> rgba;
+    bool srgb = true;
+};
+
+struct MeshLodRange {
+    std::uint32_t baseIndex = 0;
+    std::uint32_t indexCount = 0;
+    float minScreenSize = 0.0f;
+};
+
+struct GpuMesh {
+    std::uint32_t baseVertex = 0;
+    std::uint32_t vertexCount = 0;
+    std::uint32_t baseIndex = 0;       // LOD0 base index (also start of contiguous allocation)
+    std::uint32_t indexCount = 0;      // LOD0 index count
+    std::uint32_t totalIndexCount = 0; // Total contiguous indices across all LODs
+    std::uint32_t lodCount = 1;
+    std::array<MeshLodRange, MaxMeshLods> lods{};
+    std::uint32_t baseSkinWeight = 0xFFFFFFFFu;
+    bool hasSkinning = false;
+    Vec3 boundingCenter{0.0f, 0.0f, 0.0f};
+    float boundingRadius = 1.0f;
+};
+
+// Manages shared 3D vertex/index GPU pools and the material texture descriptor array
+// with O(1) generational handles (zero string hashing on the hot rendering path).
+class ResourceStore3D final {
+public:
+    ResourceStore3D(GpuContext& gpu, nri::DescriptorSet* materialTextureSet);
+    ~ResourceStore3D() = default;
+
+    ResourceStore3D(const ResourceStore3D&) = delete;
+    ResourceStore3D& operator=(const ResourceStore3D&) = delete;
+
+    MeshHandle RegisterMesh(const Mesh3DData& data, bool generateLods = false);
+    MeshHandle RegisterMeshWithLods(const Mesh3DData& baseMesh, std::span<const MeshLodLevel> extraLods,
+        float baseMinScreenSize = 0.0f);
+    MeshHandle RegisterSkinnedMesh(const Mesh3DData& data, std::span<const SkinVertexWeights> weights,
+        bool generateLods = false);
+    MeshHandle RegisterSkinnedMeshWithLods(const Mesh3DData& baseMesh, std::span<const SkinVertexWeights> weights,
+        std::span<const MeshLodLevel> extraLods, float baseMinScreenSize = 0.0f);
+    bool UnregisterMesh(MeshHandle handle);
+    const GpuMesh* FindMesh(MeshHandle handle) const noexcept;
+
+    // Loads cooked .gtex textures via AssetPath VFS (loose or .gpack) with path-hash deduplication
+    // and ref-counting. Batch LoadTextures uploads all uncached textures and their pre-baked mips in one submit.
+    TextureHandle LoadTexture(std::string_view assetPath, bool srgb = true);
+    std::vector<TextureHandle> LoadTextures(std::span<const std::string_view> assetPaths);
+    // Uploads CPU-decoded .gtex textures prepared off the main thread using the same cache/dedup pipeline.
+    std::vector<TextureHandle> UploadPreparedTextures(std::span<const PreparedTextureUpload> items);
+
+    // Creates single-mip RGBA8 procedural/fallback textures directly from CPU pixel data.
+    TextureHandle CreateTexture(std::uint16_t width, std::uint16_t height, std::span<const std::uint8_t> rgba,
+        bool srgb = true);
+    std::vector<TextureHandle> CreateTextures(std::span<const TextureCreateRequest> requests);
+    bool UnloadTexture(TextureHandle handle);
+
+    // O(1) array lookup returning the GPU shader slot index or fallbackSlot if invalid/unloaded.
+    std::uint32_t ResolveTextureSlot(TextureHandle handle, std::uint32_t fallbackSlot) const noexcept;
+
+    nri::Buffer* VertexBuffer() const noexcept { return vertexBuffer_.Get(); }
+    nri::Buffer* IndexBuffer() const noexcept { return indexBuffer_.Get(); }
+    nri::Descriptor* VertexBufferSrv() const noexcept { return vertexBufferSrv_.Get(); }
+    nri::Descriptor* SkinWeightBufferSrv() const noexcept { return skinWeightSrv_.Get(); }
+    std::uint64_t BufferRevision() const noexcept { return bufferRevision_; }
+    nri::Descriptor* DefaultWhiteLinearSrv() const noexcept { return textureSlots_[DefaultOrmSlot].srv.Get(); }
+
+private:
+    struct MeshSlot {
+        GpuMesh mesh{};
+        std::uint32_t generation = 1;
+        bool occupied = false;
+    };
+
+    struct TextureSlot {
+        NriTexture texture;
+        NriDescriptor srv;
+        std::uint64_t cacheKey = 0; // HashAssetPath of canonical cooked path (0 for uncached procedural textures)
+        std::uint32_t refCount = 0;
+        std::uint32_t generation = 1;
+        bool occupied = false;
+    };
+
+    struct PendingGtexUpload {
+        std::uint64_t cacheKey = 0;
+        const LoadedGtex* gtex = nullptr;
+        std::uint32_t refCount = 0;
+        std::vector<std::size_t> outputIndices;
+    };
+
+    void CommitGtexUploadBatch(std::span<const PendingGtexUpload> pending,
+        std::span<const std::uint32_t> incrementedCachedSlots, std::vector<TextureHandle>& results);
+    void CreateDefaultTextures();
+    void EnsureMeshBufferCapacity(std::uint32_t requiredVertices, std::uint32_t requiredIndices);
+    void EnsureSkinWeightCapacity(std::uint32_t requiredSkinVertices);
+    std::uint32_t AcquireTextureSlot();
+    MeshHandle RegisterMeshInternal(const Mesh3DData& data, std::span<const SkinVertexWeights> weights,
+        std::span<const MeshLodLevel> explicitExtraLods, float baseMinScreenSize);
+
+    GpuContext& gpu_;
+    nri::DescriptorSet* materialTextureSet_ = nullptr;
+
+    // Shared 3D geometry buffers
+    NriBuffer vertexBuffer_;
+    NriDescriptor vertexBufferSrv_;
+    NriBuffer indexBuffer_;
+    std::uint32_t vertexCapacity_ = 0;
+    std::uint32_t indexCapacity_ = 0;
+    RangeAllocator vertexAllocator_;
+    RangeAllocator indexAllocator_;
+    bool meshBuffersInitialized_ = false;
+
+    // Optional skinning weight pool (lazily created when skinned meshes are registered)
+    NriBuffer skinWeightBuffer_;
+    NriDescriptor skinWeightSrv_;
+    std::uint32_t skinWeightCapacity_ = 0;
+    RangeAllocator skinWeightAllocator_;
+    bool skinWeightsInitialized_ = false;
+    std::uint64_t bufferRevision_ = 1;
+
+    std::vector<MeshSlot> meshSlots_;
+    std::vector<std::uint32_t> freeMeshIndices_;
+
+    // Material texture array (slots 0..2 reserved for built-in neutral defaults)
+    std::array<TextureSlot, MaxMaterialTextures> textureSlots_{};
+    std::uint32_t nextTextureSlot_ = 3;
+    std::vector<std::uint32_t> freeTextureSlots_;
+    std::unordered_map<std::uint64_t, std::uint32_t> textureCache_;
+};
+
+} // namespace gck::detail3d

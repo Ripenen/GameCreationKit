@@ -1,0 +1,38 @@
+# Build directories
+/build/
+/out/
+
+# Generated dependency headers
+/deps/NRI/Include/NRIAgilitySDK.h
+
+# CMake & IDE
+CMakeUserPresets.json
+.cache/
+compile_commands.json
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.sln
+*.vcxproj
+*.vcxproj.filters
+*.vcxproj.user
+
+# Compiled artifacts & logs
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.dll
+*.exe
+*.log
+*.tlog
+*.idb
+*.pch
+
+# OS files
+Thumbs.db
+.DS_Store

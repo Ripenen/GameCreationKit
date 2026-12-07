@@ -1,0 +1,30 @@
+{
+  "name": "InspectDemo",
+  "duration": 1.6,
+  "fps": 60,
+  "space": "relative",
+  "euler_order": "XYZ",
+  "default_ease": "smoothstep",
+  "loop": false,
+  "tracks": {
+    "ReloadPivot": [
+      { "t": 0.00, "pos": [0.000, 0.000, 0.000], "rot_deg": [0.0, 0.0, 0.0], "ease": "ease_out_cubic" },
+      { "t": 0.35, "pos": [-0.035, 0.025, 0.020], "rot_deg": [8.0, 28.0, -24.0], "ease": "ease_in_out" },
+      { "t": 0.85, "pos": [-0.020, 0.030, 0.015], "rot_deg": [-10.0, -24.0, 26.0], "ease": "ease_in_out" },
+      { "t": 1.25, "pos": [-0.010, 0.012, 0.005], "rot_deg": [3.0, 6.0, -4.0], "ease": "ease_out_back" },
+      { "t": 1.60, "pos": [0.000, 0.000, 0.000], "rot_deg": [0.0, 0.0, 0.0] }
+    ],
+    "Slide": [
+      { "t": 0.00, "pos": [0.0, 0.0, 0.000], "ease": "step" },
+      { "t": 0.42, "pos": [0.0, 0.0, 0.000], "ease": "ease_out_cubic" },
+      { "t": 0.56, "pos": [0.0, 0.0, 0.022], "ease": "ease_in_out" },
+      { "t": 0.72, "pos": [0.0, 0.0, 0.022], "ease": "ease_in_cubic" },
+      { "t": 0.80, "pos": [0.0, 0.0, 0.000], "ease": "linear" },
+      { "t": 1.60, "pos": [0.0, 0.0, 0.000] }
+    ]
+  },
+  "events": [
+    { "t": 0.44, "name": "SlidePressCheckOpen" },
+    { "t": 0.79, "name": "SlidePressCheckClose" }
+  ]
+}
