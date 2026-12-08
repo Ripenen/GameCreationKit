@@ -6,6 +6,8 @@
 #include "core/AssetFormat.hpp"
 #include "core/AssetPack.hpp"
 
+#include <windows.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -26,19 +28,114 @@ namespace {
 struct CliOptions {
     std::filesystem::path srcDir;
     std::filesystem::path outDir;
-    std::filesystem::path packPath;
+    std::vector<std::filesystem::path> packPaths;
     std::filesystem::path cachePath;
     std::uint32_t jobs = 0;
     bool force = false;
+    bool interactiveZeroArg = false;
 };
 
 void PrintUsage() {
     std::cerr
-        << "Usage: GckCooker --src <source_assets_dir> --out <cooked_out_dir>\n"
-        << "                 [--pack <out.gpack>] [--cache <cache_file>] [--jobs <N>] [--force]\n";
+        << "Usage: GckCooker [--config <cooker.cfg>]\n"
+        << "                 [--src <source_assets_dir> --out <cooked_out_dir>]\n"
+        << "                 [--pack <out.gpack> ...] [--cache <cache_file>] [--jobs <N>] [--force]\n"
+        << "       (With no arguments, automatically loads cooker.cfg next to GckCooker.exe.)\n";
+}
+
+std::filesystem::path GetExecutableDirectory() {
+    std::wstring buf(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD len = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (len == 0) {
+            return {};
+        }
+        if (len < buf.size()) {
+            buf.resize(len);
+            return std::filesystem::path(buf).parent_path();
+        }
+        buf.resize(buf.size() * 2);
+    }
+}
+
+bool IsStandaloneConsoleWindow() noexcept {
+    DWORD pids[2]{};
+    return GetConsoleProcessList(pids, 2) == 1;
+}
+
+std::string_view TrimAscii(std::string_view sv) noexcept {
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
+        sv.remove_prefix(1);
+    }
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n')) {
+        sv.remove_suffix(1);
+    }
+    return sv;
+}
+
+bool LoadConfigFile(const std::filesystem::path& cfgPath, CliOptions& opts) {
+    std::string text;
+    if (!ReadFileToString(cfgPath, text)) {
+        return false;
+    }
+    const std::filesystem::path cfgDir = cfgPath.parent_path();
+    auto resolvePath = [&](std::string_view rawVal) -> std::filesystem::path {
+        std::filesystem::path p(Utf8ToWide(rawVal));
+        if (p.is_relative() && !cfgDir.empty()) {
+            p = cfgDir / p;
+        }
+        return p;
+    };
+
+    std::size_t pos = 0;
+    while (pos <= text.size()) {
+        const std::size_t nl = text.find('\n', pos);
+        const std::string_view rawLine = (nl == std::string::npos)
+            ? std::string_view(text).substr(pos)
+            : std::string_view(text).substr(pos, nl - pos);
+        pos = (nl == std::string::npos) ? (text.size() + 1) : (nl + 1);
+
+        const std::string_view line = TrimAscii(rawLine);
+        if (line.empty() || line.front() == '#' || line.front() == ';') {
+            continue;
+        }
+        const std::size_t eq = line.find('=');
+        if (eq == std::string_view::npos) {
+            continue;
+        }
+        const std::string key = ToLowerAscii(TrimAscii(line.substr(0, eq)));
+        const std::string_view val = TrimAscii(line.substr(eq + 1));
+        if (val.empty()) {
+            continue;
+        }
+
+        if (key == "src" && opts.srcDir.empty()) {
+            opts.srcDir = resolvePath(val);
+        } else if (key == "out" && opts.outDir.empty()) {
+            opts.outDir = resolvePath(val);
+        } else if (key == "cache" && opts.cachePath.empty()) {
+            opts.cachePath = resolvePath(val);
+        } else if (key == "pack") {
+            opts.packPaths.push_back(resolvePath(val));
+        } else if (key == "jobs" && opts.jobs == 0) {
+            const long n = std::strtol(std::string(val).c_str(), nullptr, 10);
+            if (n > 0 && n <= 256) {
+                opts.jobs = static_cast<std::uint32_t>(n);
+            }
+        } else if (key == "force") {
+            const std::string low = ToLowerAscii(val);
+            if (low == "1" || low == "true" || low == "yes") {
+                opts.force = true;
+            }
+        }
+    }
+    return true;
 }
 
 bool ParseCli(int argc, char** argv, CliOptions& opts) {
+    std::filesystem::path configPath;
+    std::vector<std::filesystem::path> cliPacks;
+
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         auto nextValue = [&](std::string_view flag) -> const char* {
@@ -49,7 +146,11 @@ bool ParseCli(int argc, char** argv, CliOptions& opts) {
             return argv[++i];
         };
 
-        if (arg == "--src") {
+        if (arg == "--config" || arg == "-c") {
+            const char* v = nextValue(arg);
+            if (!v) return false;
+            configPath = std::filesystem::path(Utf8ToWide(v));
+        } else if (arg == "--src") {
             const char* v = nextValue(arg);
             if (!v) return false;
             opts.srcDir = std::filesystem::path(Utf8ToWide(v));
@@ -60,7 +161,7 @@ bool ParseCli(int argc, char** argv, CliOptions& opts) {
         } else if (arg == "--pack") {
             const char* v = nextValue(arg);
             if (!v) return false;
-            opts.packPath = std::filesystem::path(Utf8ToWide(v));
+            cliPacks.emplace_back(Utf8ToWide(v));
         } else if (arg == "--cache") {
             const char* v = nextValue(arg);
             if (!v) return false;
@@ -86,8 +187,24 @@ bool ParseCli(int argc, char** argv, CliOptions& opts) {
         }
     }
 
+    if (argc == 1) {
+        opts.interactiveZeroArg = true;
+        configPath = GetExecutableDirectory() / L"cooker.cfg";
+    }
+
+    if (!configPath.empty()) {
+        if (!LoadConfigFile(configPath, opts)) {
+            std::cerr << "[GckCooker] Failed to load config: " << WideToUtf8(configPath.wstring()) << "\n";
+            return false;
+        }
+    }
+
+    if (!cliPacks.empty()) {
+        opts.packPaths = std::move(cliPacks);
+    }
+
     if (opts.srcDir.empty() || opts.outDir.empty()) {
-        std::cerr << "Both --src and --out are required.\n";
+        std::cerr << "Both --src and --out are required (or provide cooker.cfg).\n";
         return false;
     }
     if (opts.jobs == 0) {
@@ -122,7 +239,8 @@ bool IsModelExt(const std::filesystem::path& p) {
 }
 
 bool IsIgnoredAuxiliaryFile(const std::filesystem::path& p, const std::unordered_set<std::string>& gltfDirsLower) {
-    if (HasExtensionCI(p, ".import") || HasExtensionCI(p, ".mtl")) {
+    if (HasExtensionCI(p, ".import") || HasExtensionCI(p, ".mtl") ||
+        HasExtensionCI(p, ".blend") || HasExtensionCI(p, ".blend1") || HasExtensionCI(p, ".blend2")) {
         return true;
     }
     if (HasExtensionCI(p, ".bin")) {
@@ -408,10 +526,10 @@ int main(int argc, char** argv) {
     }
     std::sort(uniqueOutputs.begin(), uniqueOutputs.end());
 
-    // 5. Optionally build .gpack archive
+    // 5. Optionally build .gpack archive(s) (supports writing to multiple targets such as Release + Debug)
     std::size_t packEntryCount = 0;
-    bool packRebuilt = false;
-    if (!opts.packPath.empty()) {
+    std::size_t packsWritten = 0;
+    if (!opts.packPaths.empty()) {
         const std::uint32_t totalChanged =
             stats.texturesCooked.load() + stats.modelsCooked.load() +
             stats.animsCooked.load() + stats.passthroughCopied.load();
@@ -425,29 +543,36 @@ int main(int argc, char** argv) {
         }
 
         constexpr std::string_view kPackManifestKey = "__gpack_manifest__";
-        const bool packExists = std::filesystem::is_regular_file(opts.packPath, ec) && !ec;
-        bool needPack = opts.force || !packExists || totalChanged > 0 ||
+        const bool contentChanged = opts.force || totalChanged > 0 ||
             cache.GetStoredHash(kPackManifestKey) != manifestHash;
 
-        if (!needPack) {
-            // Read only the 48-byte GpackHeader (zero full-file read).
+        const auto isPackHeaderValid = [&](const std::filesystem::path& packPath) -> bool {
+            if (!std::filesystem::is_regular_file(packPath, ec) || ec) {
+                return false;
+            }
             std::FILE* rawPack = nullptr;
             GpackHeader hdr{};
             bool validHdr = false;
-            if (_wfopen_s(&rawPack, opts.packPath.c_str(), L"rb") == 0 && rawPack) {
+            if (_wfopen_s(&rawPack, packPath.c_str(), L"rb") == 0 && rawPack) {
                 validHdr = (std::fread(&hdr, 1, sizeof(hdr), rawPack) == sizeof(hdr)) &&
                     ValidateAssetHeader(hdr.common, kGpackMagic, kGpackFormatVersion, sizeof(GpackHeader)) &&
                     hdr.entryCount == uniqueOutputs.size();
                 std::fclose(rawPack);
             }
-            if (!validHdr) {
-                needPack = true;
+            return validHdr;
+        };
+
+        std::vector<std::filesystem::path> targetsToUpdate;
+        targetsToUpdate.reserve(opts.packPaths.size());
+        for (const std::filesystem::path& packPath : opts.packPaths) {
+            if (contentChanged || !isPackHeaderValid(packPath)) {
+                targetsToUpdate.push_back(packPath);
             }
         }
 
         packEntryCount = uniqueOutputs.size();
-        if (needPack) {
-            const std::filesystem::path tmpPack = opts.packPath.wstring() + L".tmp";
+        if (!targetsToUpdate.empty()) {
+            const std::filesystem::path stagedPack = opts.outDir / L"_staging.gpack.tmp";
             try {
                 std::vector<AssetPackFileEntry> entries;
                 entries.reserve(uniqueOutputs.size());
@@ -458,13 +583,32 @@ int main(int argc, char** argv) {
                         .flags = 0u,
                     });
                 }
-                WriteAssetPackFromFiles(tmpPack, entries, kGpackDefaultAlignment);
-                std::filesystem::rename(tmpPack, opts.packPath);
+                WriteAssetPackFromFiles(stagedPack, entries, kGpackDefaultAlignment);
+
+                for (std::size_t idx = 0; idx < targetsToUpdate.size(); ++idx) {
+                    const std::filesystem::path& dest = targetsToUpdate[idx];
+                    if (dest.has_parent_path()) {
+                        std::filesystem::create_directories(dest.parent_path(), ec);
+                    }
+                    const std::filesystem::path destTmp = dest.wstring() + L".tmp";
+                    if (idx + 1 == targetsToUpdate.size()) {
+                        std::error_code mvEc;
+                        std::filesystem::rename(stagedPack, destTmp, mvEc);
+                        if (mvEc) {
+                            std::filesystem::copy_file(stagedPack, destTmp, std::filesystem::copy_options::overwrite_existing);
+                            std::error_code rmEc;
+                            std::filesystem::remove(stagedPack, rmEc);
+                        }
+                    } else {
+                        std::filesystem::copy_file(stagedPack, destTmp, std::filesystem::copy_options::overwrite_existing);
+                    }
+                    std::filesystem::rename(destTmp, dest);
+                    ++packsWritten;
+                }
                 cache.Record(kPackManifestKey, manifestHash, {}, {});
-                packRebuilt = true;
             } catch (const std::exception& ex) {
                 std::error_code rmEc;
-                std::filesystem::remove(tmpPack, rmEc);
+                std::filesystem::remove(stagedPack, rmEc);
                 std::cerr << "[GckCooker] ERROR writing .gpack: " << ex.what() << "\n";
                 return 1;
             }
@@ -474,6 +618,9 @@ int main(int argc, char** argv) {
     // 6. Save incremental cook cache
     if (!opts.cachePath.empty()) {
         try {
+            if (opts.cachePath.has_parent_path()) {
+                std::filesystem::create_directories(opts.cachePath.parent_path(), ec);
+            }
             cache.Save(opts.cachePath);
         } catch (const std::exception& ex) {
             std::cerr << "[GckCooker] WARNING: failed to save cache: " << ex.what() << "\n";
@@ -489,10 +636,15 @@ int main(int argc, char** argv) {
               << " anims=" << stats.animsCooked.load()
               << " passthrough=" << stats.passthroughCopied.load()
               << " cached=" << stats.cachedSkipped.load();
-    if (!opts.packPath.empty()) {
-        std::cout << " | gpack=" << (packRebuilt ? "rebuilt" : "up-to-date")
-                  << " (" << packEntryCount << " entries)";
+    if (!opts.packPaths.empty()) {
+        std::cout << " | gpack=" << (packsWritten > 0 ? "rebuilt" : "up-to-date")
+                  << " (" << packEntryCount << " entries, " << opts.packPaths.size() << " target(s))";
     }
     std::cout << "\n";
+
+    if (opts.interactiveZeroArg && IsStandaloneConsoleWindow()) {
+        std::cout << "\nPress Enter to close...";
+        std::cin.get();
+    }
     return 0;
 }
