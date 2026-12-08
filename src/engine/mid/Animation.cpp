@@ -1111,9 +1111,29 @@ void Animator::Update(float dt, std::vector<FiredAnimationEvent>* outEvents) {
 
     const int numJoints = ozzSkel->num_joints();
 
-    // Two-bone IK constraints (foot/limb grounding): defer LTM rebuild until an overlapping chain or AimIK needs it.
+    // Two-bone IK constraints (foot/limb grounding): track each modified subtree root separately
+    // because ozz::animation::LocalToModelJob::from stops as soon as traversal leaves that subtree.
     std::fill(impl_->ikDirtyJoints.begin(), impl_->ikDirtyJoints.end(), 0u);
-    int twoBoneDirtyFrom = numJoints;
+    std::array<int, MaxTwoBoneIkSlots> dirtyTwoBoneRoots{};
+    std::size_t dirtyTwoBoneRootCount = 0;
+    const auto flushTwoBoneDirtySubtrees = [&]() {
+        if (dirtyTwoBoneRootCount == 0) {
+            return;
+        }
+        std::sort(dirtyTwoBoneRoots.begin(),
+            dirtyTwoBoneRoots.begin() + static_cast<std::ptrdiff_t>(dirtyTwoBoneRootCount));
+        for (std::size_t r = 0; r < dirtyTwoBoneRootCount; ++r) {
+            const int rootJoint = dirtyTwoBoneRoots[r];
+            if (r > 0 && rootJoint == dirtyTwoBoneRoots[r - 1]) {
+                continue;
+            }
+            ltmJob.from = rootJoint;
+            ltmJob.Run();
+        }
+        dirtyTwoBoneRootCount = 0;
+        std::fill(impl_->ikDirtyJoints.begin(), impl_->ikDirtyJoints.end(), 0u);
+    };
+
     for (const ActiveTwoBoneIk& slot : impl_->twoBoneIks) {
         if (!slot.enabled) {
             continue;
@@ -1122,14 +1142,11 @@ void Animator::Update(float dt, std::vector<FiredAnimationEvent>* outEvents) {
         if (ik.startJoint >= numJoints || ik.midJoint >= numJoints || ik.endJoint >= numJoints) {
             continue;
         }
-        if (twoBoneDirtyFrom < numJoints &&
+        if (dirtyTwoBoneRootCount > 0 &&
             (HasModifiedAncestor(*ozzSkel, ik.startJoint, impl_->ikDirtyJoints) ||
              HasModifiedAncestor(*ozzSkel, ik.midJoint, impl_->ikDirtyJoints) ||
              HasModifiedAncestor(*ozzSkel, ik.endJoint, impl_->ikDirtyJoints))) {
-            ltmJob.from = twoBoneDirtyFrom;
-            ltmJob.Run();
-            twoBoneDirtyFrom = numJoints;
-            std::fill(impl_->ikDirtyJoints.begin(), impl_->ikDirtyJoints.end(), 0u);
+            flushTwoBoneDirtySubtrees();
         }
         const Vec3 midAxis = Normalize(ik.midAxis, {0.0f, 0.0f, 1.0f});
         const Vec3 pole = Normalize(ik.poleVector, {0.0f, 1.0f, 0.0f});
@@ -1153,13 +1170,10 @@ void Animator::Update(float dt, std::vector<FiredAnimationEvent>* outEvents) {
             ApplyJointRotationCorrectionInSoa(ozz::make_span(impl_->blendedLocals), ik.midJoint, midCorr);
             impl_->ikDirtyJoints[static_cast<std::size_t>(ik.startJoint)] = 1u;
             impl_->ikDirtyJoints[static_cast<std::size_t>(ik.midJoint)] = 1u;
-            twoBoneDirtyFrom = std::min(twoBoneDirtyFrom, ik.startJoint);
+            dirtyTwoBoneRoots[dirtyTwoBoneRootCount++] = ik.startJoint;
         }
     }
-    if (twoBoneDirtyFrom < numJoints) {
-        ltmJob.from = twoBoneDirtyFrom;
-        ltmJob.Run();
-    }
+    flushTwoBoneDirtySubtrees();
 
     // Aim IK constraints (multi-joint head/neck/chest/turret tracking)
     for (const ActiveAimIk& slot : impl_->aimIks) {
