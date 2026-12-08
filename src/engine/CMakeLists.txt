@@ -29,6 +29,7 @@ add_library(Engine SHARED
     mid/ecs/EcsWorld.cpp
     mid/ecs/SceneSerializer.cpp
     mid/renderer3d/IblBaker.cpp
+    mid/renderer3d/LocalShadowMap3D.cpp
     mid/renderer3d/ParticleRenderer3D.cpp
     mid/renderer3d/PostProcess3D.cpp
     mid/renderer3d/ResourceStore3D.cpp

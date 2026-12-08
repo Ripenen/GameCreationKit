@@ -4,6 +4,7 @@
 #include "mid/Animation.hpp"
 #include "mid/Shadow.hpp"
 #include "mid/renderer3d/IblBaker.hpp"
+#include "mid/renderer3d/LocalShadowMap3D.hpp"
 #include "mid/renderer3d/ParticleRenderer3D.hpp"
 #include "mid/renderer3d/PostProcess3D.hpp"
 #include "mid/renderer3d/ShadowMap3D.hpp"
@@ -12,6 +13,7 @@
 #include "mid/renderer3d/TemporalShadowPass.hpp"
 
 #include <Scene3DDepthVS.hpp>
+#include <Scene3DLocalShadowVS.hpp>
 #include <Scene3DPS.hpp>
 #include <Scene3DShadowVS.hpp>
 #include <Scene3DSkyboxPS.hpp>
@@ -89,14 +91,15 @@ void SceneRenderer3D::Initialize() {
     }
 
     // Shadow & Depth Pre-pass pipeline layout:
-    // Set 0 (space0): b0 SceneConstants CBV, t0 objects, t7 instanceIndices
+    // Set 0 (space0): b0 SceneConstants CBV, t0 objects, t7 instanceIndices, t13 localShadowViewProj
     // Root (space1): b0 DrawRootConstants
     const nri::DescriptorRangeDesc shadowRanges[] = {
         {0, 1, nri::DescriptorType::CONSTANT_BUFFER, nri::StageBits::VERTEX_SHADER},
         {0, 1, nri::DescriptorType::STRUCTURED_BUFFER, nri::StageBits::VERTEX_SHADER},
         {7, 1, nri::DescriptorType::STRUCTURED_BUFFER, nri::StageBits::VERTEX_SHADER},
+        {13, 1, nri::DescriptorType::STRUCTURED_BUFFER, nri::StageBits::VERTEX_SHADER},
     };
-    const nri::DescriptorSetDesc shadowSet{0, shadowRanges, 3};
+    const nri::DescriptorSetDesc shadowSet{0, shadowRanges, 4};
     const nri::RootConstantDesc shadowRootConst{0, sizeof(DrawRootConstants), nri::StageBits::VERTEX_SHADER};
     const nri::PipelineLayoutDesc shadowLayoutDesc{
         .rootRegisterSpace = 1,
@@ -115,14 +118,15 @@ void SceneRenderer3D::Initialize() {
         {0, 1, nri::DescriptorType::STRUCTURED_BUFFER, nri::StageBits::VERTEX_SHADER | nri::StageBits::FRAGMENT_SHADER},
         {1, 5, nri::DescriptorType::TEXTURE, nri::StageBits::FRAGMENT_SHADER},
         {6, 2, nri::DescriptorType::STRUCTURED_BUFFER, nri::StageBits::VERTEX_SHADER | nri::StageBits::FRAGMENT_SHADER},
-        {8, 4, nri::DescriptorType::TEXTURE, nri::StageBits::FRAGMENT_SHADER},
+        {8, 5, nri::DescriptorType::TEXTURE, nri::StageBits::FRAGMENT_SHADER},
+        {13, 1, nri::DescriptorType::STRUCTURED_BUFFER, nri::StageBits::FRAGMENT_SHADER},
     };
     const nri::DescriptorRangeDesc mainSet1Range{
         0, MaxMaterialTextures, nri::DescriptorType::TEXTURE, nri::StageBits::FRAGMENT_SHADER,
         nri::DescriptorRangeBits::ARRAY,
     };
     const nri::DescriptorSetDesc mainSetsDesc[] = {
-        {0, mainSet0Ranges, 5},
+        {0, mainSet0Ranges, 6},
         {2, &mainSet1Range, 1},
     };
     const nri::RootConstantDesc mainRootConst{
@@ -190,9 +194,9 @@ void SceneRenderer3D::Initialize() {
     const nri::DescriptorPoolDesc poolDesc{
         .descriptorSetMaxNum = 96,
         .constantBufferMaxNum = 32,
-        .textureMaxNum = 448,
+        .textureMaxNum = 464,
         .storageTextureMaxNum = 16,
-        .structuredBufferMaxNum = 40,
+        .structuredBufferMaxNum = 56,
         .storageStructuredBufferMaxNum = 8,
     };
     CheckNri(core.CreateDescriptorPool(gpu_.Device(), poolDesc, pool_.Out(core)), "Create shared 3D descriptor pool");
@@ -209,6 +213,7 @@ void SceneRenderer3D::Initialize() {
         "Allocate 3D material texture descriptor set");
 
     shadowMap_ = std::make_unique<ShadowMap3D>(gpu_);
+    localShadowMap_ = std::make_unique<LocalShadowMap3D>(gpu_, 512u);
     shadowSystem_ = std::make_unique<ShadowSystem3D>();
     temporalShadowPass_ = std::make_unique<TemporalShadowPass>(gpu_, pool_.Get());
     ibl_ = std::make_unique<IblBaker>(gpu_, pool_.Get());
@@ -225,6 +230,8 @@ void SceneRenderer3D::Initialize() {
 
     sceneConstants_.Init(gpu_, "3D scene constant buffer");
     localLights_.EnsureCapacity(gpu_, MaxLocalLights, MaxLocalLights, "Create 3D local light structured buffer");
+    localShadowMatrices_.EnsureCapacity(gpu_, MaxLocalShadowSlices, MaxLocalShadowSlices,
+        "Create 3D local shadow matrix structured buffer");
     objects_.EnsureCapacity(gpu_, reserveCap, 64, "Create 3D object structured buffer");
     instanceIndices_.EnsureCapacity(gpu_, reserveCap * (ShadowMapCount + 1), 256,
         "Create 3D instance index structured buffer");
@@ -254,36 +261,42 @@ void SceneRenderer3D::SyncFrameDescriptorSet(std::uint32_t frameSlot) {
     const nri::Descriptor* vmCbView = sceneConstants_.View(frameSlot, 1);
     const nri::Descriptor* objView = objects_.View(frameSlot);
     const nri::Descriptor* idxView = instanceIndices_.View(frameSlot);
+    const nri::Descriptor* localShadowMatView = localShadowMatrices_.View(frameSlot);
     const nri::Descriptor* mainBuffers[2] = {localLights_.View(frameSlot), idxView};
     const nri::Descriptor* temporalSrv = (temporalShadowPass_ && temporalShadowPass_->HistorySrv(frameSlot))
         ? temporalShadowPass_->HistorySrv(frameSlot)
         : resources_->DefaultWhiteLinearSrv();
-    const nri::Descriptor* extraShadows[4] = {
+    const nri::Descriptor* extraShadows[5] = {
         shadowMap_->CascadeSrv(1),
         shadowMap_->CascadeSrv(2),
         shadowMap_->CascadeSrv(FarShadowSlot),
         temporalSrv,
+        localShadowMap_->ArraySrv(),
     };
 
     const nri::UpdateDescriptorRangeDesc updates[] = {
         {.descriptorSet = shadowSets_[frameSlot], .rangeIndex = 0, .descriptors = &cbView, .descriptorNum = 1},
         {.descriptorSet = shadowSets_[frameSlot], .rangeIndex = 1, .descriptors = &objView, .descriptorNum = 1},
         {.descriptorSet = shadowSets_[frameSlot], .rangeIndex = 2, .descriptors = &idxView, .descriptorNum = 1},
+        {.descriptorSet = shadowSets_[frameSlot], .rangeIndex = 3, .descriptors = &localShadowMatView, .descriptorNum = 1},
         {.descriptorSet = mainSets_[frameSlot], .rangeIndex = 0, .descriptors = &cbView, .descriptorNum = 1},
         {.descriptorSet = mainSets_[frameSlot], .rangeIndex = 1, .descriptors = &objView, .descriptorNum = 1},
         {.descriptorSet = mainSets_[frameSlot], .rangeIndex = 2, .descriptors = sceneTextures, .descriptorNum = 5},
         {.descriptorSet = mainSets_[frameSlot], .rangeIndex = 3, .descriptors = mainBuffers, .descriptorNum = 2},
-        {.descriptorSet = mainSets_[frameSlot], .rangeIndex = 4, .descriptors = extraShadows, .descriptorNum = 4},
+        {.descriptorSet = mainSets_[frameSlot], .rangeIndex = 4, .descriptors = extraShadows, .descriptorNum = 5},
+        {.descriptorSet = mainSets_[frameSlot], .rangeIndex = 5, .descriptors = &localShadowMatView, .descriptorNum = 1},
         {.descriptorSet = viewmodelShadowSets_[frameSlot], .rangeIndex = 0, .descriptors = &vmCbView, .descriptorNum = 1},
         {.descriptorSet = viewmodelShadowSets_[frameSlot], .rangeIndex = 1, .descriptors = &objView, .descriptorNum = 1},
         {.descriptorSet = viewmodelShadowSets_[frameSlot], .rangeIndex = 2, .descriptors = &idxView, .descriptorNum = 1},
+        {.descriptorSet = viewmodelShadowSets_[frameSlot], .rangeIndex = 3, .descriptors = &localShadowMatView, .descriptorNum = 1},
         {.descriptorSet = viewmodelMainSets_[frameSlot], .rangeIndex = 0, .descriptors = &vmCbView, .descriptorNum = 1},
         {.descriptorSet = viewmodelMainSets_[frameSlot], .rangeIndex = 1, .descriptors = &objView, .descriptorNum = 1},
         {.descriptorSet = viewmodelMainSets_[frameSlot], .rangeIndex = 2, .descriptors = sceneTextures, .descriptorNum = 5},
         {.descriptorSet = viewmodelMainSets_[frameSlot], .rangeIndex = 3, .descriptors = mainBuffers, .descriptorNum = 2},
-        {.descriptorSet = viewmodelMainSets_[frameSlot], .rangeIndex = 4, .descriptors = extraShadows, .descriptorNum = 4},
+        {.descriptorSet = viewmodelMainSets_[frameSlot], .rangeIndex = 4, .descriptors = extraShadows, .descriptorNum = 5},
+        {.descriptorSet = viewmodelMainSets_[frameSlot], .rangeIndex = 5, .descriptors = &localShadowMatView, .descriptorNum = 1},
     };
-    core.UpdateDescriptorRanges(updates, 16);
+    core.UpdateDescriptorRanges(updates, 20);
     frameSetsDirty_[frameSlot] = false;
 }
 
@@ -314,6 +327,14 @@ void SceneRenderer3D::CreateShadowPipeline() {
     };
     CheckNri(core.CreateGraphicsPipeline(gpu_.Device(), desc, shadowPipeline_.Out(core)),
         "Create CSM shadow pipeline");
+
+    nri::GraphicsPipelineDesc localDesc = desc;
+    localDesc.rasterization.depthClamp = false;
+    const nri::ShaderDesc localShader{
+        nri::StageBits::VERTEX_SHADER, Scene3DLocalShadowVS, sizeof(Scene3DLocalShadowVS)};
+    localDesc.shaders = &localShader;
+    CheckNri(core.CreateGraphicsPipeline(gpu_.Device(), localDesc, localShadowPipeline_.Out(core)),
+        "Create local light shadow pipeline");
 }
 
 void SceneRenderer3D::CreateMsaaPipelines() {
@@ -482,6 +503,7 @@ void SceneRenderer3D::SetShadowQuality(ShadowQuality quality) {
     shadowSystem_->InvalidateAll();
     temporalShadowPass_->InvalidateHistory();
     if (quality != ShadowQuality::Off) {
+        bool anyResized = false;
         if (shadowMap_->Resize(ShadowCascadeResolutions(quality))) {
             const std::array<nri::Descriptor*, ShadowMapCount> shadowSrvs{
                 shadowMap_->CascadeSrv(0),
@@ -490,6 +512,13 @@ void SceneRenderer3D::SetShadowQuality(ShadowQuality quality) {
                 shadowMap_->CascadeSrv(FarShadowSlot),
             };
             temporalShadowPass_->UpdateExternalDescriptors(postProcessPass_->HdrDepthMsaaSrv(), shadowSrvs);
+            anyResized = true;
+        }
+        const std::uint32_t localRes = (quality == ShadowQuality::Low) ? 256u : 512u;
+        if (localShadowMap_ && localShadowMap_->Resize(localRes)) {
+            anyResized = true;
+        }
+        if (anyResized) {
             frameSetsDirty_.fill(true);
         }
     }
@@ -600,6 +629,10 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
         cascadeRefs_[c].clear();
         cascadeBatches_[c].clear();
     }
+    for (std::uint32_t s = 0; s < MaxLocalShadowSlices; ++s) {
+        localShadowRefs_[s].clear();
+        localShadowBatches_[s].clear();
+    }
     if (skinningPass_) {
         skinningPass_->ResetFrame();
     }
@@ -647,7 +680,90 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
     const ShadowFrameState shadowState =
         shadowSystem_->UpdateFrame(camera, aspect, light, shadowsEnabled, shadowSizes);
 
-    // 1. Camera + per-cascade CSM frustum culling & direct upload into persistently mapped object buffer.
+    // 0. Frustum-cull and upload visible LocalLights, allocating shadow slices (Spot=1, Point=6).
+    struct LocalShadowSliceInfo {
+        Vec3 lightPos{};
+        float range = 0.0f;
+        FrustumPlanes frustum{};
+    };
+    std::array<LocalShadowSliceInfo, MaxLocalShadowSlices> localShadowSlices{};
+    std::uint32_t activeLocalShadowSlices = 0;
+    std::uint32_t lightCount = 0;
+    if (!localLights.empty()) {
+        GpuLocalLight* mappedLights = localLights_.FramePtr(preparedFrameSlot_);
+        Mat4* mappedShadowMats = localShadowMatrices_.FramePtr(preparedFrameSlot_);
+        // 92-degree cube-face FOV gives a clean ~2% border guard band for seamless PCF across cube edges.
+        constexpr float kCubeFaceFov = 1.60570291f;
+        static constexpr std::array<Vec3, 6> kCubeDirs{{
+            { 1.0f,  0.0f,  0.0f},
+            {-1.0f,  0.0f,  0.0f},
+            { 0.0f,  1.0f,  0.0f},
+            { 0.0f, -1.0f,  0.0f},
+            { 0.0f,  0.0f,  1.0f},
+            { 0.0f,  0.0f, -1.0f},
+        }};
+        static constexpr std::array<Vec3, 6> kCubeUps{{
+            {0.0f, 1.0f,  0.0f},
+            {0.0f, 1.0f,  0.0f},
+            {0.0f, 0.0f,  1.0f},
+            {0.0f, 0.0f, -1.0f},
+            {0.0f, 1.0f,  0.0f},
+            {0.0f, 1.0f,  0.0f},
+        }};
+
+        for (const LocalLight& l : localLights) {
+            if (lightCount >= MaxLocalLights) {
+                break;
+            }
+            if (l.range <= 0.0f || l.intensity <= 0.0f ||
+                !SphereIntersectsFrustum(cameraFrustum, l.position, l.range)) {
+                continue;
+            }
+            const Vec3 dir = Normalize(l.direction, {0.0f, -1.0f, 0.0f});
+            const float outerRad = std::max(l.innerConeRadians, l.outerConeRadians);
+            const float cosInner = std::cos(std::min(l.innerConeRadians, l.outerConeRadians));
+            const float cosOuter = std::cos(outerRad);
+            const Vec3 linCol = SrgbToLinearVec3({l.color.r, l.color.g, l.color.b});
+
+            float shadowBaseSlice = -1.0f;
+            if (shadowsEnabled && l.castShadows) {
+                const std::uint32_t neededSlices = (l.type == LightType::Spot) ? 1u : 6u;
+                if (activeLocalShadowSlices + neededSlices <= MaxLocalShadowSlices) {
+                    const std::uint32_t baseSlice = activeLocalShadowSlices;
+                    shadowBaseSlice = static_cast<float>(baseSlice);
+                    const float nearZ = std::clamp(l.range * 0.01f, 0.08f, 0.16f);
+                    const float farZ = std::max(l.range, nearZ + 0.5f);
+                    if (l.type == LightType::Spot) {
+                        const float spotFov = std::clamp(outerRad * 2.05f, 0.20f, 2.85f);
+                        const Vec3 up = (std::abs(dir.y) < 0.98f) ? Vec3{0.0f, 1.0f, 0.0f} : Vec3{0.0f, 0.0f, 1.0f};
+                        const Mat4 vp = Mat4PerspectiveRH_ZO(spotFov, 1.0f, nearZ, farZ) *
+                            Mat4LookAtRH(l.position, l.position + dir, up);
+                        mappedShadowMats[baseSlice] = vp;
+                        localShadowSlices[baseSlice] = {l.position, farZ, ExtractFrustumPlanes(vp)};
+                    } else {
+                        const Mat4 cubeProj = Mat4PerspectiveRH_ZO(kCubeFaceFov, 1.0f, nearZ, farZ);
+                        for (std::uint32_t face = 0; face < 6u; ++face) {
+                            const Mat4 vp = cubeProj *
+                                Mat4LookAtRH(l.position, l.position + kCubeDirs[face], kCubeUps[face]);
+                            const std::uint32_t sliceIdx = baseSlice + face;
+                            mappedShadowMats[sliceIdx] = vp;
+                            localShadowSlices[sliceIdx] = {l.position, farZ, ExtractFrustumPlanes(vp)};
+                        }
+                    }
+                    activeLocalShadowSlices += neededSlices;
+                }
+            }
+
+            mappedLights[lightCount++] = {
+                .positionAndRange = {l.position.x, l.position.y, l.position.z, l.range},
+                .colorAndPower = {linCol.x, linCol.y, linCol.z, l.intensity},
+                .dirAndType = {dir.x, dir.y, dir.z, l.type == LightType::Spot ? 1.0f : 0.0f},
+                .coneParams = {cosInner, cosOuter, shadowBaseSlice, std::max(l.shadowBias, 0.0f)},
+            };
+        }
+    }
+
+    // 1. Camera + per-cascade CSM + local light frustum culling & upload into mapped object buffer.
     const std::size_t maxTotalObjects = objects.size() + viewmodelObjects.size();
     if (maxTotalObjects > 0) {
         if (objects_.EnsureCapacity(gpu_, static_cast<std::uint32_t>(maxTotalObjects), 64,
@@ -763,6 +879,7 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
         const bool castShadow = shadowsEnabled && shadow && shadow->cast;
 
         std::uint8_t cascadeMask = 0;
+        std::uint32_t localShadowMask = 0;
         if (castShadow) {
             for (std::uint32_t c = 0; c < ShadowMapCount; ++c) {
                 if ((shadowState.updateMask & (1u << c)) != 0u &&
@@ -771,9 +888,17 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
                     cascadeMask |= static_cast<std::uint8_t>(1u << c);
                 }
             }
+            for (std::uint32_t s = 0; s < activeLocalShadowSlices; ++s) {
+                const LocalShadowSliceInfo& sl = localShadowSlices[s];
+                const float maxDist = sl.range + worldRadius;
+                if (LengthSq(worldCenter - sl.lightPos) <= maxDist * maxDist &&
+                    SphereIntersectsFrustum(sl.frustum, worldCenter, worldRadius)) {
+                    localShadowMask |= (1u << s);
+                }
+            }
         }
 
-        if (!visible && cascadeMask == 0) {
+        if (!visible && cascadeMask == 0 && localShadowMask == 0) {
             continue;
         }
 
@@ -820,6 +945,16 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
                 cascadeRefs_[c].push_back(
                     {drawBaseVertex, shadowLod.baseIndex, shadowLod.indexCount, objIdx, 0.0f, useSkinning});
                 shadowTriangles += shadowLod.indexCount / 3u;
+            }
+        }
+        if (localShadowMask != 0u) {
+            const detail3d::MeshLodRange& localShadowLod = mesh->lods[lodIdx];
+            for (std::uint32_t s = 0; s < activeLocalShadowSlices; ++s) {
+                if ((localShadowMask & (1u << s)) != 0u) {
+                    localShadowRefs_[s].push_back({drawBaseVertex, localShadowLod.baseIndex,
+                        localShadowLod.indexCount, objIdx, 0.0f, useSkinning});
+                    shadowTriangles += localShadowLod.indexCount / 3u;
+                }
             }
         }
     }
@@ -902,6 +1037,9 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
     for (std::uint32_t c = 0; c < ShadowMapCount; ++c) {
         totalInstanceEntries += cascadeRefs_[c].size();
     }
+    for (std::uint32_t s = 0; s < activeLocalShadowSlices; ++s) {
+        totalInstanceEntries += localShadowRefs_[s].size();
+    }
     if (totalInstanceEntries > 0) {
         if (instanceIndices_.EnsureCapacity(gpu_, static_cast<std::uint32_t>(totalInstanceEntries), 256,
             "Create 3D instance index structured buffer")) {
@@ -964,30 +1102,9 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
         buildBatches(cascadeRefs_[c], cascadeBatches_[c], false);
         totalShadowDraws += static_cast<std::uint32_t>(cascadeBatches_[c].size());
     }
-
-    // 3. Frustum-cull and upload visible LocalLights with pre-linearized colors.
-    std::uint32_t lightCount = 0;
-    if (!localLights.empty()) {
-        GpuLocalLight* mappedLights = localLights_.FramePtr(preparedFrameSlot_);
-        for (const LocalLight& l : localLights) {
-            if (lightCount >= MaxLocalLights) {
-                break;
-            }
-            if (l.range <= 0.0f || l.intensity <= 0.0f ||
-                !SphereIntersectsFrustum(cameraFrustum, l.position, l.range)) {
-                continue;
-            }
-            const Vec3 dir = Normalize(l.direction, {0.0f, -1.0f, 0.0f});
-            const float cosInner = std::cos(std::min(l.innerConeRadians, l.outerConeRadians));
-            const float cosOuter = std::cos(std::max(l.innerConeRadians, l.outerConeRadians));
-            const Vec3 linCol = SrgbToLinearVec3({l.color.r, l.color.g, l.color.b});
-            mappedLights[lightCount++] = {
-                .positionAndRange = {l.position.x, l.position.y, l.position.z, l.range},
-                .colorAndPower = {linCol.x, linCol.y, linCol.z, l.intensity},
-                .dirAndType = {dir.x, dir.y, dir.z, l.type == LightType::Spot ? 1.0f : 0.0f},
-                .coneParams = {cosInner, cosOuter, 0.0f, 0.0f},
-            };
-        }
+    for (std::uint32_t s = 0; s < activeLocalShadowSlices; ++s) {
+        buildBatches(localShadowRefs_[s], localShadowBatches_[s], false);
+        totalShadowDraws += static_cast<std::uint32_t>(localShadowBatches_[s].size());
     }
 
     // 4. Upload SceneConstants with pre-linearized colors & sun disc cosines.
@@ -1211,6 +1328,26 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
         shadowMap_->EndCascades(commands, shadowState.updateMask);
     } else {
         shadowMap_->EnsureShaderReadState(commands);
+    }
+
+    // =========================================================================
+    // Pass 1b: Dynamic Local Light Shadow Maps (Spot 1 slice / Point 6 faces)
+    // =========================================================================
+    if (shadowsEnabled && activeLocalShadowSlices > 0u) {
+        localShadowMap_->BeginSlices(commands, activeLocalShadowSlices);
+        for (std::uint32_t s = 0; s < activeLocalShadowSlices; ++s) {
+            localShadowMap_->BeginSlicePass(commands, s);
+            if (!localShadowBatches_[s].empty()) {
+                core.CmdSetPipelineLayout(commands, nri::BindPoint::GRAPHICS, *shadowLayout_);
+                core.CmdSetPipeline(commands, *localShadowPipeline_);
+                core.CmdSetDescriptorSet(commands, {.setIndex = 0, .descriptorSet = shadowSets_[preparedFrameSlot_]});
+                drawBatches(localShadowBatches_[s], s);
+            }
+            localShadowMap_->EndSlicePass(commands);
+        }
+        localShadowMap_->EndSlices(commands, activeLocalShadowSlices);
+    } else {
+        localShadowMap_->EnsureShaderReadState(commands);
     }
 
     // =========================================================================

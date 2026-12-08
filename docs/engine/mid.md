@@ -418,7 +418,7 @@
 - `Illumination` — расширение `Material`: параметры Metallic-Roughness PBR (`metallic`, `roughness`, `ao`, `normalStrength`, `emissive`, `uvScale`), карты (`albedoMap`, `normalMap`, `metallicRoughnessMap`) и двухслойный slope-blend (`slopeBlendEnabled`, `slopeStartCos`, `slopeEndCos`, `slopeAlbedoMap`, `slopeNormalMap`).
 - `GlobalLight` — направленный свет солнца, интенсивность IBL, дальность CSM (`shadowMaxDistance`) и `cascadeSplitLambda`.
 - `LightType` (`enum class LightType : std::uint8_t`) — `Point = 0`, `Spot = 1`.
-- `LocalLight` — точечный или прожекторный локальный источник света для forward PBR прохода.
+- `LocalLight` — точечный или прожекторный локальный источник света для forward PBR прохода (с опциональными динамическими тенями `castShadows`, `shadowBias`).
 - `AtmosphereSettings` — градиенты неба, параметры солнечного диска, экспоненциального и ограничивающего видимость песчаного тумана (`fogColor`, `fogColorWeight`, `fogEnd`, `fogMaxOpacity`, `fogHeightBase`, `fogHeightFalloff`, `fogHeightDensity`, `fogSunScatter`, `fogHorizonHeight`) и процедурных облаков (`bool operator==(const AtmosphereSettings&) const noexcept = default`).
 - `SsaoSettings` — параметры half-res SSAO (`enabled`, `radius`, `bias`, `intensity`).
 - `ToneMappingMode` (`AcesFilmic = 0`, `Neutral = 1`), `PostAaMode` (`Off = 0`, `Fxaa = 1`, `FxaaHigh = 2`, `Smaa = 3`).
@@ -806,7 +806,7 @@
 **Ключевые типы / макросы:**
 - `TextureCreateRequest3D` (`detail3d::TextureCreateRequest`), `MeshUploadRequest3D` (`detail3d::MeshUploadRequest`), `ViewmodelRenderSettings`, `TextureFilter3D` (`Linear = 0`, `Nearest = 1`), `RenderStats3D`.
 - `#ifndef NDEBUG` `DebugViewMode` (`Final`, `ShadowMask`, `Ssao`, `Normals`, `Depth`).
-- `SceneRenderer3D` (константы: `ShadowMapSize`, `CascadeCount`, `ShadowMapCount`, `MsaaSamples`, `HdrFormat`, `BloomMipCount`, `MaxMaterialTextures`, `MaxLocalLights`).
+- `SceneRenderer3D` (константы: `ShadowMapSize`, `CascadeCount`, `ShadowMapCount`, `MsaaSamples`, `HdrFormat`, `BloomMipCount`, `MaxMaterialTextures`, `MaxLocalLights`, `MaxLocalShadowSlices`).
 
 ### Класс `SceneRenderer3D`
 

@@ -47,7 +47,7 @@ struct GpuLocalLight {
     float4 positionAndRange; // xyz = world position, w = range
     float4 colorAndPower;    // rgb = linear color, w = intensity
     float4 dirAndType;       // xyz = normalized spot direction, w = type (0 = Point, 1 = Spot)
-    float4 coneParams;       // x = cosInner, y = cosOuter, zw = reserved
+    float4 coneParams;       // x = cosInner, y = cosOuter, z = shadowBaseSlice (< 0 disabled), w = shadowBias
 };
 
 StructuredBuffer<ObjectData> objects : register(t0, space0);
@@ -62,6 +62,8 @@ Texture2D<float> shadowMap1 : register(t8, space0);
 Texture2D<float> shadowMap2 : register(t9, space0);
 Texture2D<float> farShadowMap : register(t10, space0);
 Texture2D<float2> temporalShadowMap : register(t11, space0);
+Texture2DArray<float> localShadowMaps : register(t12, space0);
+StructuredBuffer<float4x4> localShadowViewProj : register(t13, space0);
 
 Texture2D<float4> materialTextures[256] : register(t0, space2);
 
@@ -522,6 +524,60 @@ float3 EvaluateDebugView(SurfaceData s) {
     return pow(saturate(vis), 2.2);
 }
 #endif
+
+float SampleLocalLightShadow(GpuLocalLight ll, float3 worldPos, float3 geomNormal, float3 lDir, float dist) {
+    float nDotL = dot(geomNormal, lDir);
+    if (nDotL <= 0.0) {
+        return 0.0;
+    }
+
+    uint mapW = 512u, mapH = 512u, mapElems = 1u;
+    localShadowMaps.GetDimensions(mapW, mapH, mapElems);
+    float invRes = 1.0 / max((float)mapW, 1.0);
+
+    float sinTheta = sqrt(saturate(1.0 - nDotL * nDotL));
+    float texelWorld = max(dist * 2.0 * invRes, 0.004);
+    float normalOffset = clamp(texelWorld * (0.75 + 1.40 * sinTheta), 0.012, 0.085);
+    float3 biasedPos = worldPos + geomNormal * normalOffset;
+
+    uint baseSlice = (uint)round(ll.coneParams.z);
+    uint slice = baseSlice;
+    if (ll.dirAndType.w <= 0.5) {
+        // Select cube face using biasedPos so the projected UV always stays strictly inside the chosen face.
+        // Cube face order: 0=+X, 1=-X, 2=+Y, 3=-Y, 4=+Z, 5=-Z.
+        float3 d = biasedPos - ll.positionAndRange.xyz;
+        float3 ad = abs(d);
+        uint face = 0u;
+        if (ad.x >= ad.y && ad.x >= ad.z) {
+            face = (d.x >= 0.0) ? 0u : 1u;
+        } else if (ad.y >= ad.x && ad.y >= ad.z) {
+            face = (d.y >= 0.0) ? 2u : 3u;
+        } else {
+            face = (d.z >= 0.0) ? 4u : 5u;
+        }
+        slice = baseSlice + face;
+    }
+
+    float4 lightClip = mul(localShadowViewProj[slice], float4(biasedPos, 1.0));
+    if (lightClip.w <= 1e-5) {
+        return 1.0;
+    }
+    float3 lightNdc = lightClip.xyz / lightClip.w;
+    float2 shadowUv = float2(lightNdc.x * 0.5 + 0.5, 0.5 - lightNdc.y * 0.5);
+    if (shadowUv.x <= 0.0 || shadowUv.x >= 1.0 || shadowUv.y <= 0.0 || shadowUv.y >= 1.0 ||
+        lightNdc.z <= 0.0 || lightNdc.z >= 1.0) {
+        return 1.0;
+    }
+
+    float compareDepth = saturate(lightNdc.z - ll.coneParams.w);
+    float step = invRes * 0.90;
+    float fSlice = (float)slice;
+    float sum = localShadowMaps.SampleCmpLevelZero(shadowSampler, float3(shadowUv + float2(-step, -step), fSlice), compareDepth);
+    sum += localShadowMaps.SampleCmpLevelZero(shadowSampler, float3(shadowUv + float2( step, -step), fSlice), compareDepth);
+    sum += localShadowMaps.SampleCmpLevelZero(shadowSampler, float3(shadowUv + float2(-step,  step), fSlice), compareDepth);
+    sum += localShadowMaps.SampleCmpLevelZero(shadowSampler, float3(shadowUv + float2( step,  step), fSlice), compareDepth);
+    return sum * 0.25;
+}
 
 float3 ApplyAtmosphericFog(float3 linearColor, float3 worldPos, float3 V, float dist) {
     float fogFactor = ComputeAtmosphericFogFactor(

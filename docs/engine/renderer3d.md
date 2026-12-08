@@ -19,7 +19,7 @@
 **Назначение:** Общие GPU-константы, форматы текстур, структуры константных и структурированных буферов, согласованные с HLSL-шейдерами `Scene3D*`, и описание `Vertex3DInput`.  
 **Пространство имён:** `gck::detail3d`  
 **Ключевые типы / макросы:**
-- Константы конфигурации: `ShadowMapSize = 2048`, `CascadeCount = 3`, `FarShadowSlot = CascadeCount`, `ShadowMapCount = 4`, `ShadowCascadeSizes{2048u, 1024u, 512u, 1024u}`, `MsaaSamples = 4`, `HdrFormat = RGBA16_SFLOAT`, `LdrFormat = RGBA8_UNORM`, `ShadowFormat = D16_UNORM`, `BloomMipCount = 5`, `MaxMaterialTextures = 256`, `MaxLocalLights = 64`, `BrdfLutSize = 128`, `IrradianceCubeSize = 32`, `PrefilterCubeSize = 128`, `PrefilterMipCount = 5`, `DefaultAlbedoSlot = 0`, `DefaultNormalSlot = 1`, `DefaultOrmSlot = 2`.
+- Константы конфигурации: `ShadowMapSize = 2048`, `CascadeCount = 3`, `FarShadowSlot = CascadeCount`, `ShadowMapCount = 4`, `ShadowCascadeSizes{2048u, 1024u, 512u, 1024u}`, `MsaaSamples = 4`, `HdrFormat = RGBA16_SFLOAT`, `LdrFormat = RGBA8_UNORM`, `ShadowFormat = D16_UNORM`, `BloomMipCount = 5`, `MaxMaterialTextures = 256`, `MaxLocalLights = 64`, `MaxLocalShadowSlices = 24`, `BrdfLutSize = 128`, `IrradianceCubeSize = 32`, `PrefilterCubeSize = 128`, `PrefilterMipCount = 5`, `DefaultAlbedoSlot = 0`, `DefaultNormalSlot = 1`, `DefaultOrmSlot = 2`.
 - GPU-структуры (`alignas(16)`): `GpuSceneConstants` (`720` байт), `GpuObjectData` (`240` байт), `GpuLocalLight` (`64` байта), `GpuSsaoConstants` (`96` байт), `GpuPostCompositeConstants` (`64` байта), `DrawRootConstants`, `IblBakeConstants`, `GpuParticleConstants`, `GpuParticleData` (`80` байт).
 - Дескриптор вершинного ввода: `Vertex3DAttributes` (`POSITION`, `NORMAL`, `TANGENT`, `TEXCOORD`), `Vertex3DStream`, `Vertex3DInput`.
 
@@ -50,6 +50,30 @@
 ### Реализуемые сущности
 
 - Реализует конструктор `IblBaker::IblBaker(GpuContext& gpu, nri::DescriptorPool* sharedPool)`, `RecordBake(...)` и `Bake(...)` с барьерами `UNDEFINED`/`SHADER_RESOURCE` → `SHADER_RESOURCE_STORAGE` → `SHADER_RESOURCE`.
+
+---
+
+## `src/engine/mid/renderer3d/LocalShadowMap3D.hpp`
+
+**Назначение:** Владелец массива `Texture2DArray` (`D16_UNORM`, до `MaxSlices = 24` слоёв) для динамических карт теней локальных источников света (`Spot` = 1 слой, `Point` = 6 граней куба).  
+**Пространство имён:** `gck::detail3d`  
+**Ключевые типы / макросы:** `LocalShadowMap3D`.
+
+### Класс `LocalShadowMap3D`
+
+- `explicit LocalShadowMap3D(GpuContext& gpu, std::uint32_t resolution = 512)` — создаёт массив `D16_UNORM` карт глубин, SRV `TEXTURE_ARRAY` и 24 DSV по слоям.
+- `~LocalShadowMap3D() = default` — RAII-освобождение.
+- `bool Resize(std::uint32_t newResolution)` / `std::uint32_t Resolution() const noexcept` — изменение разрешения (в `[128, 1024]`) через `DeferRelease`.
+- `void EnsureShaderReadState(nri::CommandBuffer& commands)` — перевод всех слоёв в `SHADER_RESOURCE`, если локальные тени не активны.
+- `void BeginSlices(nri::CommandBuffer& commands, std::uint32_t activeSliceCount)` / `BeginSlicePass(...)` / `EndSlicePass(...)` / `EndSlices(...)` — барьеры и depth-only проходы активных слоёв.
+- `nri::Descriptor* ArraySrv() const noexcept` — `TEXTURE_ARRAY` SRV для `Scene3D.hlsl`.
+
+---
+
+## `src/engine/mid/renderer3d/LocalShadowMap3D.cpp`
+
+**Назначение:** Реализация `LocalShadowMap3D` (`CreateTarget`, `DeferDestroyTarget`, пакетные барьеры слоёв).  
+**Пространство имён:** `gck::detail3d`
 
 ---
 

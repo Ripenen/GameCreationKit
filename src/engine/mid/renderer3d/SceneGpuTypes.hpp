@@ -23,6 +23,7 @@ inline constexpr nri::Format ShadowFormat = nri::Format::D16_UNORM;
 inline constexpr std::uint32_t BloomMipCount = 5;
 inline constexpr std::uint32_t MaxMaterialTextures = 256;
 inline constexpr std::uint32_t MaxLocalLights = 64;
+inline constexpr std::uint32_t MaxLocalShadowSlices = 24; // Up to 4 shadowed point lights (6 faces) or mix with spot lights.
 inline constexpr std::uint32_t BrdfLutSize = 128;
 inline constexpr std::uint32_t IrradianceCubeSize = 32;
 inline constexpr std::uint32_t PrefilterCubeSize = 128;
@@ -72,9 +73,9 @@ struct alignas(16) GpuObjectData {
 
 struct alignas(16) GpuLocalLight {
     Vec4 positionAndRange; // xyz=worldPos, w=range
-    Vec4 colorAndPower;    // rgb=sRGB color, w=intensity
+    Vec4 colorAndPower;    // rgb=linear color, w=intensity
     Vec4 dirAndType;       // xyz=spotDir, w=type (0=Point, 1=Spot)
-    Vec4 coneParams;       // x=cosInner, y=cosOuter, zw=0
+    Vec4 coneParams;       // x=cosInner, y=cosOuter, z=shadowBaseSlice (<0 disabled), w=shadowInvRes (packed with bias)
 };
 
 struct alignas(16) GpuSsaoConstants {

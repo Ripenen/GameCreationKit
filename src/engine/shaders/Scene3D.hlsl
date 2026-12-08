@@ -52,6 +52,13 @@ float4 ShadowVertexMain(VertexInput input) : SV_Position {
     return mul(cascadeViewProj[cascadeIndex], worldPos);
 }
 
+float4 LocalShadowVertexMain(VertexInput input) : SV_Position {
+    uint idx = instanceIndices[baseInstance + input.instanceId];
+    ObjectData obj = objects[idx];
+    float4 worldPos = mul(obj.world, float4(input.position, 1.0));
+    return mul(localShadowViewProj[cascadeIndex], worldPos);
+}
+
 precise float4 DepthOnlyVertexMain(VertexInput input) : SV_Position {
     uint idx = instanceIndices[baseInstance + input.instanceId];
     ObjectData obj = objects[idx];
@@ -110,6 +117,10 @@ float4 PixelMain(VertexOutput input) : SV_Target0 {
         if (ll.dirAndType.w > 0.5) {
             float theta = dot(-lDir, SafeNormalize(ll.dirAndType.xyz, float3(0.0, -1.0, 0.0)));
             attenuation *= smoothstep(ll.coneParams.y, ll.coneParams.x, theta);
+        }
+
+        if (attenuation > 1e-5 && ll.coneParams.z >= 0.0 && obj.shadowParams.x >= 0.5) {
+            attenuation *= SampleLocalLightShadow(ll, input.worldPos, s.Ngeom, lDir, d);
         }
 
         if (attenuation > 1e-5) {

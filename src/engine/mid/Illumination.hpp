@@ -59,6 +59,8 @@ struct LocalLight {
     float range = 9.0f;
     float innerConeRadians = 0.35f;    // Used when type == LightType::Spot.
     float outerConeRadians = 0.55f;    // Used when type == LightType::Spot.
+    bool castShadows = false;          // Renders Spot (1 slice) or Point (6 cube faces) depth shadow maps.
+    float shadowBias = 0.0012f;        // Depth comparison bias for local light shadow maps.
 };
 
 // Procedural skybox and atmospheric depth fog parameters (also drives IBL baking).

@@ -94,6 +94,7 @@ gck_add_shader_batch(
     DEPENDS "${gck_scene3d_common}" ${gck_common_shader_deps}
     ENTRIES
         "Scene3DShadowVS|vs_6_0|ShadowVertexMain"
+        "Scene3DLocalShadowVS|vs_6_0|LocalShadowVertexMain"
         "Scene3DDepthVS|vs_6_0|DepthOnlyVertexMain"
         "Scene3DVS|vs_6_0|VertexMain"
         "Scene3DSkyboxVS|vs_6_0|SkyboxVertexMain"

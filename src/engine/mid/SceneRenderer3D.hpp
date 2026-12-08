@@ -27,6 +27,7 @@
 namespace gck {
 namespace detail3d {
 class IblBaker;
+class LocalShadowMap3D;
 class ParticleRenderer3D;
 class PostProcess3D;
 class ShadowMap3D;
@@ -82,6 +83,7 @@ public:
     static constexpr std::uint32_t BloomMipCount = detail3d::BloomMipCount;
     static constexpr std::uint32_t MaxMaterialTextures = detail3d::MaxMaterialTextures;
     static constexpr std::uint32_t MaxLocalLights = detail3d::MaxLocalLights;
+    static constexpr std::uint32_t MaxLocalShadowSlices = detail3d::MaxLocalShadowSlices;
 
     GCK_ENGINE_API static std::unique_ptr<SceneRenderer3D> Create(GpuContext& gpu, std::uint32_t initialObjectCapacity = 64);
     GCK_ENGINE_API ~SceneRenderer3D();
@@ -248,6 +250,7 @@ private:
     nri::DescriptorSet* materialTextureSet_ = nullptr;
 
     NriPipeline shadowPipeline_;
+    NriPipeline localShadowPipeline_;
     NriPipeline depthPrepassPipeline_;
     NriPipeline mainPipeline_;
     NriPipeline skyboxPipeline_;
@@ -260,11 +263,13 @@ private:
     // Persistently mapped frame buffers
     detail3d::ConstantRingBuffer<detail3d::GpuSceneConstants, 2> sceneConstants_;
     detail3d::MappedStructuredRingBuffer<detail3d::GpuLocalLight> localLights_;
+    detail3d::MappedStructuredRingBuffer<Mat4> localShadowMatrices_;
     detail3d::MappedStructuredRingBuffer<detail3d::GpuObjectData> objects_;
     detail3d::MappedStructuredRingBuffer<std::uint32_t> instanceIndices_;
 
     // Internal subsystems
     std::unique_ptr<detail3d::ShadowMap3D> shadowMap_;
+    std::unique_ptr<detail3d::LocalShadowMap3D> localShadowMap_;
     std::unique_ptr<detail3d::ShadowSystem3D> shadowSystem_;
     std::unique_ptr<detail3d::TemporalShadowPass> temporalShadowPass_;
     std::unique_ptr<detail3d::IblBaker> ibl_;
@@ -280,9 +285,11 @@ private:
     std::vector<InstanceRef> cameraRefs_;
     std::vector<InstanceRef> viewmodelRefs_;
     std::array<std::vector<InstanceRef>, ShadowMapCount> cascadeRefs_{};
+    std::array<std::vector<InstanceRef>, MaxLocalShadowSlices> localShadowRefs_{};
     std::vector<InstanceBatch> cameraBatches_;
     std::vector<InstanceBatch> viewmodelBatches_;
     std::array<std::vector<InstanceBatch>, ShadowMapCount> cascadeBatches_{};
+    std::array<std::vector<InstanceBatch>, MaxLocalShadowSlices> localShadowBatches_{};
 };
 
 } // namespace gck
