@@ -42,13 +42,16 @@ public:
     void TransitionForViewmodelPrepass(nri::CommandBuffer& commands);
     void TransitionForViewmodelHdr(nri::CommandBuffer& commands, bool depthPrepassRan = true);
     void ExecuteResolveAndBloom(nri::CommandBuffer& commands, std::uint32_t frameSlot,
-        const PostProcessSettings& postProcess);
+        const PostProcessSettings& postProcess, bool forceLdrOutput = false);
     void DrawComposite(nri::CommandBuffer& commands, std::uint32_t frameSlot, nri::Format colorFormat);
 
     nri::Descriptor* HdrMsaaRtv() const noexcept { return hdrMsaaRtv_.Get(); }
     nri::Descriptor* HdrDepthMsaaDsv() const noexcept { return hdrDepthMsaaDsv_.Get(); }
     nri::Descriptor* HdrDepthMsaaSrv() const noexcept { return hdrDepthMsaaSrv_.Get(); }
     nri::Descriptor* SsaoSrv() const noexcept { return ssaoSrv_.Get(); }
+    nri::Descriptor* LdrSrv() const noexcept { return ldrSrv_.Get(); }
+    nri::Texture* LdrTexture() const noexcept { return ldrTexture_.Get(); }
+    WindowSize OffscreenSize() const noexcept { return offscreenSize_; }
 
 private:
     struct BloomMip {

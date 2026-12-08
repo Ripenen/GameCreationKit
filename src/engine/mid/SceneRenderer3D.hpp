@@ -11,6 +11,7 @@
 #include "mid/Mesh3D.hpp"
 #include "mid/Object3D.hpp"
 #include "mid/Particles.hpp"
+#include "mid/PresentPass3D.hpp"
 #include "mid/renderer3d/GpuRingBuffer.hpp"
 #include "mid/renderer3d/ResourceStore3D.hpp"
 #include "mid/renderer3d/SceneGpuTypes.hpp"
@@ -41,6 +42,11 @@ struct ViewmodelRenderSettings {
     float fovYRadians = 0.90f;
     float nearPlane = 0.02f;
     float farPlane = 6.0f;
+};
+
+enum class TextureFilter3D : std::uint8_t {
+    Linear = 0,
+    Nearest = 1,
 };
 
 struct RenderStats3D {
@@ -136,6 +142,21 @@ public:
     GCK_ENGINE_API void AddHdrPass(IHdrRenderPass3D* pass);
     GCK_ENGINE_API void RemoveHdrPass(IHdrRenderPass3D* pass) noexcept;
 
+    // Optional custom swapchain presentation / post-process pass receiving the offscreen LDR texture.
+    void SetPresentPass(IPresentPass3D* pass) noexcept { presentPass_ = pass; }
+    IPresentPass3D* PresentPass() const noexcept { return presentPass_; }
+
+    // Optional clip-space NDC vertex quantization grid (0 = disabled).
+    void SetVertexSnapGrid(float gridX, float gridY) noexcept {
+        vertexSnapGridX_ = gridX > 0.0f ? gridX : 0.0f;
+        vertexSnapGridY_ = gridY > 0.0f ? gridY : 0.0f;
+    }
+    float VertexSnapGridX() const noexcept { return vertexSnapGridX_; }
+    float VertexSnapGridY() const noexcept { return vertexSnapGridY_; }
+
+    void SetTextureFilter(TextureFilter3D filter) noexcept { textureFilter_ = filter; }
+    TextureFilter3D TextureFilter() const noexcept { return textureFilter_; }
+
     GCK_ENGINE_API void SetShadowQuality(ShadowQuality quality);
     ShadowQuality GetShadowQuality() const noexcept { return shadowQuality_; }
 
@@ -203,6 +224,9 @@ private:
     std::uint8_t msaaSamples_ = MsaaSamples;
     ShadowQuality shadowQuality_ = ShadowQuality::Medium;
     float lodBias_ = 1.0f;
+    float vertexSnapGridX_ = 0.0f;
+    float vertexSnapGridY_ = 0.0f;
+    TextureFilter3D textureFilter_ = TextureFilter3D::Linear;
     AtmosphereSettings atmosphere_{};
     SsaoSettings ssao_{};
     PostProcessSettings postProcess_{};
@@ -250,6 +274,7 @@ private:
     std::unique_ptr<detail3d::ParticleRenderer3D> viewmodelParticlePass_;
     std::unique_ptr<detail3d::SkinningPass3D> skinningPass_;
     std::vector<IHdrRenderPass3D*> customHdrPasses_;
+    IPresentPass3D* presentPass_ = nullptr;
 
     // Per-frame reusable scratch buffers (zero heap allocations on hot path)
     std::vector<InstanceRef> cameraRefs_;

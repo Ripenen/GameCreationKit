@@ -916,7 +916,7 @@ void PostProcess3D::TransitionForViewmodelHdr(nri::CommandBuffer& commands, bool
 }
 
 void PostProcess3D::ExecuteResolveAndBloom(nri::CommandBuffer& commands, std::uint32_t frameSlot,
-    const PostProcessSettings& postProcess) {
+    const PostProcessSettings& postProcess, bool forceLdrOutput) {
     SyncFrameDescriptors(frameSlot);
 
     const auto& core = gpu_.Core();
@@ -1146,8 +1146,8 @@ void PostProcess3D::ExecuteResolveAndBloom(nri::CommandBuffer& commands, std::ui
         bloomReady_ = true;
     }
 
-    // 3. Offscreen Tone Mapping -> LDR sRGB+Luma buffer (skipped when AA is Off; composited directly to swapchain).
-    if (activeAaMode_ != PostAaMode::Off) {
+    // 3. Offscreen Tone Mapping -> LDR sRGB+Luma buffer (skipped when AA is Off and no custom present pass needs LDR).
+    if (activeAaMode_ != PostAaMode::Off || forceLdrOutput) {
         const nri::TextureBarrierDesc toLdrColor{
             .texture = ldrTexture_.Get(),
             .before = ldrReady_

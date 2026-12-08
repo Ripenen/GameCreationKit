@@ -21,14 +21,14 @@ cbuffer SceneConstants : register(b0, space0) {
     float4 skyHorizonColor;          // rgb = linear sky horizon, w = invViewportWidth
     float4 groundHorizonColor;       // rgb = linear lower sky / ground reflection, w = invViewportHeight
     float4 featureFlags;             // x = ssaoEnabled, y = sunDiscCosInner, z = cloudCoverage, w = cloudScale
-    float4 cascadeTexelSizes;        // xyz = world-space texel size for cascades 0..2, w = reserved
+    float4 cascadeTexelSizes;        // xyz = world-space texel size for cascades 0..2, w = nearestTextureFilter (0/1)
     float4 cascadeInvSizes;          // xyz = 1/size for cascades 0..2, w = cascade0ZSpan (world meters for PCSS)
     float4 farShadowParams;          // x = farTexelWorld, y = 1/farSize, z = farMaxDistance, w = farEnabled
     float4 cloudColorAndPad;         // rgb = linear cloudColor, w = debugViewMode (0=Final, 1=Shadow, 2=SSAO, 3=Normals, 4=Depth)
-    float4 cloudShadowColorAndPad;   // rgb = linear cloudShadowColor, w = 0
+    float4 cloudShadowColorAndPad;   // rgb = linear cloudShadowColor, w = vertexSnapGridX (0 = disabled)
     float4 fogColorAndWeight;        // rgb = linear fogColor, w = fogColorWeight
     float4 fogRangeAndHeight;        // x = fogEnd, y = fogMaxOpacity, z = fogHeightBase, w = fogHeightFalloff
-    float4 fogExtraParams;           // x = fogHeightDensity, y = fogSunScatter, z = fogHorizonHeight, w = 0
+    float4 fogExtraParams;           // x = fogHeightDensity, y = fogSunScatter, z = fogHorizonHeight, w = vertexSnapGridY (0 = disabled)
 };
 
 struct ObjectData {
@@ -73,6 +73,21 @@ cbuffer DrawConstants : register(b0, space1) {
 SamplerComparisonState shadowSampler : register(s0, space1);
 SamplerState materialSampler : register(s1, space1);
 SamplerState iblSampler : register(s2, space1);
+SamplerState materialPointSampler : register(s3, space1);
+
+float4 SampleMaterialTex(uint texIdx, float2 uv) {
+    if (cascadeTexelSizes.w > 0.5) {
+        return materialTextures[NonUniformResourceIndex(texIdx)].Sample(materialPointSampler, uv);
+    }
+    return materialTextures[NonUniformResourceIndex(texIdx)].Sample(materialSampler, uv);
+}
+
+float4 SampleMaterialTexLevel(uint texIdx, float2 uv, float lod) {
+    if (cascadeTexelSizes.w > 0.5) {
+        return materialTextures[NonUniformResourceIndex(texIdx)].SampleLevel(materialPointSampler, uv, lod);
+    }
+    return materialTextures[NonUniformResourceIndex(texIdx)].SampleLevel(materialSampler, uv, lod);
+}
 
 struct VertexInput {
     float3 position : POSITION;
@@ -229,6 +244,12 @@ precise float4 ComputeInvariantWorldPos(float4x4 world, float3 localPos) {
 
 precise float4 ComputeInvariantClipPos(precise float4 worldPos) {
     precise float4 cp = mul(viewProj, worldPos);
+    float2 snap = float2(cloudShadowColorAndPad.w, fogExtraParams.w);
+    if (snap.x > 0.0 && snap.y > 0.0 && cp.w > 1e-4) {
+        precise float2 ndc = cp.xy / cp.w;
+        ndc = floor(ndc * snap + 0.5) / snap;
+        cp.xy = ndc * cp.w;
+    }
     return cp;
 }
 
@@ -345,7 +366,7 @@ struct SurfaceData {
 float4 EvaluateUnlit(VertexOutput input, ObjectData obj) {
     float2 baseUv = input.uv * obj.materialExtra.y;
     float3 baseTint = obj.baseColorAndLit.rgb;
-    float3 texAlbedo = materialTextures[NonUniformResourceIndex(obj.textureIndices.x)].Sample(materialSampler, baseUv).rgb;
+    float3 texAlbedo = SampleMaterialTex(obj.textureIndices.x, baseUv).rgb;
     float emissive = max(obj.materialExtra.x, 0.0);
     float scale = emissive > 0.0 ? emissive : 1.0;
     return float4(baseTint * texAlbedo * scale, 1.0);
@@ -377,21 +398,18 @@ float3 ComputePerturbedWorldNormal(float3 geomNormal, float4 worldTangent, float
     if (obj.slopeBlendParams.x > 0.5) {
         float2 warpedBaseUv = baseUv + uvWarp;
         float baseDistFade = lerp(1.0, 0.20, smoothstep(18.0, 85.0, dist));
-        normalSample = DecodeTangentNormal(
-            materialTextures[NonUniformResourceIndex(obj.textureIndices.y)].Sample(materialSampler, warpedBaseUv).rg);
+        normalSample = DecodeTangentNormal(SampleMaterialTex(obj.textureIndices.y, warpedBaseUv).rg);
         normalSample.xy *= obj.pbrParams.w * baseDistFade;
 
         if (slopeMask > 0.001) {
             float2 slopeUv = uv * obj.slopeBlendParams.y + uvWarp * 0.6;
             float slopeDistFade = lerp(1.0, 0.42, smoothstep(30.0, 125.0, dist));
-            float3 slopeNormalSample = DecodeTangentNormal(
-                materialTextures[NonUniformResourceIndex(obj.slopeTextureIndices.y)].Sample(materialSampler, slopeUv).rg);
+            float3 slopeNormalSample = DecodeTangentNormal(SampleMaterialTex(obj.slopeTextureIndices.y, slopeUv).rg);
             slopeNormalSample.xy *= obj.materialExtra.z * slopeDistFade;
             normalSample = lerp(normalSample, slopeNormalSample, slopeMask);
         }
     } else {
-        normalSample = DecodeTangentNormal(
-            materialTextures[NonUniformResourceIndex(obj.textureIndices.y)].Sample(materialSampler, baseUv).rg);
+        normalSample = DecodeTangentNormal(SampleMaterialTex(obj.textureIndices.y, baseUv).rg);
         normalSample.xy *= obj.pbrParams.w;
     }
 
@@ -420,9 +438,9 @@ SurfaceData EvaluateSurface(VertexOutput input, ObjectData obj) {
         float2 warpedBaseUv = baseUv + uvWarp;
         float2 macroUv = mul(float2x2(0.82, -0.57, 0.57, 0.82), baseUv) * 0.37;
 
-        float3 detailAlbedo = materialTextures[NonUniformResourceIndex(obj.textureIndices.x)].Sample(materialSampler, warpedBaseUv).rgb;
-        float3 macroAlbedo = materialTextures[NonUniformResourceIndex(obj.textureIndices.x)].Sample(materialSampler, macroUv).rgb;
-        float3 avgAlbedo = materialTextures[NonUniformResourceIndex(obj.textureIndices.x)].SampleLevel(materialSampler, baseUv, 6.0).rgb;
+        float3 detailAlbedo = SampleMaterialTex(obj.textureIndices.x, warpedBaseUv).rgb;
+        float3 macroAlbedo = SampleMaterialTex(obj.textureIndices.x, macroUv).rgb;
+        float3 avgAlbedo = SampleMaterialTexLevel(obj.textureIndices.x, baseUv, 6.0).rgb;
 
         float distBlend = smoothstep(18.0, 90.0, s.dist);
         texAlbedo = lerp(detailAlbedo, macroAlbedo, lerp(0.32, 0.65, distBlend));
@@ -430,7 +448,7 @@ SurfaceData EvaluateSurface(VertexOutput input, ObjectData obj) {
 
         if (s.slopeMask > 0.001) {
             float2 slopeUv = input.uv * obj.slopeBlendParams.y + uvWarp * 0.6;
-            float3 slopeAlbedo = materialTextures[NonUniformResourceIndex(obj.slopeTextureIndices.x)].Sample(materialSampler, slopeUv).rgb;
+            float3 slopeAlbedo = SampleMaterialTex(obj.slopeTextureIndices.x, slopeUv).rgb;
             texAlbedo = lerp(texAlbedo, slopeAlbedo, s.slopeMask);
         }
 
@@ -439,14 +457,14 @@ SurfaceData EvaluateSurface(VertexOutput input, ObjectData obj) {
                       cos(input.worldPos.z * 0.052 - input.worldPos.x * 0.021);
         texAlbedo *= (1.0 + macro * 0.06);
     } else {
-        texAlbedo = materialTextures[NonUniformResourceIndex(obj.textureIndices.x)].Sample(materialSampler, baseUv).rgb;
+        texAlbedo = SampleMaterialTex(obj.textureIndices.x, baseUv).rgb;
     }
 
     s.albedo = baseTint * texAlbedo;
     s.emissive = max(obj.materialExtra.x, 0.0);
     s.N = ComputePerturbedWorldNormal(s.Ngeom, input.worldTangent, input.uv, obj, s.slopeMask, s.dist, uvWarp);
 
-    float3 orm = materialTextures[NonUniformResourceIndex(obj.textureIndices.z)].Sample(materialSampler, baseUv).rgb;
+    float3 orm = SampleMaterialTex(obj.textureIndices.z, baseUv).rgb;
     float matAo = saturate(obj.pbrParams.z * orm.r);
     s.roughness = clamp(obj.pbrParams.y * orm.g, 0.045, 1.0);
     s.metallic = saturate(obj.pbrParams.x * orm.b);

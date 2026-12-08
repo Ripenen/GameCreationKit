@@ -1,6 +1,6 @@
 # Справочник файлов и API Engine (`src/engine/`)
 
-Подробная документация всех **105 C++-файлов** (`*.hpp` и `*.cpp`) модуля `Engine.dll` в каталоге `src/engine/`, сгруппированная по слоям архитектуры. Для каждого заголовочного файла приведены назначение, пространство имён, ключевые типы и точные сигнатуры функций/методов; для каждого `.cpp`-файла — реализуемые сущности, важные детали реализации и ключевые внутренние функции.
+Подробная документация всех **106 C++-файлов** (`*.hpp` и `*.cpp`) модуля `Engine.dll` в каталоге `src/engine/`, сгруппированная по слоям архитектуры. Для каждого заголовочного файла приведены назначение, пространство имён, ключевые типы и точные сигнатуры функций/методов; для каждого `.cpp`-файла — реализуемые сущности, важные детали реализации и ключевые внутренние функции.
 
 *(HLSL-шейдеры в `src/engine/shaders/` и файлы конфигурации сборки `CMakeLists.txt` в данный справочник не включены; их обзор см. в [NAVIGATION.md](../NAVIGATION.md).)*
 
@@ -11,7 +11,7 @@
 | [Корневые файлы и точка входа](api_entry.md) | `src/engine/` | 3 | `Export.hpp`, `GameApi.hpp`, `EngineRunner.cpp` — граница `Engine.dll`, `IGame`, `RunEngine`. |
 | [Слой Core](core.md) | `src/engine/core/` | 18 | Бинарные форматы ассетов (`AssetFormat`), `.gpack` VFS (`AssetPack`, `AssetPath`), `ExtensionSet`, `InputState`, `JobSystem`, `Math3D`, `PerfMonitor`, `RangeAllocator`, хендлы, трансформации. |
 | [Слои Platform и Low](platform_low.md) | `src/engine/platform/`, `src/engine/low/` | 5 | `Window`, `Win32Window`, `NriUnique`, `GpuContext` (NRI D3D12, swapchain, deferred release, BCn/буферный upload, GPU timestamps, MCP capture). |
-| [Слой Mid](mid.md) | `src/engine/mid/` | 59 | Flecs ECS (`mid/ecs/*`), асинхронный загрузчик (`AsyncLoader`), анимации (`ozz_animation`), аудио (`miniaudio` + `MiniaudioImpl`), разделённая физика (`Jolt`: ядро, персонаж, транспорт, рэгдолл), навигация (`Recast/Detour`), террейн, персонаж, загрузчики `.gmdl`/`.gtex`/шрифтов, частицы, интерфейс `IHdrRenderPass3D`, 2D-спрайты/текст/UI, `SceneRenderer3D`, `McpServer`. |
+| [Слой Mid](mid.md) | `src/engine/mid/` | 60 | Flecs ECS (`mid/ecs/*`), асинхронный загрузчик (`AsyncLoader`), анимации (`ozz_animation`), аудио (`miniaudio` + `MiniaudioImpl`), разделённая физика (`Jolt`: ядро, персонаж, транспорт, рэгдолл), навигация (`Recast/Detour`), террейн, персонаж, загрузчики `.gmdl`/`.gtex`/шрифтов, частицы, интерфейсы `IHdrRenderPass3D`/`IPresentPass3D`, 2D-спрайты/текст/UI, `SceneRenderer3D`, `McpServer`. |
 | [Подсистемы 3D-рендерера](renderer3d.md) | `src/engine/mid/renderer3d/` | 20 | Внутренние проходы и хранилища `SceneRenderer3D`: ring-буферы, IBL, `ResourceStore3D`, тени и `ShadowSystem3D`, Temporal Shadow, compute-скиннинг, SSAO/Bloom/SMAA/FXAA, частицы. |
 
 ## Правила поддержания актуальности

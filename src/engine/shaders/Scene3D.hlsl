@@ -153,8 +153,8 @@ float4 SkyboxPixelMain(SkyboxVertexOutput input) : SV_Target0 {
 float4 WireframeVertexMain(VertexInput input) : SV_Position {
     uint idx = instanceIndices[baseInstance + input.instanceId];
     ObjectData obj = objects[idx];
-    float4 worldPos = mul(obj.world, float4(input.position, 1.0));
-    float4 clipPos = mul(viewProj, worldPos);
+    precise float4 worldPos = ComputeInvariantWorldPos(obj.world, input.position);
+    float4 clipPos = ComputeInvariantClipPos(worldPos);
     clipPos.z = max(0.0, clipPos.z - 0.0015 * max(clipPos.w - clipPos.z, 0.0));
     return clipPos;
 }

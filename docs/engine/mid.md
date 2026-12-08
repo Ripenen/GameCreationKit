@@ -789,12 +789,22 @@
 
 ---
 
+## `src/engine/mid/PresentPass3D.hpp`
+
+**Назначение:** Расширяемый интерфейс игровых проходов презентации / полноэкранной постобработки, заменяющих стандартный swapchain-композит `SceneRenderer3D` (`SetPresentPass`).  
+**Пространство имён:** `gck`  
+**Ключевые типы / макросы:**
+- `PresentPassContext` — контекст вывода (`frameSlot`, `offscreenSize`, `colorFormat`, `ldrSrv`, `ldrTexture`).
+- `IPresentPass3D` — абстрактный интерфейс с методом `virtual void DrawPresent(nri::CommandBuffer& commands, const PresentPassContext& ctx) = 0`.
+
+---
+
 ## `src/engine/mid/SceneRenderer3D.hpp`
 
 **Назначение:** Фасад 3D-рендерера сцены: управление ресурсами (`MeshHandle`/`TextureHandle`), качеством MSAA/теней/LOD, атмосферой, SSAO и оркестрация всех offscreen-проходов (включая единый общий пул дескрипторов и отложенное освобождение) и финальной композиции в swapchain.  
 **Пространство имён:** `gck`  
 **Ключевые типы / макросы:**
-- `TextureCreateRequest3D` (`detail3d::TextureCreateRequest`), `MeshUploadRequest3D` (`detail3d::MeshUploadRequest`), `ViewmodelRenderSettings`, `RenderStats3D`.
+- `TextureCreateRequest3D` (`detail3d::TextureCreateRequest`), `MeshUploadRequest3D` (`detail3d::MeshUploadRequest`), `ViewmodelRenderSettings`, `TextureFilter3D` (`Linear = 0`, `Nearest = 1`), `RenderStats3D`.
 - `#ifndef NDEBUG` `DebugViewMode` (`Final`, `ShadowMask`, `Ssao`, `Normals`, `Depth`).
 - `SceneRenderer3D` (константы: `ShadowMapSize`, `CascadeCount`, `ShadowMapCount`, `MsaaSamples`, `HdrFormat`, `BloomMipCount`, `MaxMaterialTextures`, `MaxLocalLights`).
 
@@ -810,10 +820,13 @@
 - `void SetSsao(...)` / `Ssao()`, `SetPostProcess(...)` / `PostProcess()`, `SetLodBias(...)` / `LodBias()`, `LastFrameStats()` — inline-геттеры и сеттеры параметров проходов и статистики.
 - `GCK_ENGINE_API void SetMsaaMode(MsaaMode mode)` / `GetMsaaMode()` / `ActiveMsaaSamples()` / `MaxSupportedMsaaMode()` / `Gpu()` — смена уровня MSAA с пересозданием MSAA PSO и таргетов, доступ к числу сэмплов и `GpuContext`.
 - `GCK_ENGINE_API void AddHdrPass(IHdrRenderPass3D* pass)` / `RemoveHdrPass(IHdrRenderPass3D* pass) noexcept` — регистрация и удаление пользовательских игровых проходов, исполняемых в MSAA HDR-проходе.
+- `void SetPresentPass(IPresentPass3D* pass) noexcept` / `IPresentPass3D* PresentPass() const noexcept` — подключение пользовательского прохода презентации / полноэкранной постобработки, получающего offscreen LDR-текстуру вместо стандартного композита.
+- `void SetVertexSnapGrid(float gridX, float gridY) noexcept` / `float VertexSnapGridX() const noexcept` / `float VertexSnapGridY() const noexcept` — опциональная сетка квантования вершин в NDC (`0` = отключено).
+- `void SetTextureFilter(TextureFilter3D filter) noexcept` / `TextureFilter3D TextureFilter() const noexcept` — выбор фильтрации текстур материалов (`Linear` или `Nearest`).
 - `GCK_ENGINE_API void SetShadowQuality(ShadowQuality quality)` / `GetShadowQuality()` — смена разрешения каскадов CSM и Far Shadow Map.
 - `#ifndef NDEBUG`: `SetDebugWireframe(bool)`, `DebugWireframe()`, `SetDebugView(DebugViewMode)`, `DebugView()` — отладочный каркас и режимы визуализации буферов.
-- `GCK_ENGINE_API void RenderOffscreenPasses(...)` — выполняет compute-скиннинг, inline IBL-перепекание, CSM + Far Shadow Map, MSAA Depth Pre-pass, SSAO, Temporal Shadow Filtering, HDR PBR + Skybox + `IHdrRenderPass3D` (`DrawHdr`) + частицы, проход viewmodel (включая `DrawViewmodelHdr` и независимую отрисовку viewmodel-частиц с `fogMaxOpacity = 0`) и Resolve + Bloom + AA pre-passes.
-- `GCK_ENGINE_API void Draw(nri::CommandBuffer& commands, nri::Format colorFormat)` — выводит итоговую композицию пост-обработки в swapchain.
+- `GCK_ENGINE_API void RenderOffscreenPasses(...)` — выполняет compute-скиннинг, inline IBL-перепекание, CSM + Far Shadow Map, MSAA Depth Pre-pass, SSAO, Temporal Shadow Filtering, HDR PBR + Skybox + `IHdrRenderPass3D` (`DrawHdr`) + частицы, проход viewmodel (включая `DrawViewmodelHdr` и независимую отрисовку viewmodel-частиц с `fogMaxOpacity = 0`) и Resolve + Bloom + AA pre-passes (с обязательной записью LDR при активном `presentPass_`).
+- `GCK_ENGINE_API void Draw(nri::CommandBuffer& commands, nri::Format colorFormat)` — вызывает пользовательский `IPresentPass3D::DrawPresent` (если установлен) либо выводит итоговую композицию пост-обработки в swapchain.
 
 ---
 

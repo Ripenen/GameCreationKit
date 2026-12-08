@@ -46,14 +46,14 @@ struct alignas(16) GpuSceneConstants {
     Vec4 skyHorizonAndInvW;               // rgb=linear skyHorizon, w=1/viewportWidth
     Vec4 groundHorizonAndInvH;            // rgb=linear groundHorizon, w=1/viewportHeight
     Vec4 featureFlags;                    // x=ssaoEnabled (1 or 0), y=sunDiscCosInner, z=cloudCoverage, w=cloudScale
-    Vec4 cascadeTexelSizes;               // xyz=world texel size for cascades 0..2, w=reserved
+    Vec4 cascadeTexelSizes;               // xyz=world texel size for cascades 0..2, w=nearestTextureFilter (0/1)
     Vec4 cascadeInvSizes;                 // xyz=1/size for cascades 0..2, w=cascade0ZSpan (world meters for PCSS)
     Vec4 farShadowParams;                 // x=farTexelWorld, y=1/farSize, z=farMaxDistance, w=farEnabled (1 or 0)
     Vec4 cloudColorAndPad;       // rgb=linear cloudColor, w=debugViewMode (0=Final, 1=Shadow, 2=SSAO, 3=Normals, 4=Depth)
-    Vec4 cloudShadowColorAndPad; // rgb=linear cloudShadowColor, w=0
+    Vec4 cloudShadowColorAndPad; // rgb=linear cloudShadowColor, w=vertexSnapGridX (0 = disabled)
     Vec4 fogColorAndWeight;      // rgb=linear fogColor, w=fogColorWeight
     Vec4 fogRangeAndHeight;      // x=fogEnd, y=fogMaxOpacity, z=fogHeightBase, w=fogHeightFalloff
-    Vec4 fogExtraParams;         // x=fogHeightDensity, y=fogSunScatter, z=fogHorizonHeight, w=0
+    Vec4 fogExtraParams;         // x=fogHeightDensity, y=fogSunScatter, z=fogHorizonHeight, w=vertexSnapGridY (0 = disabled)
 };
 
 static_assert(sizeof(GpuSceneConstants) == 720, "GpuSceneConstants layout must match HLSL SceneConstants");

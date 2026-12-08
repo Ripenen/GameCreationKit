@@ -134,9 +134,9 @@
 - `void EnsureDepthInShaderRead(nri::CommandBuffer& commands)` — гарантирует перевод буфера глубины в `SHADER_RESOURCE` (если SSAO был пропущен).
 - `void TransitionForHdrPass(nri::CommandBuffer& commands)` — переводит глубину в чтение/тест и `hdrMsaaTexture_` в `COLOR_ATTACHMENT_WRITE`.
 - `void TransitionForViewmodelPrepass(nri::CommandBuffer& commands)` / `TransitionForViewmodelHdr(nri::CommandBuffer& commands, bool depthPrepassRan = true)` — барьеры глубины/цвета между основным проходом и отдельным viewmodel-проходом.
-- `void ExecuteResolveAndBloom(nri::CommandBuffer& commands, std::uint32_t frameSlot, const PostProcessSettings& postProcess)` — при необходимости выполняет Karis-resolve и 5-уровневую пирамиду Bloom (пакетные барьеры); для `PostAaMode::Off` пропускает промежуточный проход в `ldrTexture_`, а при активном FXAA/SMAA композитит в `ldrTexture_` (и при `PostAaMode::Smaa` вызывает `SmaaPass::ExecuteOffscreen`).
+- `void ExecuteResolveAndBloom(nri::CommandBuffer& commands, std::uint32_t frameSlot, const PostProcessSettings& postProcess, bool forceLdrOutput = false)` — при необходимости выполняет Karis-resolve и 5-уровневую пирамиду Bloom (пакетные барьеры); для `PostAaMode::Off` без `forceLdrOutput` пропускает промежуточный проход в `ldrTexture_`, а при активном FXAA/SMAA или `forceLdrOutput == true` композитит в `ldrTexture_` (и при `PostAaMode::Smaa` вызывает `SmaaPass::ExecuteOffscreen`).
 - `void DrawComposite(nri::CommandBuffer& commands, std::uint32_t frameSlot, nri::Format colorFormat)` — выводит финал в swapchain напрямую (для `PostAaMode::Off`) либо через `FXAA`/`SMAA`.
-- `nri::Descriptor* HdrMsaaRtv() const noexcept`, `HdrDepthMsaaDsv()`, `HdrDepthMsaaSrv()`, `SsaoSrv()` — дескрипторы ключевых таргетов для `SceneRenderer3D` и `TemporalShadowPass`.
+- `nri::Descriptor* HdrMsaaRtv() const noexcept`, `HdrDepthMsaaDsv()`, `HdrDepthMsaaSrv()`, `SsaoSrv()`, `LdrSrv()`, `nri::Texture* LdrTexture() const noexcept`, `WindowSize OffscreenSize() const noexcept` — дескрипторы, текстуры и размеры ключевых таргетов для `SceneRenderer3D`, `TemporalShadowPass` и `IPresentPass3D`.
 
 ---
 

@@ -128,7 +128,7 @@ void SceneRenderer3D::Initialize() {
     const nri::RootConstantDesc mainRootConst{
         0, sizeof(DrawRootConstants), nri::StageBits::VERTEX_SHADER | nri::StageBits::FRAGMENT_SHADER};
 
-    nri::RootSamplerDesc mainSamplers[3]{};
+    nri::RootSamplerDesc mainSamplers[4]{};
     mainSamplers[0].registerIndex = 0;
     mainSamplers[0].shaderStages = nri::StageBits::FRAGMENT_SHADER;
     mainSamplers[0].desc.filters = {nri::Filter::LINEAR, nri::Filter::LINEAR, nri::Filter::NEAREST};
@@ -162,12 +162,22 @@ void SceneRenderer3D::Initialize() {
     };
     mainSamplers[2].desc.mipMax = 32.0f;
 
+    mainSamplers[3].registerIndex = 3;
+    mainSamplers[3].shaderStages = nri::StageBits::FRAGMENT_SHADER;
+    mainSamplers[3].desc.filters = {nri::Filter::NEAREST, nri::Filter::NEAREST, nri::Filter::NEAREST};
+    mainSamplers[3].desc.addressModes = {
+        nri::AddressMode::REPEAT,
+        nri::AddressMode::REPEAT,
+        nri::AddressMode::REPEAT,
+    };
+    mainSamplers[3].desc.mipMax = 32.0f;
+
     const nri::PipelineLayoutDesc mainLayoutDesc{
         .rootRegisterSpace = 1,
         .rootConstants = &mainRootConst,
         .rootConstantNum = 1,
         .rootSamplers = mainSamplers,
-        .rootSamplerNum = 3,
+        .rootSamplerNum = 4,
         .descriptorSets = mainSetsDesc,
         .descriptorSetNum = 2,
         .shaderStages = nri::StageBits::VERTEX_SHADER | nri::StageBits::FRAGMENT_SHADER,
@@ -1033,6 +1043,7 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
                 1.0f,
             };
         }
+        sceneData.cascadeTexelSizes.w = (textureFilter_ == TextureFilter3D::Nearest) ? 1.0f : 0.0f;
         sceneData.cameraPosAndLightCount = {
             camera.position.x, camera.position.y, camera.position.z, static_cast<float>(lightCount)};
         sceneData.lightDirAndPower = {
@@ -1063,7 +1074,8 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
         constexpr float debugViewFloat = 0.0f;
 #endif
         sceneData.cloudColorAndPad = {linCloudCol.x, linCloudCol.y, linCloudCol.z, debugViewFloat};
-        sceneData.cloudShadowColorAndPad = {linCloudShadowCol.x, linCloudShadowCol.y, linCloudShadowCol.z, 0.0f};
+        sceneData.cloudShadowColorAndPad = {linCloudShadowCol.x, linCloudShadowCol.y, linCloudShadowCol.z,
+            vertexSnapGridX_};
         sceneData.fogColorAndWeight = {linFogCol.x, linFogCol.y, linFogCol.z, atmosphere_.fogColorWeight};
         sceneData.fogRangeAndHeight = {
             atmosphere_.fogEnd,
@@ -1075,7 +1087,7 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
             atmosphere_.fogHeightDensity,
             atmosphere_.fogSunScatter,
             atmosphere_.fogHorizonHeight,
-            0.0f,
+            vertexSnapGridY_,
         };
 
         sceneConstants_.Write(preparedFrameSlot_, sceneData, 0);
@@ -1441,12 +1453,23 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
     // =========================================================================
     // Pass 5, 6, 7: Optional Karis Resolve + Bloom + ToneMap
     // =========================================================================
-    postProcessPass_->ExecuteResolveAndBloom(commands, preparedFrameSlot_, postProcess_);
+    postProcessPass_->ExecuteResolveAndBloom(commands, preparedFrameSlot_, postProcess_, presentPass_ != nullptr);
     frameRendered_ = true;
 }
 
 void SceneRenderer3D::Draw(nri::CommandBuffer& commands, nri::Format colorFormat) {
     if (!frameRendered_) {
+        return;
+    }
+    if (presentPass_) {
+        const PresentPassContext presentCtx{
+            .frameSlot = preparedFrameSlot_,
+            .offscreenSize = postProcessPass_->OffscreenSize(),
+            .colorFormat = colorFormat,
+            .ldrSrv = postProcessPass_->LdrSrv(),
+            .ldrTexture = postProcessPass_->LdrTexture(),
+        };
+        presentPass_->DrawPresent(commands, presentCtx);
         return;
     }
     gpu_.Core().CmdSetDescriptorPool(commands, *pool_);
