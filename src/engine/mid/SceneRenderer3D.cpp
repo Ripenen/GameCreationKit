@@ -731,7 +731,7 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
                 if (activeLocalShadowSlices + neededSlices <= MaxLocalShadowSlices) {
                     const std::uint32_t baseSlice = activeLocalShadowSlices;
                     shadowBaseSlice = static_cast<float>(baseSlice);
-                    const float nearZ = std::clamp(l.range * 0.01f, 0.08f, 0.16f);
+                    const float nearZ = std::clamp(l.range * 0.005f, 0.04f, 0.10f);
                     const float farZ = std::max(l.range, nearZ + 0.5f);
                     if (l.type == LightType::Spot) {
                         const float spotFov = std::clamp(outerRad * 2.05f, 0.20f, 2.85f);
