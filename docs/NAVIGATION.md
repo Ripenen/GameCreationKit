@@ -5,7 +5,7 @@
 ## Корневая структура
 
 - [`CMakeLists.txt`](../CMakeLists.txt) — корень сборки CMake (Windows, C++20, опция `GCK_ENABLE_MCP`).
-- [`deps/`](../deps/CMakeLists.txt) — внешние библиотеки: `NRI`, `JoltPhysics`, `meshoptimizer`, `ozz-animation`, `recastnavigation`, `flecs`, `miniaudio`, `bc7enc_rdo`, `stb`, `cgltf`, `tinyobjloader`, `ufbx`, `earcut`, `smaa`, `nlohmann_json` (только в Debug при `GCK_ENABLE_MCP=ON`).
+- [`deps/`](../deps/CMakeLists.txt) — внешние библиотеки ([реестр версий](../deps/VERSIONS.md)): `NRI`, `JoltPhysics`, `meshoptimizer`, `ozz-animation`, `recastnavigation`, `flecs`, `miniaudio`, `bc7enc_rdo`, `stb`, `cgltf`, `tinyobjloader`, `ufbx`, `earcut`, `smaa`, `nlohmann_json` (только в Debug при `GCK_ENABLE_MCP=ON`).
 - [`src/engine/`](engine/README.md) — исходный код `Engine.dll` (**108 C++-файлов**, см. [справочник API](engine/README.md)).
 - [`src/engine/shaders/`](../src/engine/shaders/CMakeLists.txt) — HLSL-шейдеры Shader Model 6.0, компилируемые `dxc` на этапе сборки в C++-заголовки.
 - [`src/tools/cooker/`](../src/tools/cooker/CMakeLists.txt) — консольный инструмент `GckCooker.exe` для приготовления ассетов в `.gtex`/`.gmdl`/`.gskel`/`.ganim` и упаковки в `.gpack`.
