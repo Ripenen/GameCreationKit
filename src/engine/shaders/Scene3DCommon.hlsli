@@ -470,7 +470,10 @@ SurfaceData EvaluateSurface(VertexOutput input, ObjectData obj) {
     float matAo = saturate(obj.pbrParams.z * orm.r);
     s.roughness = clamp(obj.pbrParams.y * orm.g, 0.045, 1.0);
     s.metallic = saturate(obj.pbrParams.x * orm.b);
-    s.F0 = lerp(float3(0.04, 0.04, 0.04), s.albedo, s.metallic);
+    // Suppress plastic dielectric specular sheen on ultra-rough matte porous surfaces (raw wood, cloth, stone).
+    float matteDielectricDamp = 1.0 - smoothstep(0.84, 1.0, s.roughness) * 0.88;
+    float dielectricF0 = 0.04 * matteDielectricDamp;
+    s.F0 = lerp(float3(dielectricF0, dielectricF0, dielectricF0), s.albedo, s.metallic);
 
     float geomNdotL = max(dot(s.Ngeom, s.L), 0.0);
     if (obj.shadowParams.x < 0.5) {

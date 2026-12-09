@@ -37,7 +37,7 @@ float3 EvaluatePbrDirect(float3 N, float3 V, float3 L, float3 albedo, float meta
 
     float D = DistributionGGX(NdotH, roughness);
     float G = GeometrySmith(NdotV, NdotL, roughness);
-    float3 F = FresnelSchlick(HdotV, F0);
+    float3 F = FresnelSchlickRoughness(HdotV, F0, roughness);
 
     float3 specular = (D * G * F) / max(4.0 * NdotV * NdotL, 0.0001);
     float3 kD = (1.0 - F) * (1.0 - metallic);
