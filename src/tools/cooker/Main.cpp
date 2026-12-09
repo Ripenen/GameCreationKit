@@ -1,4 +1,5 @@
 #include "CookCache.hpp"
+#include "BlenderExporter.hpp"
 #include "CookerCommon.hpp"
 #include "ModelCooker.hpp"
 #include "ModelImporters.hpp"
@@ -30,6 +31,7 @@ struct CliOptions {
     std::filesystem::path outDir;
     std::vector<std::filesystem::path> packPaths;
     std::filesystem::path cachePath;
+    std::filesystem::path blenderExe;
     std::uint32_t jobs = 0;
     bool force = false;
     bool interactiveZeroArg = false;
@@ -39,7 +41,7 @@ void PrintUsage() {
     std::cerr
         << "Usage: GckCooker [--config <cooker.cfg>]\n"
         << "                 [--src <source_assets_dir> --out <cooked_out_dir>]\n"
-        << "                 [--pack <out.gpack> ...] [--cache <cache_file>] [--jobs <N>] [--force]\n"
+        << "                 [--pack <out.gpack> ...] [--cache <cache_file>] [--blender <blender.exe>] [--jobs <N>] [--force]\n"
         << "       (With no arguments, automatically loads cooker.cfg next to GckCooker.exe.)\n";
 }
 
@@ -117,6 +119,8 @@ bool LoadConfigFile(const std::filesystem::path& cfgPath, CliOptions& opts) {
             opts.cachePath = resolvePath(val);
         } else if (key == "pack") {
             opts.packPaths.push_back(resolvePath(val));
+        } else if (key == "blender" && opts.blenderExe.empty()) {
+            opts.blenderExe = resolvePath(val);
         } else if (key == "jobs" && opts.jobs == 0) {
             const long n = std::strtol(std::string(val).c_str(), nullptr, 10);
             if (n > 0 && n <= 256) {
@@ -166,6 +170,10 @@ bool ParseCli(int argc, char** argv, CliOptions& opts) {
             const char* v = nextValue(arg);
             if (!v) return false;
             opts.cachePath = std::filesystem::path(Utf8ToWide(v));
+        } else if (arg == "--blender") {
+            const char* v = nextValue(arg);
+            if (!v) return false;
+            opts.blenderExe = std::filesystem::path(Utf8ToWide(v));
         } else if (arg == "--jobs" || arg == "-j") {
             const char* v = nextValue(arg);
             if (!v) return false;
@@ -235,12 +243,13 @@ bool IsTextureExt(const std::filesystem::path& p) {
 
 bool IsModelExt(const std::filesystem::path& p) {
     return HasExtensionCI(p, ".glb") || HasExtensionCI(p, ".gltf") ||
-           HasExtensionCI(p, ".fbx") || HasExtensionCI(p, ".obj");
+           HasExtensionCI(p, ".fbx") || HasExtensionCI(p, ".obj") ||
+           HasExtensionCI(p, ".blend");
 }
 
 bool IsIgnoredAuxiliaryFile(const std::filesystem::path& p, const std::unordered_set<std::string>& gltfDirsLower) {
     if (HasExtensionCI(p, ".import") || HasExtensionCI(p, ".mtl") ||
-        HasExtensionCI(p, ".blend") || HasExtensionCI(p, ".blend1") || HasExtensionCI(p, ".blend2")) {
+        HasExtensionCI(p, ".blend1") || HasExtensionCI(p, ".blend2")) {
         return true;
     }
     if (HasExtensionCI(p, ".bin")) {
@@ -320,6 +329,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     opts.outDir = std::filesystem::weakly_canonical(opts.outDir, ec);
+    SetConfiguredBlenderExecutable(opts.blenderExe);
 
     // Initialize BC7 / BC1-BC5 lookup tables ONCE before spawning worker threads.
     InitTextureEncoders();
@@ -332,6 +342,7 @@ int main(int argc, char** argv) {
     // 1. Discover all source files under --src
     std::vector<std::filesystem::path> allFiles;
     std::unordered_set<std::string> gltfDirsLower;
+    std::unordered_set<std::string> blendCookedOutputsLower;
     for (const auto& entry : std::filesystem::recursive_directory_iterator(opts.srcDir)) {
         if (!entry.is_regular_file()) {
             continue;
@@ -339,6 +350,12 @@ int main(int argc, char** argv) {
         const std::filesystem::path p = entry.path().lexically_normal();
         if (HasExtensionCI(p, ".gltf")) {
             gltfDirsLower.insert(ToLowerAscii(WideToUtf8(p.parent_path().lexically_normal().wstring())));
+        } else if (HasExtensionCI(p, ".blend")) {
+            const std::filesystem::path rel = p.lexically_relative(opts.srcDir);
+            const std::string logical = CleanAssetPath(WideToUtf8(rel.wstring()));
+            if (!logical.empty()) {
+                blendCookedOutputsLower.insert(NormalizeAssetPath(MapSourceToCookedPath(logical)));
+            }
         }
         allFiles.push_back(p);
     }
@@ -373,6 +390,11 @@ int main(int argc, char** argv) {
                 (task.importCfg.GetString("targetskeleton").has_value() || IsFbxAnimationOnlyFile(filePath))) {
                 task.kind = AssetKind::StandaloneAnimation;
                 phase2AnimTasks.push_back(std::move(task));
+            } else if (!HasExtensionCI(filePath, ".blend") &&
+                       blendCookedOutputsLower.find(NormalizeAssetPath(MapSourceToCookedPath(logical))) !=
+                           blendCookedOutputsLower.end()) {
+                // .blend takes priority over sibling .glb/.gltf/.fbx/.obj with the same cooked .gmdl path.
+                continue;
             } else {
                 task.kind = AssetKind::Model;
                 phase1Tasks.push_back(std::move(task));

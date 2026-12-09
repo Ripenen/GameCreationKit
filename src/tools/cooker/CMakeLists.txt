@@ -5,6 +5,7 @@ add_executable(GckCooker
     TextureCooker.cpp
     MeshCooking.cpp
     AnimationCooking.cpp
+    BlenderExporter.cpp
     ModelImporters.cpp
     ModelCooker.cpp
 )

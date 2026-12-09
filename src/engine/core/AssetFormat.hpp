@@ -257,7 +257,8 @@ inline std::string MapSourceToCookedPath(std::string_view logicalPath) {
     } else if (detail::AsciiEqualsIgnoreCase(ext, ".glb") ||
                detail::AsciiEqualsIgnoreCase(ext, ".gltf") ||
                detail::AsciiEqualsIgnoreCase(ext, ".fbx") ||
-               detail::AsciiEqualsIgnoreCase(ext, ".obj")) {
+               detail::AsciiEqualsIgnoreCase(ext, ".obj") ||
+               detail::AsciiEqualsIgnoreCase(ext, ".blend")) {
         cleaned.replace(dotPos, ext.size(), ".gmdl");
     }
     return cleaned;

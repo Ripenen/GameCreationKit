@@ -1,4 +1,5 @@
 #include "ModelImporters.hpp"
+#include "BlenderExporter.hpp"
 
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
@@ -16,6 +17,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -2175,12 +2178,46 @@ ImportedModel ImportFbxModel(const std::filesystem::path& modelPath, const std::
     return model;
 }
 
+ImportedModel ImportBlendModel(
+    const std::filesystem::path& blendPath,
+    const std::filesystem::path& srcRoot,
+    const ModelImportOptions& options) {
+    static std::atomic<std::uint64_t> blendImportSeq{0};
+    const std::uint64_t seq = blendImportSeq.fetch_add(1, std::memory_order_relaxed);
+    const auto stamp = static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+
+    struct TempDirGuard {
+        std::filesystem::path dir;
+        ~TempDirGuard() {
+            if (!dir.empty()) {
+                std::error_code ec;
+                std::filesystem::remove_all(dir, ec);
+            }
+        }
+    } tempGuard{std::filesystem::temp_directory_path() /
+                 (L"gck_blend_" + std::to_wstring(stamp) + L"_" + std::to_wstring(seq))};
+
+    std::error_code ec;
+    std::filesystem::create_directories(tempGuard.dir, ec);
+    const std::filesystem::path tempGlb = tempGuard.dir / (blendPath.stem().wstring() + L".glb");
+
+    std::vector<std::filesystem::path> extDeps;
+    ExportBlendFileToGlb(blendPath, tempGlb, extDeps);
+
+    ImportedModel model = ImportGltfModel(tempGlb, srcRoot, options);
+    model.dependencyFiles.insert(model.dependencyFiles.end(), extDeps.begin(), extDeps.end());
+    return model;
+}
+
 } // namespace
 
 ImportedModel ImportModelFromFile(
     const std::filesystem::path& modelPath,
     const std::filesystem::path& srcRoot,
     const ModelImportOptions& options) {
+    if (HasExtensionCI(modelPath, ".blend")) {
+        return ImportBlendModel(modelPath, srcRoot, options);
+    }
     if (HasExtensionCI(modelPath, ".obj")) {
         return ImportObjModel(modelPath, srcRoot, options);
     }
