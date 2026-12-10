@@ -26,12 +26,14 @@ inline constexpr std::uint32_t kGmdlFormatVersion = 1;
 inline constexpr std::uint32_t kGskelFormatVersion = 1;
 inline constexpr std::uint32_t kGanimFormatVersion = 1;
 inline constexpr std::uint32_t kGpackFormatVersion = 1;
+inline constexpr std::uint32_t kGcfgFormatVersion = 1;
 
 inline constexpr char kGtexMagic[4] = {'G', 'T', 'E', 'X'};
 inline constexpr char kGmdlMagic[4] = {'G', 'M', 'D', 'L'};
 inline constexpr char kGskelMagic[4] = {'G', 'S', 'K', 'L'};
 inline constexpr char kGanimMagic[4] = {'G', 'A', 'N', 'M'};
 inline constexpr char kGpackMagic[4] = {'G', 'P', 'C', 'K'};
+inline constexpr char kGcfgMagic[4] = {'G', 'C', 'F', 'G'};
 
 inline constexpr std::uint32_t kAssetInvalidOffset = 0xFFFFFFFFu;
 inline constexpr std::uint32_t kAssetInvalidIndex = 0xFFFFFFFFu;
@@ -260,6 +262,14 @@ inline std::string MapSourceToCookedPath(std::string_view logicalPath) {
                detail::AsciiEqualsIgnoreCase(ext, ".obj") ||
                detail::AsciiEqualsIgnoreCase(ext, ".blend")) {
         cleaned.replace(dotPos, ext.size(), ".gmdl");
+    } else if (detail::AsciiEqualsIgnoreCase(ext, ".json")) {
+        // Keep animation IK sidecar files (*.ik.json) untouched; cook regular config .json files to .gcfg.
+        const bool isIkSidecar =
+            cleaned.size() >= 8 &&
+            detail::AsciiEqualsIgnoreCase(std::string_view(cleaned).substr(cleaned.size() - 8), ".ik.json");
+        if (!isIkSidecar) {
+            cleaned.replace(dotPos, ext.size(), ".gcfg");
+        }
     }
     return cleaned;
 }
@@ -697,5 +707,53 @@ struct GpackEntry {
 
 static_assert(sizeof(GpackEntry) == 40, "GpackEntry must be 40 bytes");
 static_assert(std::is_trivially_copyable_v<GpackEntry>);
+
+// ============================================================================
+// .gcfg (Cooked Binary Typed Key-Value Config Asset)
+// ============================================================================
+// Binary layout:
+//   GcfgHeader
+//   GcfgEntry[entryCount]         at entriesOffset (sorted ascending by keyHash)
+//   char[stringTableSize]         at stringTableOffset (null-terminated UTF-8 keys & string values)
+
+enum class GcfgValueType : std::uint8_t {
+    Invalid = 0,
+    Bool = 1,
+    Int64 = 2,
+    Float = 3,
+    Vec2 = 4,
+    Vec3 = 5,
+    Vec4 = 6,
+    String = 7,
+};
+
+struct GcfgHeader {
+    AssetHeader common;
+    std::uint32_t entryCount = 0;
+    std::uint32_t reserved = 0;
+    std::uint64_t entriesOffset = 0;
+    std::uint64_t stringTableOffset = 0;
+    std::uint64_t stringTableSize = 0;
+};
+
+static_assert(sizeof(GcfgHeader) == 48, "GcfgHeader must be 48 bytes");
+static_assert(std::is_trivially_copyable_v<GcfgHeader>);
+
+struct GcfgEntry {
+    std::uint64_t keyHash = 0;       // FNV-1a 64-bit hash over lowercase dot-separated key
+    std::uint32_t keyOffset = kAssetInvalidOffset; // Offset into string table
+    std::uint8_t valueType = 0;      // GcfgValueType
+    std::uint8_t reserved[3]{};
+    // Inline 16-byte value payload:
+    //   Bool:   uint64_t (0/1) in bytes [0..7]
+    //   Int64:  int64_t        in bytes [0..7]
+    //   Float:  float          in bytes [0..3]
+    //   Vec2..4: float[2..4]   in bytes [0..15]
+    //   String: uint32_t strOffset in [0..3], uint32_t strLength in [4..7]
+    std::uint8_t payload[16]{};
+};
+
+static_assert(sizeof(GcfgEntry) == 32, "GcfgEntry must be 32 bytes");
+static_assert(std::is_trivially_copyable_v<GcfgEntry>);
 
 } // namespace gck
