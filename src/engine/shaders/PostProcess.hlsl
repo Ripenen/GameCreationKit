@@ -236,6 +236,18 @@ float3 ApplyWhiteBalance(float3 linRgb, float temperature, float tint) {
     return max(mul(kLmsToLin, lms), 0.0);
 }
 
+uint HashPcg3(uint3 v) {
+    v = v * 1664525u + 1013904223u;
+    v.x += v.y * v.z;
+    v.y += v.z * v.x;
+    v.z += v.x * v.y;
+    v ^= v >> 16u;
+    v.x += v.y * v.z;
+    v.y += v.z * v.x;
+    v.z += v.x * v.y;
+    return v.x ^ v.y ^ v.z;
+}
+
 float4 CompositePixelMain(FullscreenVertexOutput input) : SV_Target0 {
     float caStrength = wbAndFxParams.z;
     float2 caOffset = (input.uv - 0.5) * (caStrength * 0.010);
@@ -314,8 +326,9 @@ float4 CompositePixelMain(FullscreenVertexOutput input) : SV_Target0 {
     // Animated luminance-weighted film grain (24fps cadence).
     float grainIntensity = wbAndFxParams.w;
     if (grainIntensity > 0.0005) {
-        float2 grainCell = floor(input.position.xy);
-        float h = frac(sin(dot(grainCell + colorAdjParams.w * 17.3, float2(12.9898, 78.233))) * 43758.5453);
+        uint2 grainCoord = uint2(max(input.position.xy, 0.0));
+        uint frameSeed = uint(max(colorAdjParams.w, 0.0));
+        float h = float(HashPcg3(uint3(grainCoord, frameSeed)) & 0x00FFFFFFu) * (1.0 / 16777216.0);
         float grain = h * 2.0 - 1.0;
         float grainLuma = Luminance(srgb);
         float response = 1.0 - smoothstep(0.30, 0.95, grainLuma) * filmParams.x;
