@@ -5,6 +5,8 @@ add_library(Engine SHARED
     "${PROJECT_SOURCE_DIR}/deps/flecs/flecs.c"
     core/AssetPack.cpp
     core/AssetPath.cpp
+    core/ConfigAsset.cpp
+    core/ConfigCodec.cpp
     core/ExtensionSet.cpp
     core/JobSystem.cpp
     core/PerfMonitor.cpp
@@ -24,6 +26,7 @@ add_library(Engine SHARED
     mid/PhysicsCharacter.cpp
     mid/PhysicsRagdoll.cpp
     mid/PhysicsVehicle.cpp
+    mid/PostProcessConfig.cpp
     mid/SceneRenderer3D.cpp
     mid/ecs/EcsSystems.cpp
     mid/ecs/EcsWorld.cpp

@@ -6,6 +6,7 @@
 #include "TextureCooker.hpp"
 #include "core/AssetFormat.hpp"
 #include "core/AssetPack.hpp"
+#include "core/ConfigCodec.hpp"
 
 #include <windows.h>
 
@@ -226,6 +227,7 @@ enum class AssetKind : std::uint8_t {
     Texture,
     Model,
     StandaloneAnimation,
+    Config,
     Passthrough,
 };
 
@@ -245,6 +247,14 @@ bool IsModelExt(const std::filesystem::path& p) {
     return HasExtensionCI(p, ".glb") || HasExtensionCI(p, ".gltf") ||
            HasExtensionCI(p, ".fbx") || HasExtensionCI(p, ".obj") ||
            HasExtensionCI(p, ".blend");
+}
+
+bool IsConfigExt(const std::filesystem::path& p) {
+    if (!HasExtensionCI(p, ".json")) {
+        return false;
+    }
+    const std::string nameLower = ToLowerAscii(WideToUtf8(p.filename().wstring()));
+    return !(nameLower.size() >= 8 && nameLower.ends_with(".ik.json"));
 }
 
 bool IsIgnoredAuxiliaryFile(const std::filesystem::path& p, const std::unordered_set<std::string>& gltfDirsLower) {
@@ -297,6 +307,7 @@ struct CookStats {
     std::atomic<std::uint32_t> texturesCooked{0};
     std::atomic<std::uint32_t> modelsCooked{0};
     std::atomic<std::uint32_t> animsCooked{0};
+    std::atomic<std::uint32_t> configsCooked{0};
     std::atomic<std::uint32_t> passthroughCopied{0};
     std::atomic<std::uint32_t> cachedSkipped{0};
     std::atomic<std::uint32_t> errors{0};
@@ -399,6 +410,9 @@ int main(int argc, char** argv) {
                 task.kind = AssetKind::Model;
                 phase1Tasks.push_back(std::move(task));
             }
+        } else if (IsConfigExt(filePath)) {
+            task.kind = AssetKind::Config;
+            phase1Tasks.push_back(std::move(task));
         } else {
             task.kind = AssetKind::Passthrough;
             phase1Tasks.push_back(std::move(task));
@@ -480,6 +494,35 @@ int main(int argc, char** argv) {
                 cache.Record(task.logicalPath, inputHash, std::move(res.dependencyLogicalPaths), res.outputLogicalPaths);
                 recordOutputs(res.outputLogicalPaths);
                 stats.animsCooked.fetch_add(1, std::memory_order_relaxed);
+            } else if (task.kind == AssetKind::Config) {
+                std::vector<std::string> cachedOutputs;
+                if (!opts.force && cache.TryReuseCached(
+                        task.logicalPath, kGcfgFormatVersion, task.sourcePath, opts.srcDir, opts.outDir, cachedOutputs)) {
+                    stats.cachedSkipped.fetch_add(1, std::memory_order_relaxed);
+                    recordOutputs(cachedOutputs);
+                    return;
+                }
+
+                std::string jsonText;
+                if (!ReadFileToString(task.sourcePath, jsonText)) {
+                    throw std::runtime_error("Could not read config JSON asset");
+                }
+                std::vector<std::uint8_t> gcfgBytes;
+                std::string compileErr;
+                if (!CompileJsonToGcfg(jsonText, gcfgBytes, &compileErr)) {
+                    throw std::runtime_error("Config JSON compile error: " + compileErr);
+                }
+
+                const std::string outLogical = MapSourceToCookedPath(task.logicalPath);
+                const std::filesystem::path outPath = opts.outDir / std::filesystem::path(Utf8ToWide(outLogical));
+                WriteFileBytesAtomic(outPath, gcfgBytes);
+
+                std::uint64_t inputHash = 0;
+                CookCache::ComputeInputHash(kGcfgFormatVersion, task.sourcePath, opts.srcDir, {}, inputHash);
+                std::vector<std::string> outs{outLogical};
+                cache.Record(task.logicalPath, inputHash, {}, outs);
+                recordOutputs(outs);
+                stats.configsCooked.fetch_add(1, std::memory_order_relaxed);
             } else {
                 // Passthrough asset (.wav, .ttf, .ini, etc.)
                 constexpr std::uint32_t kPassthroughVer = 1;
@@ -554,7 +597,8 @@ int main(int argc, char** argv) {
     if (!opts.packPaths.empty()) {
         const std::uint32_t totalChanged =
             stats.texturesCooked.load() + stats.modelsCooked.load() +
-            stats.animsCooked.load() + stats.passthroughCopied.load();
+            stats.animsCooked.load() + stats.configsCooked.load() +
+            stats.passthroughCopied.load();
 
         // Compute deterministic manifest hash so adding/removing/renaming files always rebuilds .gpack.
         std::uint64_t manifestHash = kFnv1aOffsetBasis;
@@ -656,6 +700,7 @@ int main(int argc, char** argv) {
               << "textures=" << stats.texturesCooked.load()
               << " models=" << stats.modelsCooked.load()
               << " anims=" << stats.animsCooked.load()
+              << " configs=" << stats.configsCooked.load()
               << " passthrough=" << stats.passthroughCopied.load()
               << " cached=" << stats.cachedSkipped.load();
     if (!opts.packPaths.empty()) {

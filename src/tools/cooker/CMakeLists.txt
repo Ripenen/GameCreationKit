@@ -8,6 +8,7 @@ add_executable(GckCooker
     BlenderExporter.cpp
     ModelImporters.cpp
     ModelCooker.cpp
+    ../../engine/core/ConfigCodec.cpp
 )
 
 target_compile_features(GckCooker PRIVATE cxx_std_20)
