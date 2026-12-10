@@ -794,7 +794,7 @@
 **Назначение:** Расширяемый интерфейс игровых проходов презентации / полноэкранной постобработки, заменяющих стандартный swapchain-композит `SceneRenderer3D` (`SetPresentPass`).  
 **Пространство имён:** `gck`  
 **Ключевые типы / макросы:**
-- `PresentPassContext` — контекст вывода (`frameSlot`, `offscreenSize`, `colorFormat`, `ldrSrv`, `ldrTexture`).
+- `PresentPassContext` — контекст вывода (`frameSlot`, `offscreenSize`, `colorFormat`, `ldrSrv`, `ldrTexture`, `linearDepthSrv`, `view`, `invView`, `proj`, `viewmodelProj`, `light`, `atmosphere`).
 - `IPresentPass3D` — абстрактный интерфейс с методом `virtual void DrawPresent(nri::CommandBuffer& commands, const PresentPassContext& ctx) = 0`.
 
 ---

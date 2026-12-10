@@ -7,6 +7,8 @@
 #include <CompositeResolvedPS.hpp>
 #include <CompositeSinglePS.hpp>
 #include <CompositeSingleResolvedPS.hpp>
+#include <DepthResolveMsaaPS.hpp>
+#include <DepthResolveSinglePS.hpp>
 #include <FullscreenVS.hpp>
 #include <FxaaPS.hpp>
 #include <HdrResolvePS.hpp>
@@ -108,6 +110,8 @@ PostProcess3D::PostProcess3D(GpuContext& gpu, nri::DescriptorPool* sharedPool)
         GpuContext::FramesInFlight, 0), "Allocate HDR resolve descriptor sets");
     CheckNri(core.AllocateDescriptorSets(*sharedPool_, *bloomLayout_, 0, fxaaSets_.data(),
         GpuContext::FramesInFlight, 0), "Allocate FXAA descriptor sets");
+    CheckNri(core.AllocateDescriptorSets(*sharedPool_, *bloomLayout_, 0, depthResolveSets_.data(),
+        GpuContext::FramesInFlight, 0), "Allocate present depth resolve descriptor sets");
 
     ssaoConstants_.Init(gpu_, "SSAO constant buffer");
     compositeConstants_.Init(gpu_, "Composite constant buffer");
@@ -206,6 +210,34 @@ PostProcess3D::PostProcess3D(GpuContext& gpu, nri::DescriptorPool* sharedPool)
         "Create HDR single-sample bloom composite pipeline", compositeSingleResolvedPipeline_);
     makeCompositePipeline(CompositeSinglePS, sizeof(CompositeSinglePS),
         "Create HDR single-sample direct composite pipeline", compositeSinglePipeline_);
+
+    // Generic R32_FLOAT linear depth resolve pipelines (for custom IPresentPass3D passes)
+    const auto makeDepthResolvePipeline = [&](const void* psCode, std::uint64_t psSize, const char* label,
+        NriPipeline& out) {
+        const nri::ShaderDesc shaders[] = {
+            {nri::StageBits::VERTEX_SHADER, FullscreenVS, sizeof(FullscreenVS)},
+            {nri::StageBits::FRAGMENT_SHADER, psCode, psSize},
+        };
+        const nri::ColorAttachmentDesc color{
+            .format = nri::Format::R32_SFLOAT,
+            .colorWriteMask = nri::ColorWriteBits::R,
+            .blendEnabled = false,
+        };
+        const nri::GraphicsPipelineDesc desc{
+            .pipelineLayout = bloomLayout_.Get(),
+            .vertexInput = nullptr,
+            .inputAssembly = {.topology = nri::Topology::TRIANGLE_LIST},
+            .rasterization = {.fillMode = nri::FillMode::SOLID, .cullMode = nri::CullMode::NONE},
+            .outputMerger = {.colors = &color, .colorNum = 1},
+            .shaders = shaders,
+            .shaderNum = 2,
+        };
+        CheckNri(core.CreateGraphicsPipeline(gpu_.Device(), desc, out.Out(core)), label);
+    };
+    makeDepthResolvePipeline(DepthResolveMsaaPS, sizeof(DepthResolveMsaaPS),
+        "Create MSAA depth resolve pipeline", depthResolveMsaaPipeline_);
+    makeDepthResolvePipeline(DepthResolveSinglePS, sizeof(DepthResolveSinglePS),
+        "Create single-sample depth resolve pipeline", depthResolveSinglePipeline_);
 }
 
 bool PostProcess3D::SetMsaaSamples(std::uint8_t samples) {
@@ -382,6 +414,7 @@ bool PostProcess3D::EnsureTargets(WindowSize viewport, nri::Descriptor* fallback
     hdrMsaaReady_ = false;
     hdrResolvedReady_ = false;
     ldrReady_ = false;
+    presentDepthReady_ = false;
     ssaoReady_ = false;
     bloomReady_ = false;
     cachedFallbackWhiteSrv_ = fallbackWhiteSrv;
@@ -433,6 +466,9 @@ void PostProcess3D::DeferDestroyTargets() {
     if (ldrSrv_) gpu_.DeferRelease(std::move(ldrSrv_));
     if (ldrRtv_) gpu_.DeferRelease(std::move(ldrRtv_));
     if (ldrTexture_) gpu_.DeferRelease(std::move(ldrTexture_));
+    if (presentDepthSrv_) gpu_.DeferRelease(std::move(presentDepthSrv_));
+    if (presentDepthRtv_) gpu_.DeferRelease(std::move(presentDepthRtv_));
+    if (presentDepthTexture_) gpu_.DeferRelease(std::move(presentDepthTexture_));
     if (hdrResolvedSrv_) gpu_.DeferRelease(std::move(hdrResolvedSrv_));
     if (hdrResolvedRtv_) gpu_.DeferRelease(std::move(hdrResolvedRtv_));
     if (hdrResolvedTexture_) gpu_.DeferRelease(std::move(hdrResolvedTexture_));
@@ -450,6 +486,7 @@ void PostProcess3D::DeferDestroyTargets() {
     hdrMsaaReady_ = false;
     hdrResolvedReady_ = false;
     ldrReady_ = false;
+    presentDepthReady_ = false;
     ssaoReady_ = false;
     bloomReady_ = false;
     setsDirty_.fill(true);
@@ -536,6 +573,13 @@ void PostProcess3D::SyncFrameDescriptors(std::uint32_t frameSlot) {
         .descriptorSet = fxaaSets_[frameSlot],
         .rangeIndex = 0,
         .descriptors = &ldrPtr,
+        .descriptorNum = 1,
+    });
+    const nri::Descriptor* depthPtr = hdrDepthMsaaSrv_.Get();
+    updates.push_back({
+        .descriptorSet = depthResolveSets_[frameSlot],
+        .rangeIndex = 0,
+        .descriptors = &depthPtr,
         .descriptorNum = 1,
     });
     core.UpdateDescriptorRanges(updates.data(), static_cast<std::uint32_t>(updates.size()));
@@ -836,6 +880,115 @@ void PostProcess3D::EnsureDepthInShaderRead(nri::CommandBuffer& commands) {
     };
     gpu_.Core().CmdBarrier(commands, {.textures = &depthToShader, .textureNum = 1});
     depthInShaderRead_ = true;
+}
+
+void PostProcess3D::CapturePresentDepth(nri::CommandBuffer& commands, std::uint32_t frameSlot,
+    const Mat4& proj, bool isViewmodel) {
+    if (offscreenSize_.width == 0 || offscreenSize_.height == 0 || !hdrDepthMsaaTexture_) {
+        return;
+    }
+    if (setsDirty_[frameSlot]) {
+        SyncFrameDescriptors(frameSlot);
+    }
+
+    const auto& core = gpu_.Core();
+    if (!presentDepthTexture_) {
+        nri::TextureDesc depthOutDesc{};
+        depthOutDesc.type = nri::TextureType::TEXTURE_2D;
+        depthOutDesc.usage = nri::TextureUsageBits::COLOR_ATTACHMENT | nri::TextureUsageBits::SHADER_RESOURCE;
+        depthOutDesc.format = nri::Format::R32_SFLOAT;
+        depthOutDesc.width = static_cast<nri::Dim_t>(offscreenSize_.width);
+        depthOutDesc.height = static_cast<nri::Dim_t>(offscreenSize_.height);
+        depthOutDesc.mipNum = 1;
+        depthOutDesc.layerNum = 1;
+        depthOutDesc.sampleNum = 1;
+        CheckNri(core.CreateCommittedTexture(gpu_.Device(), nri::MemoryLocation::DEVICE, 0.0f, depthOutDesc,
+            presentDepthTexture_.Out(core)), "Create present linear depth texture");
+        CheckNri(core.CreateTextureView({.texture = presentDepthTexture_.Get(), .type = nri::TextureView::COLOR_ATTACHMENT},
+            presentDepthRtv_.Out(core)), "Create present linear depth RTV");
+        CheckNri(core.CreateTextureView({
+            .texture = presentDepthTexture_.Get(),
+            .type = nri::TextureView::TEXTURE,
+            .planes = nri::PlaneBits::COLOR,
+        }, presentDepthSrv_.Out(core)), "Create present linear depth SRV");
+        presentDepthReady_ = false;
+    }
+
+    if (isViewmodel) {
+        if (!depthInShaderRead_) {
+            const nri::TextureBarrierDesc vmDepthToShader{
+                .texture = hdrDepthMsaaTexture_.Get(),
+                .before = {nri::AccessBits::DEPTH_STENCIL_ATTACHMENT, nri::Layout::DEPTH_STENCIL_ATTACHMENT,
+                    nri::StageBits::DEPTH_STENCIL_ATTACHMENT},
+                .after = {nri::AccessBits::SHADER_RESOURCE, nri::Layout::SHADER_RESOURCE, nri::StageBits::FRAGMENT_SHADER},
+                .mipNum = 1,
+                .layerNum = 1,
+                .planes = nri::PlaneBits::DEPTH,
+            };
+            core.CmdBarrier(commands, {.textures = &vmDepthToShader, .textureNum = 1});
+            depthInShaderRead_ = true;
+        }
+    } else {
+        EnsureDepthInShaderRead(commands);
+    }
+
+    const nri::TextureBarrierDesc toWrite{
+        .texture = presentDepthTexture_.Get(),
+        .before = presentDepthReady_
+            ? nri::AccessLayoutStage{nri::AccessBits::SHADER_RESOURCE, nri::Layout::SHADER_RESOURCE,
+                  nri::StageBits::FRAGMENT_SHADER}
+            : nri::AccessLayoutStage{nri::AccessBits::NONE, nri::Layout::UNDEFINED, nri::StageBits::NONE},
+        .after = {nri::AccessBits::COLOR_ATTACHMENT_WRITE, nri::Layout::COLOR_ATTACHMENT,
+            nri::StageBits::COLOR_ATTACHMENT},
+        .mipNum = 1,
+        .layerNum = 1,
+        .planes = nri::PlaneBits::COLOR,
+    };
+    core.CmdBarrier(commands, {.textures = &toWrite, .textureNum = 1});
+
+    nri::AttachmentDesc color{};
+    color.descriptor = presentDepthRtv_.Get();
+    color.clearValue.color.f = {0.0f, 0.0f, 0.0f, 0.0f};
+    color.loadOp = isViewmodel ? nri::LoadOp::LOAD : nri::LoadOp::CLEAR;
+    color.storeOp = nri::StoreOp::STORE;
+    core.CmdBeginRendering(commands, {.colors = &color, .colorNum = 1});
+
+    const nri::Viewport vp{
+        .width = static_cast<float>(offscreenSize_.width),
+        .height = static_cast<float>(offscreenSize_.height),
+        .depthMax = 1.0f,
+    };
+    const nri::Rect scissor{
+        .width = static_cast<nri::Dim_t>(offscreenSize_.width),
+        .height = static_cast<nri::Dim_t>(offscreenSize_.height),
+    };
+    core.CmdSetViewports(commands, &vp, 1);
+    core.CmdSetScissors(commands, &scissor, 1);
+    core.CmdSetPipelineLayout(commands, nri::BindPoint::GRAPHICS, *bloomLayout_);
+    core.CmdSetPipeline(commands,
+        (msaaSamples_ == 1) ? *depthResolveSinglePipeline_ : *depthResolveMsaaPipeline_);
+    core.CmdSetDescriptorSet(commands, {.setIndex = 0, .descriptorSet = depthResolveSets_[frameSlot]});
+    const Vec4 depthParams{
+        proj.cols[2].z,
+        proj.cols[3].z,
+        isViewmodel ? -1.0f : 1.0f,
+        0.0f,
+    };
+    core.CmdSetRootConstants(commands, {.rootConstantIndex = 0, .data = &depthParams, .size = sizeof(depthParams)});
+    core.CmdDraw(commands, {.vertexNum = 3, .instanceNum = 1});
+    core.CmdEndRendering(commands);
+
+    const nri::TextureBarrierDesc toShader{
+        .texture = presentDepthTexture_.Get(),
+        .before = {nri::AccessBits::COLOR_ATTACHMENT_WRITE, nri::Layout::COLOR_ATTACHMENT,
+            nri::StageBits::COLOR_ATTACHMENT},
+        .after = {nri::AccessBits::SHADER_RESOURCE, nri::Layout::SHADER_RESOURCE, nri::StageBits::FRAGMENT_SHADER},
+        .mipNum = 1,
+        .layerNum = 1,
+        .planes = nri::PlaneBits::COLOR,
+    };
+    core.CmdBarrier(commands, {.textures = &toShader, .textureNum = 1});
+    presentDepthReady_ = true;
 }
 
 void PostProcess3D::TransitionForHdrPass(nri::CommandBuffer& commands) {

@@ -156,11 +156,12 @@
 - `void TransitionDepthForPrepass(nri::CommandBuffer& commands)` — переводит буфер глубины в `DEPTH_STENCIL_ATTACHMENT_WRITE`.
 - `void ExecuteSsao(nri::CommandBuffer& commands, std::uint32_t frameSlot, const Mat4& proj, const SsaoSettings& ssao)` — выполняет half-res SSAO + горизонтальное и вертикальное depth-aware двустороннее размытие (пропускается при `!ssao.enabled`).
 - `void EnsureDepthInShaderRead(nri::CommandBuffer& commands)` — гарантирует перевод буфера глубины в `SHADER_RESOURCE` (если SSAO был пропущен).
+- `void CapturePresentDepth(nri::CommandBuffer& commands, std::uint32_t frameSlot, const Mat4& proj, bool isViewmodel)` — резолвит аппаратный MSAA/односэмпловый буфер глубины в `R32_FLOAT` текстуру линейного расстояния до камеры (`0` = небо, `> 0` = мир, `< 0` = viewmodel поверх мира) для пользовательских `IPresentPass3D`.
 - `void TransitionForHdrPass(nri::CommandBuffer& commands)` — переводит глубину в чтение/тест и `hdrMsaaTexture_` в `COLOR_ATTACHMENT_WRITE`.
 - `void TransitionForViewmodelPrepass(nri::CommandBuffer& commands)` / `TransitionForViewmodelHdr(nri::CommandBuffer& commands, bool depthPrepassRan = true)` — барьеры глубины/цвета между основным проходом и отдельным viewmodel-проходом.
 - `void ExecuteResolveAndBloom(nri::CommandBuffer& commands, std::uint32_t frameSlot, const PostProcessSettings& postProcess, bool forceLdrOutput = false)` — при необходимости выполняет Karis-resolve и 5-уровневую пирамиду Bloom (пакетные барьеры); для `PostAaMode::Off` без `forceLdrOutput` пропускает промежуточный проход в `ldrTexture_`, а при активном FXAA/SMAA или `forceLdrOutput == true` композитит в `ldrTexture_` (и при `PostAaMode::Smaa` вызывает `SmaaPass::ExecuteOffscreen`).
 - `void DrawComposite(nri::CommandBuffer& commands, std::uint32_t frameSlot, nri::Format colorFormat)` — выводит финал в swapchain напрямую (для `PostAaMode::Off`) либо через `FXAA`/`SMAA`.
-- `nri::Descriptor* HdrMsaaRtv() const noexcept`, `HdrDepthMsaaDsv()`, `HdrDepthMsaaSrv()`, `SsaoSrv()`, `LdrSrv()`, `nri::Texture* LdrTexture() const noexcept`, `WindowSize OffscreenSize() const noexcept` — дескрипторы, текстуры и размеры ключевых таргетов для `SceneRenderer3D`, `TemporalShadowPass` и `IPresentPass3D`.
+- `nri::Descriptor* HdrMsaaRtv() const noexcept`, `HdrDepthMsaaDsv()`, `HdrDepthMsaaSrv()`, `SsaoSrv()`, `LdrSrv()`, `nri::Texture* LdrTexture() const noexcept`, `PresentDepthSrv()`, `WindowSize OffscreenSize() const noexcept` — дескрипторы, текстуры и размеры ключевых таргетов для `SceneRenderer3D`, `TemporalShadowPass` и `IPresentPass3D`.
 
 ---
 

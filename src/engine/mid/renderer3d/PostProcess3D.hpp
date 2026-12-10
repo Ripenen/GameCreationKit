@@ -39,6 +39,7 @@ public:
     void ExecuteSsao(nri::CommandBuffer& commands, std::uint32_t frameSlot, const Mat4& proj,
         const SsaoSettings& ssao);
     void EnsureDepthInShaderRead(nri::CommandBuffer& commands);
+    void CapturePresentDepth(nri::CommandBuffer& commands, std::uint32_t frameSlot, const Mat4& proj, bool isViewmodel);
     void TransitionForHdrPass(nri::CommandBuffer& commands);
     void TransitionForViewmodelPrepass(nri::CommandBuffer& commands);
     void TransitionForViewmodelHdr(nri::CommandBuffer& commands, bool depthPrepassRan = true);
@@ -52,6 +53,7 @@ public:
     nri::Descriptor* SsaoSrv() const noexcept { return ssaoSrv_.Get(); }
     nri::Descriptor* LdrSrv() const noexcept { return ldrSrv_.Get(); }
     nri::Texture* LdrTexture() const noexcept { return ldrTexture_.Get(); }
+    nri::Descriptor* PresentDepthSrv() const noexcept { return presentDepthSrv_.Get(); }
     WindowSize OffscreenSize() const noexcept { return offscreenSize_; }
 
 private:
@@ -80,6 +82,7 @@ private:
     bool hdrMsaaReady_ = false;
     bool hdrResolvedReady_ = false;
     bool ldrReady_ = false;
+    bool presentDepthReady_ = false;
     bool ssaoReady_ = false;
     bool bloomReady_ = false;
     bool lastRunBloom_ = false;
@@ -117,6 +120,8 @@ private:
 
     NriPipeline fxaaPipeline_;
     nri::Format fxaaPipelineFormat_ = nri::Format::UNKNOWN;
+    NriPipeline depthResolveMsaaPipeline_;
+    NriPipeline depthResolveSinglePipeline_;
 
     std::array<nri::DescriptorSet*, GpuContext::FramesInFlight> ssaoSets_{};
     std::array<nri::DescriptorSet*, GpuContext::FramesInFlight> ssaoBlurHSets_{};
@@ -126,6 +131,7 @@ private:
     std::array<nri::DescriptorSet*, GpuContext::FramesInFlight> compositeSets_{};
     std::array<nri::DescriptorSet*, GpuContext::FramesInFlight> hdrResolveSets_{};
     std::array<nri::DescriptorSet*, GpuContext::FramesInFlight> fxaaSets_{};
+    std::array<nri::DescriptorSet*, GpuContext::FramesInFlight> depthResolveSets_{};
 
     ConstantRingBuffer<GpuSsaoConstants> ssaoConstants_;
     ConstantRingBuffer<GpuPostCompositeConstants> compositeConstants_;
@@ -143,6 +149,9 @@ private:
     NriTexture ldrTexture_;
     NriDescriptor ldrRtv_;
     NriDescriptor ldrSrv_;
+    NriTexture presentDepthTexture_;
+    NriDescriptor presentDepthRtv_;
+    NriDescriptor presentDepthSrv_;
     NriTexture ssaoTexture_;
     NriDescriptor ssaoRtv_;
     NriDescriptor ssaoSrv_;

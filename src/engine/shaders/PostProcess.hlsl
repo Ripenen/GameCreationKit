@@ -1,3 +1,10 @@
+#ifdef GCK_DEPTH_RESOLVE
+#ifdef GCK_SINGLE_SAMPLE
+Texture2D<float> depthSourceTex : register(t0, space0);
+#else
+Texture2DMS<float> depthSourceMsaa : register(t0, space0);
+#endif
+#else
 Texture2D<float4> sourceTexture : register(t0, space0);
 Texture2DMS<float4> sourceMsaaTexture : register(t0, space0);
 Texture2D<float4> bloomTexture : register(t1, space0);
@@ -5,6 +12,7 @@ Texture2D<float4> bloomTexture : register(t1, space0);
 Texture2D<float4> hdrTex : register(t2, space0);
 #else
 Texture2DMS<float4> hdrMsaaTexture : register(t2, space0);
+#endif
 #endif
 SamplerState linearClampSampler : register(s0, space1);
 
@@ -38,6 +46,33 @@ FullscreenVertexOutput FullscreenVertexMain(uint vertexId : SV_VertexID) {
     output.uv = float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     return output;
 }
+
+#ifdef GCK_DEPTH_RESOLVE
+// Resolves single-sample or MSAA hardware depth into linear view-space distance (m).
+// params.x = proj[2][2], params.y = proj[3][2], params.z = +1 (world) or -1 (viewmodel overlay).
+float DepthResolvePixelMain(FullscreenVertexOutput input) : SV_Target0 {
+    int2 p = int2(input.position.xy);
+#ifdef GCK_SINGLE_SAMPLE
+    float minDepth = depthSourceTex.Load(int3(p, 0));
+#else
+    uint w = 0, h = 0, numSamples = 1;
+    depthSourceMsaa.GetDimensions(w, h, numSamples);
+    float minDepth = 1.0;
+    for (uint s = 0u; s < numSamples; ++s) {
+        minDepth = min(minDepth, depthSourceMsaa.Load(p, s));
+    }
+#endif
+    if (minDepth >= 0.9999) {
+        if (params.z < 0.0) {
+            discard;
+        }
+        return 0.0;
+    }
+    float denom = minDepth + params.x;
+    float linearDist = params.y / (abs(denom) < 1e-6 ? -1e-6 : denom);
+    return linearDist * params.z;
+}
+#else
 
 float3 SanitizeHdr(float3 c) {
     bool3 valid = isfinite(c);
@@ -469,3 +504,4 @@ float4 FxaaPixelMain(FullscreenVertexOutput input) : SV_Target0 {
 
     return float4(sourceTexture.SampleLevel(linearClampSampler, finalUv, 0).rgb, 1.0);
 }
+#endif

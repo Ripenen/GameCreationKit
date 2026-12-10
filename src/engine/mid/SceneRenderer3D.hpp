@@ -280,6 +280,11 @@ private:
     std::unique_ptr<detail3d::SkinningPass3D> skinningPass_;
     std::vector<IHdrRenderPass3D*> customHdrPasses_;
     IPresentPass3D* presentPass_ = nullptr;
+    Mat4 lastView_{};
+    Mat4 lastInvView_{};
+    Mat4 lastProj_{};
+    Mat4 lastVmProj_{};
+    GlobalLight lastLight_{};
 
     // Per-frame reusable scratch buffers (zero heap allocations on hot path)
     std::vector<InstanceRef> cameraRefs_;

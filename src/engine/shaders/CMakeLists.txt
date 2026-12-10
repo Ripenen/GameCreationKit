@@ -120,6 +120,8 @@ gck_add_shader_batch(
         "CompositeSinglePS|ps_6_0|CompositePixelMain|-DGCK_DIRECT_MSAA=1 -DGCK_SINGLE_SAMPLE=1"
         "CompositeSingleResolvedPS|ps_6_0|CompositePixelMain|-DGCK_SINGLE_SAMPLE=1"
         "FxaaPS|ps_6_0|FxaaPixelMain"
+        "DepthResolveMsaaPS|ps_6_0|DepthResolvePixelMain|-DGCK_DEPTH_RESOLVE=1"
+        "DepthResolveSinglePS|ps_6_0|DepthResolvePixelMain|-DGCK_DEPTH_RESOLVE=1 -DGCK_SINGLE_SAMPLE=1"
 )
 gck_add_shader_batch(
     SOURCE "${gck_ibl_shader}"

@@ -972,6 +972,12 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
         vmInvViewProj = Mat4Inverse(vmViewProj);
     }
 
+    lastView_ = view;
+    lastInvView_ = Mat4Inverse(view);
+    lastProj_ = proj;
+    lastVmProj_ = vmProj;
+    lastLight_ = light;
+
     if (!viewmodelObjects.empty()) {
         const FrustumPlanes vmFrustum = ExtractFrustumPlanes(vmViewProj);
 
@@ -1397,7 +1403,7 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
         postProcessPass_->EnsureDepthInShaderRead(commands);
         TemporalShadowInput tsInput{};
         tsInput.view = view;
-        tsInput.invView = Mat4Inverse(view);
+        tsInput.invView = lastInvView_;
         tsInput.proj = proj;
         tsInput.viewProj = viewProj;
         tsInput.cascadeViewProj = shadowState.viewProj;
@@ -1431,6 +1437,10 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
         temporalShadowPass_->Execute(commands, preparedFrameSlot_, msaaSamples_ == 1, tsInput);
     } else {
         temporalShadowPass_->EnsureShaderReadState(commands);
+    }
+
+    if (presentPass_) {
+        postProcessPass_->CapturePresentDepth(commands, preparedFrameSlot_, proj, false);
     }
 
     // =========================================================================
@@ -1585,6 +1595,10 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
 
             core.CmdEndRendering(commands);
         }
+
+        if (presentPass_ && hasVmBatches) {
+            postProcessPass_->CapturePresentDepth(commands, preparedFrameSlot_, vmProj, true);
+        }
     }
 
     // =========================================================================
@@ -1605,6 +1619,13 @@ void SceneRenderer3D::Draw(nri::CommandBuffer& commands, nri::Format colorFormat
             .colorFormat = colorFormat,
             .ldrSrv = postProcessPass_->LdrSrv(),
             .ldrTexture = postProcessPass_->LdrTexture(),
+            .linearDepthSrv = postProcessPass_->PresentDepthSrv(),
+            .view = lastView_,
+            .invView = lastInvView_,
+            .proj = lastProj_,
+            .viewmodelProj = lastVmProj_,
+            .light = lastLight_,
+            .atmosphere = atmosphere_,
         };
         presentPass_->DrawPresent(commands, presentCtx);
         return;
