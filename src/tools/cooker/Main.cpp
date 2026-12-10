@@ -250,11 +250,7 @@ bool IsModelExt(const std::filesystem::path& p) {
 }
 
 bool IsConfigExt(const std::filesystem::path& p) {
-    if (!HasExtensionCI(p, ".json")) {
-        return false;
-    }
-    const std::string nameLower = ToLowerAscii(WideToUtf8(p.filename().wstring()));
-    return !(nameLower.size() >= 8 && nameLower.ends_with(".ik.json"));
+    return IsConfigJsonPath(WideToUtf8(p.filename().wstring()));
 }
 
 bool IsIgnoredAuxiliaryFile(const std::filesystem::path& p, const std::unordered_set<std::string>& gltfDirsLower) {

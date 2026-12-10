@@ -236,10 +236,24 @@ inline std::string CleanAssetPath(std::string_view path) {
     return out;
 }
 
+constexpr bool IsConfigJsonPath(std::string_view path) noexcept {
+    auto endsWithCI = [](std::string_view text, std::string_view suffix) noexcept -> bool {
+        return text.size() >= suffix.size() &&
+               detail::AsciiEqualsIgnoreCase(text.substr(text.size() - suffix.size()), suffix);
+    };
+    if (!endsWithCI(path, ".json")) {
+        return false;
+    }
+    return !endsWithCI(path, ".ik.json") &&
+           !endsWithCI(path, ".scene.json") &&
+           !endsWithCI(path, ".cutscene.json");
+}
+
 // Maps raw source asset extensions to their cooked runtime equivalents:
 //   .png/.jpg/.jpeg/.tga/.bmp -> .gtex
 //   .glb/.gltf/.fbx/.obj      -> .gmdl
-// Already-cooked (.gtex/.gmdl/.gskel/.ganim) and passthrough (.wav/.ttf/.ini)
+//   config .json              -> .gcfg (excluding .ik.json/.scene.json/.cutscene.json)
+// Already-cooked (.gtex/.gmdl/.gskel/.ganim/.gcfg) and passthrough (.wav/.ttf/.ini)
 // paths are returned cleaned with their original extension intact.
 inline std::string MapSourceToCookedPath(std::string_view logicalPath) {
     std::string cleaned = CleanAssetPath(logicalPath);
@@ -262,14 +276,8 @@ inline std::string MapSourceToCookedPath(std::string_view logicalPath) {
                detail::AsciiEqualsIgnoreCase(ext, ".obj") ||
                detail::AsciiEqualsIgnoreCase(ext, ".blend")) {
         cleaned.replace(dotPos, ext.size(), ".gmdl");
-    } else if (detail::AsciiEqualsIgnoreCase(ext, ".json")) {
-        // Keep animation IK sidecar files (*.ik.json) untouched; cook regular config .json files to .gcfg.
-        const bool isIkSidecar =
-            cleaned.size() >= 8 &&
-            detail::AsciiEqualsIgnoreCase(std::string_view(cleaned).substr(cleaned.size() - 8), ".ik.json");
-        if (!isIkSidecar) {
-            cleaned.replace(dotPos, ext.size(), ".gcfg");
-        }
+    } else if (IsConfigJsonPath(cleaned)) {
+        cleaned.replace(dotPos, ext.size(), ".gcfg");
     }
     return cleaned;
 }
