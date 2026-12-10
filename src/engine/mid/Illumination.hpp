@@ -49,14 +49,14 @@ enum class LightType : std::uint8_t {
     Spot = 1,
 };
 
-// Local Point or Spot light evaluated in the forward PBR pass (URP Additional Lights).
+// Local Point or Spot light evaluated in the forward PBR pass.
 struct LocalLight {
     LightType type = LightType::Point;
-    Vec3 position{0.0f, 2.0f, 0.0f};
+    Vec3 position{0.0f, 0.0f, 0.0f};
     Vec3 direction{0.0f, -1.0f, 0.0f}; // Used when type == LightType::Spot.
     Color3f color{1.0f, 0.85f, 0.65f};
-    float intensity = 8.0f;
-    float range = 9.0f;
+    float intensity = 0.0f;            // Default off so `LocalLight{}` is cleanly disabled.
+    float range = 0.0f;                // Default 0 so `LocalLight{}` is culled immediately.
     float innerConeRadians = 0.35f;    // Used when type == LightType::Spot.
     float outerConeRadians = 0.55f;    // Used when type == LightType::Spot.
     bool castShadows = false;          // Renders Spot (1 slice) or Point (6 cube faces) depth shadow maps.
@@ -111,15 +111,34 @@ enum class PostAaMode : std::uint8_t {
     Smaa = 3,
 };
 
-// HDR tone mapping, bloom, and anti-aliasing post-processing parameters.
+// HDR tone mapping, bloom, color grading, film effects, and anti-aliasing post-processing parameters.
 struct PostProcessSettings {
     float exposure = 1.05f;
+    float postExposure = 0.0f;         // EV stops (-2.0 .. +2.0) applied before tone mapping.
     float bloomThreshold = 1.05f;
     float bloomSoftKnee = 0.55f;
     float bloomIntensity = 0.28f;
     float vignetteIntensity = 0.14f;
     ToneMappingMode toneMapping = ToneMappingMode::AcesFilmic;
     PostAaMode aaMode = PostAaMode::Smaa;
+
+    // Color adjustments & white balance
+    float gamma = 1.0f;                // Midtone gamma curve (0.6 .. 1.6; <1 darker shadows, >1 brighter midtones).
+    float contrast = 0.0f;             // Perceptual contrast adjustment (-1.0 .. +1.0).
+    float saturation = 0.0f;           // Color saturation adjustment (-1.0 .. +1.0).
+    float temperature = 0.0f;          // White balance temperature (-1.0 cool .. +1.0 warm).
+    float tint = 0.0f;                 // White balance tint (-1.0 green .. +1.0 magenta).
+
+    // Split toning (soft-light shadow & highlight tinting)
+    Color3f splitShadows{0.50f, 0.50f, 0.50f};
+    Color3f splitHighlights{0.50f, 0.50f, 0.50f};
+    float splitBalance = 0.0f;         // Shadow/highlight pivot shift (-1.0 .. +1.0).
+    float splitStrength = 0.0f;        // Split toning blend factor (0.0 .. 1.0).
+
+    // Lens & film effects
+    float chromaticAberration = 0.0f;  // Radial R/B edge fringe (0.0 .. 1.0).
+    float filmGrainIntensity = 0.0f;   // Animated luminance-weighted film grain (0.0 .. 0.25).
+    float filmGrainResponse = 0.65f;   // Dampens grain on bright highlights (0.0 .. 1.0).
 };
 
 } // namespace gck

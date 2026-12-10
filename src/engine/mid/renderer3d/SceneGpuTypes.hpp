@@ -86,11 +86,16 @@ struct alignas(16) GpuSsaoConstants {
 static_assert(sizeof(GpuSsaoConstants) == 96, "GpuSsaoConstants layout must match HLSL SsaoConstants");
 
 struct alignas(16) GpuPostCompositeConstants {
-    Vec4 toneParams;    // x=exposure, y=bloomIntensity, z=vignetteIntensity, w=toneMappingMode
-    Vec4 screenParams;  // x=offscreenW, y=offscreenH, z=1/offscreenW, w=1/offscreenH
+    Vec4 toneParams;       // x=exposure*exp2(postExposure), y=bloomIntensity, z=vignetteIntensity, w=toneMappingMode
+    Vec4 screenParams;     // x=offscreenW, y=offscreenH, z=1/offscreenW, w=1/offscreenH
+    Vec4 colorAdjParams;   // x=gamma, y=contrast, z=saturation, w=grainFrame
+    Vec4 wbAndFxParams;    // x=temperature, y=tint, z=chromaticAberration, w=filmGrainIntensity
+    Vec4 splitShadows;     // rgb=splitShadows, w=splitBalance
+    Vec4 splitHighlights;  // rgb=splitHighlights, w=splitStrength
+    Vec4 filmParams;       // x=filmGrainResponse, yzw=reserved
 };
 
-static_assert(sizeof(GpuPostCompositeConstants) == 32,
+static_assert(sizeof(GpuPostCompositeConstants) == 112,
     "GpuPostCompositeConstants layout must match HLSL CompositeConstants");
 
 struct DrawRootConstants {

@@ -9,6 +9,7 @@
 #include "mid/renderer3d/SmaaPass.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 
@@ -83,6 +84,7 @@ private:
     bool bloomReady_ = false;
     bool lastRunBloom_ = false;
     PostAaMode activeAaMode_ = PostAaMode::Smaa;
+    std::chrono::steady_clock::time_point grainStartTime_ = std::chrono::steady_clock::now();
 
     nri::Descriptor* cachedFallbackWhiteSrv_ = nullptr;
     std::array<bool, GpuContext::FramesInFlight> setsDirty_{{true, true}};

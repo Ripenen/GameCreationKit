@@ -16,6 +16,7 @@
 #include <SsaoSinglePS.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <stdexcept>
 #include <vector>
@@ -926,9 +927,14 @@ void PostProcess3D::ExecuteResolveAndBloom(nri::CommandBuffer& commands, std::ui
     activeAaMode_ = postProcess.aaMode;
     lastRunBloom_ = runBloom;
 
+    const float elapsedGrainSec = std::chrono::duration<float>(
+        std::chrono::steady_clock::now() - grainStartTime_).count();
+    const float grainFrame = std::floor(elapsedGrainSec * 24.0f);
+    const float effectiveExposure = postProcess.exposure * std::exp2(postProcess.postExposure);
+
     const GpuPostCompositeConstants compositeData{
         .toneParams = {
-            postProcess.exposure,
+            effectiveExposure,
             postProcess.bloomIntensity,
             postProcess.vignetteIntensity,
             postProcess.toneMapping == ToneMappingMode::Neutral ? 1.0f : 0.0f,
@@ -938,6 +944,36 @@ void PostProcess3D::ExecuteResolveAndBloom(nri::CommandBuffer& commands, std::ui
             static_cast<float>(offscreenSize_.height),
             1.0f / static_cast<float>(offscreenSize_.width),
             1.0f / static_cast<float>(offscreenSize_.height),
+        },
+        .colorAdjParams = {
+            std::max(postProcess.gamma, 0.10f),
+            postProcess.contrast,
+            postProcess.saturation,
+            grainFrame,
+        },
+        .wbAndFxParams = {
+            std::clamp(postProcess.temperature, -1.0f, 1.0f),
+            std::clamp(postProcess.tint, -1.0f, 1.0f),
+            std::clamp(postProcess.chromaticAberration, 0.0f, 1.0f),
+            std::clamp(postProcess.filmGrainIntensity, 0.0f, 0.50f),
+        },
+        .splitShadows = {
+            postProcess.splitShadows.r,
+            postProcess.splitShadows.g,
+            postProcess.splitShadows.b,
+            std::clamp(postProcess.splitBalance, -1.0f, 1.0f),
+        },
+        .splitHighlights = {
+            postProcess.splitHighlights.r,
+            postProcess.splitHighlights.g,
+            postProcess.splitHighlights.b,
+            std::clamp(postProcess.splitStrength, 0.0f, 1.0f),
+        },
+        .filmParams = {
+            std::clamp(postProcess.filmGrainResponse, 0.0f, 1.0f),
+            0.0f,
+            0.0f,
+            0.0f,
         },
     };
     compositeConstants_.Write(frameSlot, compositeData);

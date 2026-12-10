@@ -9,8 +9,13 @@ Texture2DMS<float4> hdrMsaaTexture : register(t2, space0);
 SamplerState linearClampSampler : register(s0, space1);
 
 cbuffer CompositeConstants : register(b0, space0) {
-    float4 toneParams;    // x = exposure, y = bloomIntensity, z = vignetteIntensity, w = toneMappingMode
-    float4 screenParams;  // x = offscreenW, y = offscreenH, z = 1/offscreenW, w = 1/offscreenH
+    float4 toneParams;       // x = exposure * exp2(postExposure), y = bloomIntensity, z = vignetteIntensity, w = toneMappingMode
+    float4 screenParams;     // x = offscreenW, y = offscreenH, z = 1/offscreenW, w = 1/offscreenH
+    float4 colorAdjParams;   // x = gamma, y = contrast, z = saturation, w = grainFrame
+    float4 wbAndFxParams;    // x = temperature, y = tint, z = chromaticAberration, w = filmGrainIntensity
+    float4 splitShadows;     // rgb = splitShadowsColor, w = splitBalance
+    float4 splitHighlights;  // rgb = splitHighlightsColor, w = splitStrength
+    float4 filmParams;       // x = filmGrainResponse, yzw = reserved
 };
 
 cbuffer PostConstants : register(b0, space1) {
@@ -197,28 +202,125 @@ float3 LinearToSrgb(float3 linearColor) {
     return lerp(hi, lo, step(c, 0.0031308));
 }
 
+float3 ApplyWhiteBalance(float3 linRgb, float temperature, float tint) {
+    if (abs(temperature) < 1e-4 && abs(tint) < 1e-4) {
+        return linRgb;
+    }
+    // Standard illuminant chromaticity + CAT02 LMS white balance in linear HDR space.
+    float t1 = temperature * 0.55;
+    float t2 = tint * 0.55;
+    float x = 0.31271 - t1 * (t1 < 0.0 ? 0.1 : 0.05);
+    float y = (2.87 * x - 3.0 * x * x - 0.27509507) + t2 * 0.05;
+    float Y = 1.0;
+    float X = Y * x / max(y, 1e-4);
+    float Z = Y * (1.0 - x - y) / max(y, 1e-4);
+
+    static const float3x3 kLinToLms = float3x3(
+         0.3904054, 0.5499412, 0.0089263,
+         0.0708415, 0.9631717, 0.0013577,
+         0.0231082, 0.1280217, 0.9362454
+    );
+    static const float3x3 kLmsToLin = float3x3(
+         2.8584787, -1.6287901, -0.0248910,
+        -0.2101825,  1.1582003,  0.0003242,
+        -0.0418120, -0.1181690,  1.0686740
+    );
+    float3 refLms = float3(0.949237, 1.03542, 1.08728);
+    float3 curLms = float3(
+         0.7328 * X + 0.4296 * Y - 0.1624 * Z,
+        -0.7036 * X + 1.6975 * Y + 0.0061 * Z,
+         0.0030 * X + 0.0136 * Y + 0.9834 * Z
+    );
+    float3 balance = refLms / max(curLms, 1e-4);
+    float3 lms = mul(kLinToLms, linRgb) * balance;
+    return max(mul(kLmsToLin, lms), 0.0);
+}
+
 float4 CompositePixelMain(FullscreenVertexOutput input) : SV_Target0 {
+    float caStrength = wbAndFxParams.z;
+    float2 caOffset = (input.uv - 0.5) * (caStrength * 0.010);
+
 #ifdef GCK_DIRECT_MSAA
 #ifdef GCK_SINGLE_SAMPLE
-    float3 hdrColor = hdrTex.Load(int3(int2(input.position.xy), 0)).rgb;
+    float3 hdrColor;
+    if (caStrength > 0.0001) {
+        hdrColor.r = hdrTex.SampleLevel(linearClampSampler, saturate(input.uv + caOffset), 0).r;
+        hdrColor.g = hdrTex.Load(int3(int2(input.position.xy), 0)).g;
+        hdrColor.b = hdrTex.SampleLevel(linearClampSampler, saturate(input.uv - caOffset), 0).b;
+    } else {
+        hdrColor = hdrTex.Load(int3(int2(input.position.xy), 0)).rgb;
+    }
 #else
-    float3 hdrColor = ResolveHdrMsaaKaris(hdrMsaaTexture, int2(input.position.xy));
+    float3 hdrColor;
+    if (caStrength > 0.0001) {
+        float2 maxCoord = max(screenParams.xy - 1.0, float2(0.0, 0.0));
+        int2 pR = int2(clamp((input.uv + caOffset) * screenParams.xy, float2(0.0, 0.0), maxCoord));
+        int2 pB = int2(clamp((input.uv - caOffset) * screenParams.xy, float2(0.0, 0.0), maxCoord));
+        hdrColor.r = ResolveHdrMsaaKaris(hdrMsaaTexture, pR).r;
+        hdrColor.g = ResolveHdrMsaaKaris(hdrMsaaTexture, int2(input.position.xy)).g;
+        hdrColor.b = ResolveHdrMsaaKaris(hdrMsaaTexture, pB).b;
+    } else {
+        hdrColor = ResolveHdrMsaaKaris(hdrMsaaTexture, int2(input.position.xy));
+    }
 #endif
     float3 combined = hdrColor * toneParams.x;
 #else
-    float3 hdrColor = sourceTexture.SampleLevel(linearClampSampler, input.uv, 0).rgb;
+    float3 hdrColor;
+    if (caStrength > 0.0001) {
+        hdrColor.r = sourceTexture.SampleLevel(linearClampSampler, saturate(input.uv + caOffset), 0).r;
+        hdrColor.g = sourceTexture.SampleLevel(linearClampSampler, input.uv, 0).g;
+        hdrColor.b = sourceTexture.SampleLevel(linearClampSampler, saturate(input.uv - caOffset), 0).b;
+    } else {
+        hdrColor = sourceTexture.SampleLevel(linearClampSampler, input.uv, 0).rgb;
+    }
     float3 bloom = bloomTexture.SampleLevel(linearClampSampler, input.uv, 0).rgb;
     float3 combined = (hdrColor + bloom * toneParams.y) * toneParams.x;
 #endif
 
-    // Gentle radial vignette in linear space before tone mapping.
+    // Sanitize HDR, apply linear white balance, and radial vignette before tone mapping.
     combined = SanitizeHdr(combined);
+    combined = ApplyWhiteBalance(combined, wbAndFxParams.x, wbAndFxParams.y);
     float2 centered = input.uv * 2.0 - 1.0;
     float vignette = 1.0 - dot(centered, centered) * toneParams.z;
     combined *= saturate(vignette);
 
     float3 mapped = toneParams.w > 0.5 ? NeutralToneMap(combined) : AcesFilmicToneMap(combined);
     float3 srgb = LinearToSrgb(mapped);
+
+    // Split toning (soft-light shadow & highlight tinting by luminance + balance).
+    float splitStrength = splitHighlights.w;
+    if (splitStrength > 0.001) {
+        float lum = saturate(Luminance(srgb));
+        float t = saturate(lum + splitShadows.w * 0.5);
+        float3 tintCol = lerp(splitShadows.rgb, splitHighlights.rgb, smoothstep(0.0, 1.0, t));
+        float3 softLit = select(tintCol < 0.5,
+            2.0 * srgb * tintCol + srgb * srgb * (1.0 - 2.0 * tintCol),
+            sqrt(max(srgb, 0.0)) * (2.0 * tintCol - 1.0) + 2.0 * srgb * (1.0 - tintCol));
+        srgb = lerp(srgb, saturate(softLit), splitStrength);
+    }
+
+    // Perceptual color adjustments: contrast, midtone gamma, saturation.
+    if (abs(colorAdjParams.y) > 1e-4) {
+        srgb = saturate((srgb - 0.5) * (1.0 + colorAdjParams.y) + 0.5);
+    }
+    if (abs(colorAdjParams.x - 1.0) > 1e-4) {
+        srgb = pow(max(srgb, 0.0), 1.0 / max(colorAdjParams.x, 0.1));
+    }
+    if (abs(colorAdjParams.z) > 1e-4) {
+        float gradeLuma = Luminance(srgb);
+        srgb = saturate(lerp(gradeLuma.xxx, srgb, 1.0 + colorAdjParams.z));
+    }
+
+    // Animated luminance-weighted film grain (24fps cadence).
+    float grainIntensity = wbAndFxParams.w;
+    if (grainIntensity > 0.0005) {
+        float2 grainCell = floor(input.position.xy);
+        float h = frac(sin(dot(grainCell + colorAdjParams.w * 17.3, float2(12.9898, 78.233))) * 43758.5453);
+        float grain = h * 2.0 - 1.0;
+        float grainLuma = Luminance(srgb);
+        float response = 1.0 - smoothstep(0.30, 0.95, grainLuma) * filmParams.x;
+        srgb = saturate(srgb + grain * grainIntensity * response);
+    }
 
     // Store Rec.601 luma in alpha for zero-cost luma reads in the subsequent FXAA/SMAA pass.
     float luma = dot(srgb, float3(0.299, 0.587, 0.114));
