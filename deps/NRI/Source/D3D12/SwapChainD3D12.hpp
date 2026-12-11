@@ -1,5 +1,14 @@
 // © 2021 NVIDIA Corporation
 
+NRI_INLINE Result SwapChainD3D12::GetDisplayRefreshInfo(DisplayRefreshInfo& info) const {
+#if NRI_ENABLE_AMDAGS
+    const auto& amdExt = m_Device.GetAmdExt();
+    return QueryDisplayRefreshInfoD3D(m_Device, m_Hwnd, info, m_Device.HasNvExt(), amdExt.context, amdExt.library);
+#else
+    return QueryDisplayRefreshInfoD3D(m_Device, m_Hwnd, info, m_Device.HasNvExt());
+#endif
+}
+
 constexpr std::array<DXGI_FORMAT, (size_t)SwapChainFormat::MAX_NUM> g_swapChainFormat = {
     DXGI_FORMAT_R16G16B16A16_FLOAT, // BT709_G10_16BIT
     DXGI_FORMAT_R8G8B8A8_UNORM,     // BT709_G22_8BIT
@@ -16,7 +25,7 @@ constexpr std::array<DXGI_COLOR_SPACE_TYPE, (size_t)SwapChainFormat::MAX_NUM> g_
 };
 NRI_VALIDATE_ARRAY(g_colorSpace);
 
-static uint8_t QueryLatestInterface(ComPtr<IDXGISwapChainBest>& in, ComPtr<IDXGISwapChainBest>& out) {
+static inline uint8_t QueryLatestInterface(IDXGISwapChain* in, ComPtr<IDXGISwapChainBest>& out) {
     static const IID versions[] = {
         __uuidof(IDXGISwapChain4),
         __uuidof(IDXGISwapChain3),
@@ -136,23 +145,10 @@ Result SwapChainD3D12::Create(const SwapChainDesc& swapChainDesc) {
         m_FrameLatencyWaitableObject = m_SwapChain->GetFrameLatencyWaitableObject();
     }
 
-    // Textures
-    m_Textures.reserve(swapChainDesc.textureNum);
-    for (uint32_t i = 0; i < swapChainDesc.textureNum; i++) {
-        ComPtr<ID3D12Resource> textureNative;
-        hr = m_SwapChain->GetBuffer(i, IID_PPV_ARGS(&textureNative));
-        NRI_RETURN_ON_BAD_HRESULT(&m_Device, hr, "IDXGISwapChain::GetBuffer");
+    Result result = CreateTextures(swapChainDesc.textureNum);
 
-        TextureD3D12Desc textureDesc = {};
-        textureDesc.d3d12Resource = textureNative;
-
-        TextureD3D12* texture = nullptr;
-        const Result res = m_Device.CreateImplementation<TextureD3D12>(texture, textureDesc);
-        if (res != Result::SUCCESS)
-            return res;
-
-        m_Textures.push_back(texture);
-    }
+    if (result != Result::SUCCESS)
+        return result;
 
     // Finalize
     m_Hwnd = swapChainDesc.window.windows.hwnd;
@@ -163,7 +159,60 @@ Result SwapChainD3D12::Create(const SwapChainDesc& swapChainDesc) {
         m_Flags &= ~SwapChainBits::ALLOW_TEARING;
     if (!m_FrameLatencyWaitableObject)
         m_Flags &= ~SwapChainBits::WAITABLE;
-    m_Flags &= ~SwapChainBits::LATEST_READY; // DXGI has no such mode
+
+    return Result::SUCCESS;
+}
+
+Result SwapChainD3D12::Create(const SwapChainD3D12Desc& swapChainDesc) {
+    m_Version = QueryLatestInterface(swapChainDesc.dxgiSwapChain, m_SwapChain);
+    NRI_CHECK(m_Version >= 3, "D3D12 swap chains require IDXGISwapChain3");
+
+    DXGI_SWAP_CHAIN_DESC desc = {};
+    HRESULT hr = m_SwapChain->GetDesc(&desc);
+    NRI_RETURN_ON_BAD_HRESULT(&m_Device, hr, "IDXGISwapChain::GetDesc");
+
+    Result result = CreateTextures(desc.BufferCount);
+
+    if (result != Result::SUCCESS)
+        return result;
+
+    m_Hwnd = desc.OutputWindow;
+    m_Flags = swapChainDesc.flags;
+
+    if (!m_Device.HasNvExt())
+        m_Flags &= ~SwapChainBits::ALLOW_LOW_LATENCY;
+
+    if (!desc.Windowed || !(desc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING))
+        m_Flags &= ~SwapChainBits::ALLOW_TEARING;
+
+    if ((m_Flags & SwapChainBits::WAITABLE) && (desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT))
+        m_FrameLatencyWaitableObject = m_SwapChain->GetFrameLatencyWaitableObject();
+
+    if (!m_FrameLatencyWaitableObject)
+        m_Flags &= ~SwapChainBits::WAITABLE;
+
+    return Result::SUCCESS;
+}
+
+Result SwapChainD3D12::CreateTextures(uint32_t textureNum) {
+    m_Textures.reserve(textureNum);
+
+    for (uint32_t i = 0; i < textureNum; i++) {
+        ComPtr<ID3D12Resource> textureNative;
+        HRESULT hr = m_SwapChain->GetBuffer(i, IID_PPV_ARGS(&textureNative));
+        NRI_RETURN_ON_BAD_HRESULT(&m_Device, hr, "IDXGISwapChain::GetBuffer");
+
+        TextureD3D12Desc textureDesc = {};
+        textureDesc.d3d12Resource = textureNative;
+
+        TextureD3D12* texture = nullptr;
+        const Result result = m_Device.CreateImplementation<TextureD3D12>(texture, textureDesc);
+
+        if (result != Result::SUCCESS)
+            return result;
+
+        m_Textures.push_back(texture);
+    }
 
     return Result::SUCCESS;
 }
@@ -201,8 +250,6 @@ NRI_INLINE Result SwapChainD3D12::WaitForPresent(uint64_t presentId) {
 }
 
 NRI_INLINE Result SwapChainD3D12::Present(uint64_t presentId) {
-    MaybeUnused(presentId);
-
 #if NRI_ENABLE_NVAPI
     if ((m_Flags & SwapChainBits::ALLOW_LOW_LATENCY) && presentId != 0)
         SetLatencyMarker(presentId, (LatencyMarker)PRESENT_START);
@@ -211,13 +258,107 @@ NRI_INLINE Result SwapChainD3D12::Present(uint64_t presentId) {
     bool vsync = (m_Flags & SwapChainBits::VSYNC) != 0;
     bool allowTearing = (m_Flags & SwapChainBits::ALLOW_TEARING) != 0;
     uint32_t flags = (!vsync && allowTearing) ? DXGI_PRESENT_ALLOW_TEARING : 0;
-    HRESULT hr = m_SwapChain->Present(vsync ? 1 : 0, flags);
+
+    // Keep each native present count paired with its presentation under concurrent calls
+    HRESULT hr = S_OK;
+
+    if (m_Flags & SwapChainBits::PRESENT_TIMING) {
+        ExclusiveScope presentLock(m_PresentLock);
+        hr = m_SwapChain->Present(vsync ? 1 : 0, flags);
+
+        uint32_t presentCount = 0;
+
+        if (SUCCEEDED(hr) && presentId != 0 && SUCCEEDED(m_SwapChain->GetLastPresentCount(&presentCount))) {
+            ExclusiveScope lock(m_Lock);
+            m_PresentCounts[m_PresentCountNum++ % m_PresentCounts.size()] = {presentId, presentCount};
+        }
+    } else
+        hr = m_SwapChain->Present(vsync ? 1 : 0, flags);
+
     NRI_RETURN_ON_BAD_HRESULT(&m_Device, hr, "IDXGISwapChain::Present");
 
 #if NRI_ENABLE_NVAPI
     if ((m_Flags & SwapChainBits::ALLOW_LOW_LATENCY) && presentId != 0)
         SetLatencyMarker(presentId, (LatencyMarker)PRESENT_END);
 #endif
+
+    return Result::SUCCESS;
+}
+
+NRI_INLINE Result SwapChainD3D12::GetPresentTimings(PresentTiming* presentTimings, uint32_t& presentTimingNum) {
+    if (!(m_Flags & SwapChainBits::PRESENT_TIMING)) {
+        presentTimingNum = 0;
+
+        return Result::UNSUPPORTED;
+    }
+
+    if (presentTimingNum == 0)
+        return Result::SUCCESS;
+
+    presentTimingNum = 0;
+
+    ExclusiveScope lock(m_Lock);
+
+    // Capture and process each sample together so concurrent queries cannot reorder statistics epochs
+    DXGI_FRAME_STATISTICS frameStatistics = {};
+    HRESULT hr = m_SwapChain->GetFrameStatistics(&frameStatistics);
+
+    // A mode change invalidates the refresh-period estimate
+    if (hr == DXGI_ERROR_FRAME_STATISTICS_DISJOINT) {
+        m_SyncRefreshCount = 0;
+        m_RefreshDuration = 0;
+
+        return Result::SUCCESS;
+    }
+
+    NRI_RETURN_ON_BAD_HRESULT(&m_Device, hr, "IDXGISwapChain::GetFrameStatistics");
+
+    uint64_t syncQPCTime = (uint64_t)frameStatistics.SyncQPCTime.QuadPart;
+
+    if (syncQPCTime == 0)
+        return Result::SUCCESS;
+
+    // A sync time that goes backward invalidates the sample and the refresh-period estimate
+    if (syncQPCTime < m_SyncQPCTime) {
+        m_SyncRefreshCount = 0;
+        m_RefreshDuration = 0;
+
+        return Result::SUCCESS;
+    }
+
+    if (m_SyncRefreshCount != 0 && frameStatistics.SyncRefreshCount > m_SyncRefreshCount)
+        m_RefreshDuration = (syncQPCTime - m_SyncQPCTime) / (frameStatistics.SyncRefreshCount - m_SyncRefreshCount);
+
+    m_SyncQPCTime = syncQPCTime;
+    m_SyncRefreshCount = frameStatistics.SyncRefreshCount;
+
+    // The sync sample can precede or follow the displayed presentation
+    int64_t refreshOffset = (int32_t)(frameStatistics.PresentRefreshCount - frameStatistics.SyncRefreshCount);
+
+    if (refreshOffset != 0 && m_RefreshDuration == 0)
+        return Result::SUCCESS;
+
+    uint32_t historyNum = std::min(m_PresentCountNum, (uint32_t)m_PresentCounts.size());
+
+    for (uint32_t i = 0; i < historyNum; i++) {
+        const PresentCountD3D12& entry = m_PresentCounts[(m_PresentCountNum - 1 - i) % m_PresentCounts.size()];
+
+        if (entry.presentCount == frameStatistics.PresentCount && entry.presentId > m_ReportedPresentId) {
+            LARGE_INTEGER frequency = {};
+            QueryPerformanceFrequency(&frequency);
+
+            PresentTiming& presentTiming = presentTimings[0];
+            presentTiming = {};
+            presentTiming.presentId = entry.presentId;
+            presentTiming.displayTime = (uint64_t)((int64_t)syncQPCTime + refreshOffset * (int64_t)m_RefreshDuration);
+            presentTiming.refreshDuration = (uint64_t)((double)m_RefreshDuration * 1e9 / (double)frequency.QuadPart);
+
+            m_ReportedPresentId = entry.presentId;
+            presentTimingNum = 1;
+
+            break;
+        }
+    }
 
     return Result::SUCCESS;
 }
@@ -280,6 +421,7 @@ NRI_INLINE Result SwapChainD3D12::GetLatencyReport(LatencyReport& latencyReport)
 
     if (status == NVAPI_OK) {
         const uint32_t i = 63; // the most recent frame
+        latencyReport.presentId = params.frameReport[i].frameID;
         latencyReport.inputSampleTimeUs = params.frameReport[i].inputSampleTime;
         latencyReport.simulationStartTimeUs = params.frameReport[i].simStartTime;
         latencyReport.simulationEndTimeUs = params.frameReport[i].simEndTime;

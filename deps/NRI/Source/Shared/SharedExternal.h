@@ -357,6 +357,8 @@ protected:
     }
 // clang-format on
 
+struct AGSContext;
+
 namespace nri {
 
 // Internal consts
@@ -587,7 +589,10 @@ private:
 
 template <typename T>
 bool operator==(const StdAllocator<T>& left, const StdAllocator<T>& right) {
-    return left.GetInterface() == right.GetInterface();
+    const AllocationCallbacks& l = left.GetInterface();
+    const AllocationCallbacks& r = right.GetInterface();
+
+    return l.Allocate == r.Allocate && l.Reallocate == r.Reallocate && l.Free == r.Free && l.userArg == r.userArg;
 }
 
 template <typename T>
@@ -745,9 +750,21 @@ static inline bool CompareUid(const Uid_t& a, const Uid_t& b) {
 void ConvertCharToWchar(const char* in, wchar_t* out, size_t outLen);
 void ConvertWcharToChar(const wchar_t* in, char* out, size_t outLen);
 
+struct DeviceBase;
+
+static inline Result GetDisplayRefreshInfoResult(const DisplayRefreshInfo& info) {
+    if (info.nominalRefreshRate || info.minRefreshRate || info.maxRefreshRate || info.refreshMode != DisplayRefreshMode::UNKNOWN || info.variableRefreshSupport != VariableRefreshSupport::UNKNOWN)
+        return Result::SUCCESS;
+
+    return Result::UNSUPPORTED;
+}
+
+Result QueryDisplayRefreshInfo(const DeviceBase& device, const Window& window, DisplayRefreshInfo& info);
+
 // Windows/D3D specific
 #if (NRI_ENABLE_D3D11_SUPPORT || NRI_ENABLE_D3D12_SUPPORT)
 
+Result QueryDisplayRefreshInfoD3D(const DeviceBase& device, void* hwnd, DisplayRefreshInfo& info, bool hasNvExt, AGSContext* agsContext = nullptr, Library* agsLibrary = nullptr);
 bool HasOutput();
 Result QueryVideoMemoryInfoDXGI(uint64_t luid, MemoryLocation memoryLocation, VideoMemoryInfo& videoMemoryInfo);
 

@@ -1111,12 +1111,20 @@ static void NRI_CALL DestroySwapChain(SwapChain* swapChain) {
     Destroy((SwapChainMetal*)swapChain);
 }
 
+static uint64_t NRI_CALL GetSwapChainNativeObject(const SwapChain* swapChain) {
+    return swapChain ? (uint64_t)((const SwapChainMetal*)swapChain)->GetNativeObject() : 0;
+}
+
 static Texture* const* NRI_CALL GetSwapChainTextures(const SwapChain& swapChain, uint32_t& textureNum) {
     return ((SwapChainMetal&)swapChain).GetTextures(textureNum);
 }
 
 static Result NRI_CALL GetDisplayDesc(SwapChain& swapChain, DisplayDesc& displayDesc) {
     return ((SwapChainMetal&)swapChain).GetDisplayDesc(displayDesc);
+}
+
+static Result NRI_CALL GetDisplayRefreshInfo(SwapChain& swapChain, DisplayRefreshInfo& info) {
+    return ((SwapChainMetal&)swapChain).GetDisplayRefreshInfo(info);
 }
 
 static Result NRI_CALL AcquireNextTexture(SwapChain& swapChain, Fence& fence, uint32_t& textureIndex) {
@@ -1131,6 +1139,10 @@ static Result NRI_CALL QueuePresent(SwapChain& swapChain, Fence& fence, uint64_t
     return ((SwapChainMetal&)swapChain).Present((FenceMetal&)fence, presentId);
 }
 
+static Result NRI_CALL GetPresentTimings(SwapChain& swapChain, PresentTiming* presentTimings, uint32_t& presentTimingNum) {
+    return ((SwapChainMetal&)swapChain).GetPresentTimings(presentTimings, presentTimingNum);
+}
+
 Result DeviceMetal::FillFunctionTable(SwapChainInterface& table) const {
     if (!m_Desc.features.swapChain)
         return Result::UNSUPPORTED;
@@ -1142,6 +1154,9 @@ Result DeviceMetal::FillFunctionTable(SwapChainInterface& table) const {
     table.AcquireNextTexture = ::AcquireNextTexture;
     table.WaitForPresent = ::WaitForPresent;
     table.QueuePresent = ::QueuePresent;
+    table.GetSwapChainNativeObject = ::GetSwapChainNativeObject;
+    table.GetPresentTimings = ::GetPresentTimings;
+    table.GetDisplayRefreshInfo = ::GetDisplayRefreshInfo;
 
     return Result::SUCCESS;
 }

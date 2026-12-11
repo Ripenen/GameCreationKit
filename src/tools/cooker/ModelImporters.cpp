@@ -109,7 +109,7 @@ cgltf_result CgltfReadFile(const cgltf_memory_options* /*memoryOptions*/,
 }
 
 void CgltfReleaseFile(const cgltf_memory_options* /*memoryOptions*/,
-    const cgltf_file_options* /*fileOptions*/, void* data) {
+    const cgltf_file_options* /*fileOptions*/, void* data, cgltf_size /*size*/) {
     std::free(data);
 }
 

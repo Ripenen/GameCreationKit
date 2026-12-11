@@ -64,6 +64,7 @@ set(GLTF_SOURCES
     gltf/parseobj.cpp
     gltf/parselib.cpp
     gltf/parsegltf.cpp
+    gltf/splats.cpp
     gltf/stream.cpp
     gltf/write.cpp
 )
@@ -93,6 +94,7 @@ else()
 endif()
 
 target_include_directories(meshoptimizer INTERFACE "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>")
+set_target_properties(meshoptimizer PROPERTIES CXX_STANDARD 11)
 
 if(MESHOPT_BUILD_SHARED_LIBS)
     set_target_properties(meshoptimizer PROPERTIES CXX_VISIBILITY_PRESET hidden)
@@ -118,7 +120,7 @@ if(MESHOPT_BUILD_SHARED_LIBS)
 endif()
 
 if(MESHOPT_BUILD_DEMO)
-    add_executable(demo demo/main.cpp demo/nanite.cpp demo/tests.cpp tools/objloader.cpp)
+    add_executable(demo demo/main.cpp demo/nanite.cpp demo/tests.cpp)
     set_target_properties(demo PROPERTIES CXX_STANDARD 11)
     set_target_properties(demo PROPERTIES OUTPUT_NAME meshoptdemo)
     target_link_libraries(demo meshoptimizer)

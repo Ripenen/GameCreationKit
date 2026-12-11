@@ -1,6 +1,7 @@
 // © 2021 NVIDIA Corporation
 
 #include <algorithm>
+#include <cmath>
 
 #include "SharedVal.h"
 
@@ -2214,12 +2215,20 @@ static void NRI_CALL DestroySwapChain(SwapChain* swapChain) {
         GetDeviceVal(*swapChain).DestroySwapChain(swapChain);
 }
 
+static uint64_t NRI_CALL GetSwapChainNativeObject(const SwapChain* swapChain) {
+    return swapChain ? (uint64_t)((const SwapChainVal*)swapChain)->GetNativeObject() : 0;
+}
+
 static Texture* const* NRI_CALL GetSwapChainTextures(const SwapChain& swapChain, uint32_t& textureNum) {
     return ((SwapChainVal&)swapChain).GetTextures(textureNum);
 }
 
 static Result NRI_CALL GetDisplayDesc(SwapChain& swapChain, DisplayDesc& displayDesc) {
     return ((SwapChainVal&)swapChain).GetDisplayDesc(displayDesc);
+}
+
+static Result NRI_CALL GetDisplayRefreshInfo(SwapChain& swapChain, DisplayRefreshInfo& displayRefreshInfo) {
+    return ((SwapChainVal&)swapChain).GetDisplayRefreshInfo(displayRefreshInfo);
 }
 
 static Result NRI_CALL AcquireNextTexture(SwapChain& swapChain, Fence& acquireSemaphore, uint32_t& textureIndex) {
@@ -2234,6 +2243,10 @@ static Result NRI_CALL QueuePresent(SwapChain& swapChain, Fence& releaseSemaphor
     return ((SwapChainVal&)swapChain).Present(releaseSemaphore, presentId);
 }
 
+static Result NRI_CALL GetPresentTimings(SwapChain& swapChain, PresentTiming* presentTimings, uint32_t& presentTimingNum) {
+    return ((SwapChainVal&)swapChain).GetPresentTimings(presentTimings, presentTimingNum);
+}
+
 Result DeviceVal::FillFunctionTable(SwapChainInterface& table) const {
     if (!m_IsExtSupported.swapChain)
         return Result::UNSUPPORTED;
@@ -2245,6 +2258,9 @@ Result DeviceVal::FillFunctionTable(SwapChainInterface& table) const {
     table.AcquireNextTexture = ::AcquireNextTexture;
     table.WaitForPresent = ::WaitForPresent;
     table.QueuePresent = ::QueuePresent;
+    table.GetSwapChainNativeObject = ::GetSwapChainNativeObject;
+    table.GetPresentTimings = ::GetPresentTimings;
+    table.GetDisplayRefreshInfo = ::GetDisplayRefreshInfo;
 
     return Result::SUCCESS;
 }
@@ -2465,6 +2481,10 @@ static Result NRI_CALL CreateBufferD3D11(Device& device, const BufferD3D11Desc& 
     return ((DeviceVal&)device).CreateBuffer(bufferD3D11Desc, buffer);
 }
 
+static Result NRI_CALL CreateSwapChainD3D11(Device& device, const SwapChainD3D11Desc& swapChainD3D11Desc, SwapChain*& swapChain) {
+    return ((DeviceVal&)device).CreateSwapChain(swapChainD3D11Desc, swapChain);
+}
+
 static Result NRI_CALL CreateTextureD3D11(Device& device, const TextureD3D11Desc& textureD3D11Desc, Texture*& texture) {
     return ((DeviceVal&)device).CreateTexture(textureD3D11Desc, texture);
 }
@@ -2478,6 +2498,7 @@ Result DeviceVal::FillFunctionTable(WrapperD3D11Interface& table) const {
 
     table.CreateCommandBufferD3D11 = ::CreateCommandBufferD3D11;
     table.CreateTextureD3D11 = ::CreateTextureD3D11;
+    table.CreateSwapChainD3D11 = ::CreateSwapChainD3D11;
     table.CreateBufferD3D11 = ::CreateBufferD3D11;
 
     return Result::SUCCESS;
@@ -2507,6 +2528,10 @@ static Result NRI_CALL CreateBufferD3D12(Device& device, const BufferD3D12Desc& 
     return ((DeviceVal&)device).CreateBuffer(bufferD3D12Desc, buffer);
 }
 
+static Result NRI_CALL CreateSwapChainD3D12(Device& device, const SwapChainD3D12Desc& swapChainD3D12Desc, SwapChain*& swapChain) {
+    return ((DeviceVal&)device).CreateSwapChain(swapChainD3D12Desc, swapChain);
+}
+
 static Result NRI_CALL CreateTextureD3D12(Device& device, const TextureD3D12Desc& textureD3D12Desc, Texture*& texture) {
     return ((DeviceVal&)device).CreateTexture(textureD3D12Desc, texture);
 }
@@ -2534,6 +2559,7 @@ Result DeviceVal::FillFunctionTable(WrapperD3D12Interface& table) const {
     table.CreateDescriptorPoolD3D12 = ::CreateDescriptorPoolD3D12;
     table.CreateBufferD3D12 = ::CreateBufferD3D12;
     table.CreateTextureD3D12 = ::CreateTextureD3D12;
+    table.CreateSwapChainD3D12 = ::CreateSwapChainD3D12;
     table.CreateMemoryD3D12 = ::CreateMemoryD3D12;
     table.CreateFenceD3D12 = ::CreateFenceD3D12;
     table.CreateAccelerationStructureD3D12 = ::CreateAccelerationStructureD3D12;
@@ -2612,6 +2638,10 @@ static Result NRI_CALL CreateBufferVK(Device& device, const BufferVKDesc& buffer
     return ((DeviceVal&)device).CreateBuffer(bufferVKDesc, buffer);
 }
 
+static Result NRI_CALL CreateSwapChainVK(Device& device, const SwapChainVKDesc& swapChainVKDesc, SwapChain*& swapChain) {
+    return ((DeviceVal&)device).CreateSwapChain(swapChainVKDesc, swapChain);
+}
+
 static Result NRI_CALL CreateTextureVK(Device& device, const TextureVKDesc& textureVKDesc, Texture*& texture) {
     return ((DeviceVal&)device).CreateTexture(textureVKDesc, texture);
 }
@@ -2669,6 +2699,7 @@ Result DeviceVal::FillFunctionTable(WrapperVKInterface& table) const {
     table.CreateDescriptorPoolVK = ::CreateDescriptorPoolVK;
     table.CreateBufferVK = ::CreateBufferVK;
     table.CreateTextureVK = ::CreateTextureVK;
+    table.CreateSwapChainVK = ::CreateSwapChainVK;
     table.CreateMemoryVK = ::CreateMemoryVK;
     table.CreatePipelineVK = ::CreatePipelineVK;
     table.CreateQueryPoolVK = ::CreateQueryPoolVK;

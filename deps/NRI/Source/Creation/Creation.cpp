@@ -22,6 +22,11 @@
 #    include <dxgidebug.h>
 #endif
 
+#if (NRI_ENABLE_D3D11_SUPPORT || NRI_ENABLE_D3D12_SUPPORT)
+#    include <winternl.h> // NTSTATUS, used by d3dkmthk.h
+#    include <d3dkmthk.h>
+#endif
+
 #if NRI_ENABLE_VK_SUPPORT
 #    include <vulkan/vulkan.h>
 #endif
@@ -39,6 +44,7 @@ using namespace nri;
 Result CreateDeviceNONE(const DeviceCreationDesc& deviceCreationDesc, DeviceBase*& device);
 Result CreateDeviceD3D11(const DeviceCreationDesc& deviceCreationDesc, const DeviceCreationD3D11Desc& deviceCreationDescD3D11, DeviceBase*& device);
 Result CreateDeviceD3D12(const DeviceCreationDesc& deviceCreationDesc, const DeviceCreationD3D12Desc& deviceCreationDescD3D12, DeviceBase*& device);
+Result ApplyAgilitySdkPathD3D12(const char* agilitySdkPath, const CallbackInterface* callbackInterface);
 Result CreateDeviceVK(const DeviceCreationDesc& deviceCreationDesc, const DeviceCreationVKDesc& deviceCreationDescVK, DeviceBase*& device);
 Result CreateDeviceWGPU(const DeviceCreationDesc& deviceCreationDesc, DeviceBase*& device);
 Result CreateDeviceMetal(const DeviceCreationDesc& deviceCreationDesc, const DeviceCreationMetalDesc& deviceCreationMetalDesc, DeviceBase*& device);
@@ -185,6 +191,30 @@ static int SortAdapters(const void* pa, const void* pb) {
 
 #if (NRI_ENABLE_D3D11_SUPPORT || NRI_ENABLE_D3D12_SUPPORT)
 
+// Indirect-display drivers (remote and virtual monitors) register display-only adapters that DXGI reports with
+// the description of the GPU rendering for them. Devices created on them work, but vendor runtimes reject them (NGX:
+// "unsupported hw"), and they duplicate the real adapter's identity. Enumeration exposes only render-capable adapters.
+static inline bool IsDisplayOnlyAdapter(const LUID& luid) {
+    D3DKMT_OPENADAPTERFROMLUID openAdapter = {};
+    openAdapter.AdapterLuid = luid;
+    if (D3DKMTOpenAdapterFromLuid(&openAdapter) != 0)
+        return false;
+
+    D3DKMT_ADAPTERTYPE adapterType = {};
+    D3DKMT_QUERYADAPTERINFO query = {};
+    query.hAdapter = openAdapter.hAdapter;
+    query.Type = KMTQAITYPE_ADAPTERTYPE;
+    query.pPrivateDriverData = &adapterType;
+    query.PrivateDriverDataSize = sizeof(adapterType);
+    const bool isDisplayOnly = D3DKMTQueryAdapterInfo(&query) == 0 && !adapterType.RenderSupported;
+
+    D3DKMT_CLOSEADAPTER closeAdapter = {};
+    closeAdapter.hAdapter = openAdapter.hAdapter;
+    D3DKMTCloseAdapter(&closeAdapter);
+
+    return isDisplayOnly;
+}
+
 static inline void UpdateAdaptersD3D(AdapterDesc* adapterDescs, uint32_t& adapterDescNum, LUID* precreatedLuid, bool countOnly = false, GraphicsAPI desiredGraphicsAPIs = GraphicsAPI::D3D11 | GraphicsAPI::D3D12) {
     ComPtr<IDXGIFactory4> dxgifactory;
     if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&dxgifactory))))
@@ -198,6 +228,9 @@ static inline void UpdateAdaptersD3D(AdapterDesc* adapterDescs, uint32_t& adapte
 
         DXGI_ADAPTER_DESC1 desc = {};
         if (FAILED(adapter->GetDesc1(&desc)))
+            continue;
+
+        if (!precreatedLuid && IsDisplayOnlyAdapter(desc.AdapterLuid))
             continue;
 
         // Logic: append unique or wait for "precreated"
@@ -907,6 +940,12 @@ NRI_API Result NRI_CALL nriCreateDevice(const DeviceCreationDesc& deviceCreation
     std::array<AdapterDesc, ADAPTER_MAX_NUM> adapterDescs = {};
     AdapterDesc adapterDesc = {};
     if (!modifiedDeviceCreationDesc.adapterDesc) {
+#if NRI_ENABLE_AGILITY_SDK_SUPPORT
+        // Select the requested Agility SDK before the probes can load the system runtime
+        if (modifiedDeviceCreationDesc.graphicsAPI == GraphicsAPI::D3D12)
+            ApplyAgilitySdkPathD3D12(modifiedDeviceCreationDesc.d3d12AgilitySdkPath, &modifiedDeviceCreationDesc.callbackInterface);
+#endif
+
         // A VK device needs the VK pass only; the D3D pass would create D3D12 devices and keep "D3D12Core.dll" loaded. A D3D12 adapter desc depends on the VK pass (queue counts), so other APIs probe everything
         GraphicsAPI desiredGraphicsAPIs = modifiedDeviceCreationDesc.graphicsAPI == GraphicsAPI::VK ? GraphicsAPI::VK : GraphicsAPI::ALL;
         nriEnumerateAdapters(adapterDescs.data(), adapterDescNum, desiredGraphicsAPIs);
@@ -960,8 +999,13 @@ NRI_API Result NRI_CALL nriCreateDevice(const DeviceCreationDesc& deviceCreation
 #endif
 
 #if NRI_ENABLE_D3D12_SUPPORT
-    if (modifiedDeviceCreationDesc.graphicsAPI == GraphicsAPI::D3D12)
+    if (modifiedDeviceCreationDesc.graphicsAPI == GraphicsAPI::D3D12) {
+#    if NRI_ENABLE_AGILITY_SDK_SUPPORT
+        if (deviceCreationDesc.adapterDesc)
+            ApplyAgilitySdkPathD3D12(modifiedDeviceCreationDesc.d3d12AgilitySdkPath, &modifiedDeviceCreationDesc.callbackInterface);
+#    endif
         result = CreateDeviceD3D12(modifiedDeviceCreationDesc, {}, deviceImpl);
+    }
 #endif
 
 #if NRI_ENABLE_VK_SUPPORT
@@ -1355,6 +1399,14 @@ NRI_API Result NRI_CALL nriEnumerateAdapters(AdapterDesc* outAdapterDescs, uint3
         outAdapterDescNum = adapterDescNum;
 
     return outAdapterDescNum == 0 ? Result::UNSUPPORTED : Result::SUCCESS;
+}
+
+NRI_API Result NRI_CALL nriSetD3D12AgilitySdkPath(const char* d3d12AgilitySdkPath) {
+#if NRI_ENABLE_AGILITY_SDK_SUPPORT
+    return ApplyAgilitySdkPathD3D12(d3d12AgilitySdkPath, nullptr);
+#else
+    return d3d12AgilitySdkPath ? Result::UNSUPPORTED : Result::SUCCESS;
+#endif
 }
 
 NRI_API void NRI_CALL nriReportLiveObjects() {
