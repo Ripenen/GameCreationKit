@@ -15,10 +15,6 @@
 
 namespace gck {
 
-namespace ecs {
-class EcsWorld;
-}
-
 struct TerrainDesc {
     std::uint32_t resolution = 257;       // Vertex grid side N (N x N samples, N >= 4).
     std::uint32_t chunkQuads = 64;        // Quads per render chunk side (4x4 chunks for 257x257).
@@ -56,10 +52,8 @@ public:
     GCK_ENGINE_API static PreparedTerrain PrepareCpu(TerrainDesc desc);
     GCK_ENGINE_API Terrain(SceneRenderer3D& renderer, Physics& physics, std::vector<Object3D>& objects,
         TerrainDesc desc);
-    GCK_ENGINE_API Terrain(SceneRenderer3D& renderer, Physics& physics, ecs::EcsWorld& world,
-        TerrainDesc desc, std::uint64_t parentEntityId = 0);
-    GCK_ENGINE_API Terrain(SceneRenderer3D& renderer, Physics& physics, ecs::EcsWorld& world,
-        PreparedTerrain&& prepared, std::uint64_t parentEntityId = 0);
+    GCK_ENGINE_API Terrain(SceneRenderer3D& renderer, Physics& physics, std::vector<Object3D>& objects,
+        PreparedTerrain&& prepared);
     GCK_ENGINE_API ~Terrain();
 
     Terrain(const Terrain&) = delete;
@@ -76,17 +70,14 @@ public:
     Vec3 Origin() const noexcept { return origin_; }
     std::span<const float> Heights() const noexcept { return heights_; }
     BodyId ColliderBody() const noexcept { return colliderBody_; }
-    std::uint64_t RootEntityId() const noexcept { return rootEntityId_; }
+    std::span<const MeshHandle> ChunkMeshes() const noexcept { return chunkMeshes_; }
 
 private:
-    void BuildFromPrepared(PreparedTerrain&& prepared, std::vector<Object3D>* outObjects, ecs::EcsWorld* outWorld,
-        std::uint64_t parentEntityId);
+    void BuildFromPrepared(PreparedTerrain&& prepared, std::vector<Object3D>& outObjects);
     void ReleaseResources() noexcept;
 
     SceneRenderer3D* renderer_ = nullptr;
     Physics* physics_ = nullptr;
-    ecs::EcsWorld* ecsWorld_ = nullptr;
-    std::uint64_t rootEntityId_ = 0;
     BodyId colliderBody_{};
     std::vector<MeshHandle> chunkMeshes_;
     std::uint32_t resolution_ = 0;

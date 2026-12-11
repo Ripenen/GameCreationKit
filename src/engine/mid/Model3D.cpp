@@ -6,8 +6,6 @@
 #include "mid/Mesh3D.hpp"
 #include "mid/Shadow.hpp"
 #include "mid/TextureLoader.hpp"
-#include "mid/ecs/EcsComponents.hpp"
-#include "mid/ecs/EcsWorld.hpp"
 
 #include <meshoptimizer.h>
 
@@ -618,92 +616,6 @@ void Model3D::BindAnimator(std::span<Object3D> objects, std::size_t firstIndex, 
                 *existing = pose;
             } else {
                 objects[firstIndex + i].AddExtension<SkinnedPose>(pose);
-            }
-        }
-    }
-}
-
-std::uint64_t Model3D::SpawnEntities(
-    ecs::EcsWorld& world,
-    const Transform3D& rootTransform,
-    const char* name,
-    std::uint64_t parentEntityId,
-    Color3f colorTint,
-    bool isViewmodel,
-    std::vector<std::uint64_t>* outPartEntities) const {
-    flecs::world& fw = world.Raw();
-    flecs::entity root{};
-    if (parentEntityId != 0) {
-        const flecs::entity parentEnt(fw, parentEntityId);
-        if (parentEnt.is_alive()) {
-            root = name ? fw.entity(name).child_of(parentEnt) : fw.entity().child_of(parentEnt);
-        }
-    }
-    if (!root.is_valid()) {
-        root = name ? fw.entity(name) : fw.entity();
-    }
-
-    root.set<ecs::LocalTransform>({rootTransform})
-        .set<ecs::WorldTransform>({rootTransform});
-    if (isViewmodel) {
-        root.add<ecs::ViewmodelTag>();
-    }
-
-    if (outPartEntities) {
-        outPartEntities->clear();
-        outPartEntities->reserve(parts_.size());
-    }
-
-    for (std::size_t i = 0; i < parts_.size(); ++i) {
-        const ModelPart3D& part = parts_[i];
-        flecs::entity partEnt = fw.entity().child_of(root);
-        if (!part.name.empty()) {
-            partEnt.set_name(part.name.c_str());
-        }
-        partEnt.set<ecs::LocalTransform>({part.localTransform})
-            .set<ecs::WorldTransform>({CombineTransform3D(rootTransform, part.localTransform)})
-            .set<ecs::MeshRenderer>({
-                .mesh = part.mesh,
-                .material = part.material,
-                .colorTint = colorTint,
-                .visible = true,
-            });
-        if (isViewmodel) {
-            partEnt.add<ecs::ViewmodelTag>();
-        }
-        if (part.skinIndex >= 0) {
-            partEnt.set<ecs::SkinnedMeshComponent>({
-                .pose = {},
-                .skinIndex = part.skinIndex,
-                .active = false,
-            });
-        }
-        if (outPartEntities) {
-            outPartEntities->push_back(partEnt.id());
-        }
-    }
-
-    return root.id();
-}
-
-void Model3D::BindAnimatorEntities(
-    ecs::EcsWorld& world,
-    std::span<const std::uint64_t> partEntities,
-    const Animator& animator,
-    std::int32_t skinIndex,
-    float boundsPadding) const noexcept {
-    const std::size_t count = std::min(parts_.size(), partEntities.size());
-    const SkinnedPose pose = animator.BuildSkinnedPose(boundsPadding);
-    flecs::world& fw = world.Raw();
-    for (std::size_t i = 0; i < count; ++i) {
-        if (parts_[i].skinIndex >= 0 && (skinIndex < 0 || parts_[i].skinIndex == skinIndex)) {
-            const flecs::entity partEnt(fw, partEntities[i]);
-            if (partEnt.is_alive()) {
-                partEnt.set<ecs::SkinnedMeshComponent>({
-                    .pose = pose,
-                    .skinIndex = parts_[i].skinIndex,
-                    .active = true,
-                });
             }
         }
     }

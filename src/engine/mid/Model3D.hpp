@@ -19,10 +19,6 @@
 
 namespace gck {
 
-namespace ecs {
-class EcsWorld;
-}
-
 struct ModelPart3D {
     MeshHandle mesh{};
     std::shared_ptr<Material> material;
@@ -148,25 +144,9 @@ public:
     GCK_ENGINE_API void UpdateInstances(std::span<Object3D> objects, std::size_t firstIndex,
         const Transform3D& rootTransform) const noexcept;
 
-    // Spawns a root Flecs entity and one child entity per ModelPart3D (ChildOf hierarchy).
-    GCK_ENGINE_API std::uint64_t SpawnEntities(
-        ecs::EcsWorld& world,
-        const Transform3D& rootTransform = {},
-        const char* name = nullptr,
-        std::uint64_t parentEntityId = 0,
-        Color3f colorTint = {1.0f, 1.0f, 1.0f},
-        bool isViewmodel = false,
-        std::vector<std::uint64_t>* outPartEntities = nullptr) const;
-
     GCK_ENGINE_API Animator CreateAnimator(std::size_t skeletonIndex = 0) const;
     GCK_ENGINE_API void BindAnimator(std::span<Object3D> objects, std::size_t firstIndex, const Animator& animator,
         std::int32_t skinIndex = 0, float boundsPadding = 0.5f) const noexcept;
-    GCK_ENGINE_API void BindAnimatorEntities(
-        ecs::EcsWorld& world,
-        std::span<const std::uint64_t> partEntities,
-        const Animator& animator,
-        std::int32_t skinIndex = 0,
-        float boundsPadding = 0.5f) const noexcept;
 
 private:
     SceneRenderer3D* renderer_ = nullptr;

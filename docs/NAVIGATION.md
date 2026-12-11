@@ -5,8 +5,8 @@
 ## Корневая структура
 
 - [`CMakeLists.txt`](../CMakeLists.txt) — корень сборки CMake (Windows, C++20, опция `GCK_ENABLE_MCP`).
-- [`deps/`](../deps/CMakeLists.txt) — внешние библиотеки ([реестр версий](../deps/VERSIONS.md)): `NRI`, `JoltPhysics`, `meshoptimizer`, `ozz-animation`, `recastnavigation`, `flecs`, `miniaudio`, `bc7enc_rdo`, `stb`, `cgltf`, `tinyobjloader`, `ufbx`, `earcut`, `smaa`, `nlohmann_json` (только в Debug при `GCK_ENABLE_MCP=ON`).
-- [`src/engine/`](engine/README.md) — исходный код `Engine.dll` (**108 C++-файлов**, см. [справочник API](engine/README.md)).
+- [`deps/`](../deps/CMakeLists.txt) — внешние библиотеки ([реестр версий](../deps/VERSIONS.md)): `NRI`, `JoltPhysics`, `meshoptimizer`, `ozz-animation`, `recastnavigation`, `miniaudio`, `bc7enc_rdo`, `stb`, `cgltf`, `tinyobjloader`, `ufbx`, `earcut`, `smaa`, `nlohmann_json` (только в Debug при `GCK_ENABLE_MCP=ON`).
+- [`src/engine/`](engine/README.md) — исходный код `Engine.dll` (**107 C++-файлов**, см. [справочник API](engine/README.md)).
 - [`src/engine/shaders/`](../src/engine/shaders/CMakeLists.txt) — HLSL-шейдеры Shader Model 6.0, компилируемые `dxc` на этапе сборки в C++-заголовки.
 - [`src/tools/cooker/`](../src/tools/cooker/CMakeLists.txt) — консольный инструмент `GckCooker.exe` для приготовления ассетов в `.gtex`/`.gmdl`/`.gskel`/`.ganim` и упаковки в `.gpack`.
 - [`docs/`](engine/README.md) — документация архитектуры и API движка.
@@ -18,7 +18,7 @@
 | Entry & API | `src/engine/` | [api_entry.md](engine/api_entry.md) | Граница `Engine.dll`, интерфейс `IGame`, главный цикл `RunEngine`. |
 | Core | `src/engine/core/` | [core.md](engine/core.md) | Бинарные форматы ассетов, `.gpack` VFS, `JobSystem`, математика `Math3D`, `ExtensionSet`, `InputState`, `RangeAllocator`, хендлы. |
 | Platform & Low | `src/engine/platform/`, `src/engine/low/` | [platform_low.md](engine/platform_low.md) | Win32-окно (`WS_POPUP`, Raw Input, DPI), RAII `NriUnique` и `GpuContext` поверх NRI D3D12 (PIMPL, отложенное удаление ресурсов). |
-| Mid | `src/engine/mid/`, `src/engine/mid/ecs/` | [mid.md](engine/mid.md) | Flecs ECS, 3D-сцена/модели/анимации (`ozz`), физика (`Jolt`), навигация (`Recast/Detour`), аудио (`miniaudio`), террейн, персонаж, частицы, 2D-спрайты/текст/UI, `McpServer`. |
+| Mid | `src/engine/mid/` | [mid.md](engine/mid.md) | 3D-сцена/модели/анимации (`ozz`), физика (`Jolt`), навигация (`Recast/Detour`), аудио (`miniaudio`), террейн, персонаж, частицы, 2D-спрайты/текст/UI, `McpServer`. |
 | Renderer3D | `src/engine/mid/renderer3d/` | [renderer3d.md](engine/renderer3d.md) | Внутренние проходы `SceneRenderer3D`: кольцевые GPU-буферы, `ResourceStore3D`, IBL, тени + `ShadowSystem3D`, Temporal Shadow, скиннинг, постобработка (SSAO/Bloom/SMAA/FXAA), частицы. |
 
 ## Шейдеры (`src/engine/shaders/`)
