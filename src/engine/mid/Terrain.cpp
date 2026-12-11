@@ -2,10 +2,6 @@
 
 #include "mid/Mesh3D.hpp"
 #include "mid/Shadow.hpp"
-#include "mid/ecs/EcsComponents.hpp"
-#include "mid/ecs/EcsWorld.hpp"
-
-#include <cstdio>
 
 #include <algorithm>
 #include <cmath>
@@ -290,19 +286,13 @@ TerrainCellSample SampleTerrainCell(std::span<const float> heights, std::uint32_
     };
 }
 
-struct PreparedTerrainChunk {
-    std::uint32_t chunkX = 0;
-    std::uint32_t chunkZ = 0;
-    TerrainChunkMeshData meshData;
-};
-
 } // namespace
 
 struct PreparedTerrain::Data {
     TerrainDesc desc;
     float cellX = 1.0f;
     float cellZ = 1.0f;
-    std::vector<PreparedTerrainChunk> chunks;
+    std::vector<TerrainChunkMeshData> chunks;
 };
 
 PreparedTerrain::PreparedTerrain() noexcept = default;
@@ -340,19 +330,13 @@ PreparedTerrain Terrain::PrepareCpu(TerrainDesc desc) {
     data.chunks.reserve(static_cast<std::size_t>(chunksPerAxis) * chunksPerAxis);
 
     std::vector<std::pair<std::uint64_t, TerrainChunkMeshData>> indexCache;
-    std::uint32_t chunkZIdx = 0;
-    for (std::uint32_t startZ = 0; startZ < totalQuads; startZ += chunkQuads, ++chunkZIdx) {
+    for (std::uint32_t startZ = 0; startZ < totalQuads; startZ += chunkQuads) {
         const std::uint32_t endZ = std::min(startZ + chunkQuads, totalQuads);
-        std::uint32_t chunkXIdx = 0;
-        for (std::uint32_t startX = 0; startX < totalQuads; startX += chunkQuads, ++chunkXIdx) {
+        for (std::uint32_t startX = 0; startX < totalQuads; startX += chunkQuads) {
             const std::uint32_t endX = std::min(startX + chunkQuads, totalQuads);
-            data.chunks.push_back(PreparedTerrainChunk{
-                .chunkX = chunkXIdx,
-                .chunkZ = chunkZIdx,
-                .meshData = BuildChunkMeshWithLods(
-                    desc.heights, normals, desc.resolution, startX, startZ, endX, endZ,
-                    desc.origin, cellX, cellZ, desc.uvWorldScale, indexCache),
-            });
+            data.chunks.push_back(BuildChunkMeshWithLods(
+                desc.heights, normals, desc.resolution, startX, startZ, endX, endZ,
+                desc.origin, cellX, cellZ, desc.uvWorldScale, indexCache));
         }
     }
 
@@ -362,23 +346,16 @@ PreparedTerrain Terrain::PrepareCpu(TerrainDesc desc) {
 
 Terrain::Terrain(SceneRenderer3D& renderer, Physics& physics, std::vector<Object3D>& objects, TerrainDesc desc)
     : renderer_(&renderer), physics_(&physics) {
-    BuildFromPrepared(PrepareCpu(std::move(desc)), &objects, nullptr, 0);
+    BuildFromPrepared(PrepareCpu(std::move(desc)), objects);
 }
 
-Terrain::Terrain(SceneRenderer3D& renderer, Physics& physics, ecs::EcsWorld& world,
-    TerrainDesc desc, std::uint64_t parentEntityId)
-    : renderer_(&renderer), physics_(&physics), ecsWorld_(&world) {
-    BuildFromPrepared(PrepareCpu(std::move(desc)), nullptr, &world, parentEntityId);
+Terrain::Terrain(SceneRenderer3D& renderer, Physics& physics, std::vector<Object3D>& objects,
+    PreparedTerrain&& prepared)
+    : renderer_(&renderer), physics_(&physics) {
+    BuildFromPrepared(std::move(prepared), objects);
 }
 
-Terrain::Terrain(SceneRenderer3D& renderer, Physics& physics, ecs::EcsWorld& world,
-    PreparedTerrain&& prepared, std::uint64_t parentEntityId)
-    : renderer_(&renderer), physics_(&physics), ecsWorld_(&world) {
-    BuildFromPrepared(std::move(prepared), nullptr, &world, parentEntityId);
-}
-
-void Terrain::BuildFromPrepared(PreparedTerrain&& prepared, std::vector<Object3D>* outObjects, ecs::EcsWorld* outWorld,
-    std::uint64_t parentEntityId) {
+void Terrain::BuildFromPrepared(PreparedTerrain&& prepared, std::vector<Object3D>& outObjects) {
     if (!prepared.data_) {
         throw std::invalid_argument("Terrain::BuildFromPrepared requires valid PreparedTerrain");
     }
@@ -393,6 +370,7 @@ void Terrain::BuildFromPrepared(PreparedTerrain&& prepared, std::vector<Object3D
     origin_ = desc.origin;
     heights_ = std::move(desc.heights);
 
+    const std::size_t initialObjectCount = outObjects.size();
     try {
         colliderBody_ = physics_->AddHeightField(HeightFieldColliderDesc{
             .samples = heights_,
@@ -404,34 +382,7 @@ void Terrain::BuildFromPrepared(PreparedTerrain&& prepared, std::vector<Object3D
         });
 
         chunkMeshes_.reserve(data->chunks.size());
-        const std::size_t initialObjectCount = outObjects ? outObjects->size() : 0u;
-        if (outObjects) {
-            outObjects->reserve(initialObjectCount + data->chunks.size());
-        }
-
-        flecs::entity terrainRoot{};
-        if (outWorld) {
-            flecs::world& fw = outWorld->Raw();
-            if (parentEntityId != 0) {
-                const flecs::entity parentEnt(fw, parentEntityId);
-                if (parentEnt.is_alive()) {
-                    terrainRoot = fw.entity().child_of(parentEnt);
-                }
-            }
-            if (!terrainRoot.is_valid()) {
-                terrainRoot = fw.entity();
-            }
-            terrainRoot.set<ecs::LocalTransform>({})
-                .set<ecs::WorldTransform>({});
-            if (colliderBody_.IsValid()) {
-                terrainRoot.set<ecs::RigidBodyComponent>({
-                    .bodyId = colliderBody_,
-                    .motionType = MotionType::Static,
-                    .syncFromPhysics = false,
-                });
-            }
-            rootEntityId_ = terrainRoot.id();
-        }
+        outObjects.reserve(initialObjectCount + data->chunks.size());
 
         const Shadow terrainShadow{
             .cast = true,
@@ -441,33 +392,17 @@ void Terrain::BuildFromPrepared(PreparedTerrain&& prepared, std::vector<Object3D
             .strength = 0.90f,
         };
 
-        for (const PreparedTerrainChunk& chunk : data->chunks) {
+        for (const TerrainChunkMeshData& chunkMeshData : data->chunks) {
             const MeshHandle mesh = renderer_->RegisterMeshWithLods(
-                chunk.meshData.baseMesh, chunk.meshData.extraLods, chunk.meshData.baseMinScreenSize);
+                chunkMeshData.baseMesh, chunkMeshData.extraLods, chunkMeshData.baseMinScreenSize);
             chunkMeshes_.push_back(mesh);
 
-            if (outObjects) {
-                Object3D chunkObj(mesh, Transform3D{}, desc.material);
-                chunkObj.AddExtension<Shadow>(terrainShadow);
-                outObjects->push_back(std::move(chunkObj));
-            }
-            if (outWorld && terrainRoot.is_alive()) {
-                char chunkName[48]{};
-                std::snprintf(chunkName, sizeof(chunkName), "TerrainChunk_%u_%u", chunk.chunkX, chunk.chunkZ);
-                outWorld->Raw().entity()
-                    .child_of(terrainRoot)
-                    .set_name(chunkName)
-                    .set<ecs::LocalTransform>({})
-                    .set<ecs::WorldTransform>({})
-                    .set<ecs::MeshRenderer>({
-                        .mesh = mesh,
-                        .material = desc.material,
-                        .colorTint = {1.0f, 1.0f, 1.0f},
-                        .visible = true,
-                    });
-            }
+            Object3D chunkObj(mesh, Transform3D{}, desc.material);
+            chunkObj.AddExtension<Shadow>(terrainShadow);
+            outObjects.push_back(std::move(chunkObj));
         }
     } catch (...) {
+        outObjects.resize(initialObjectCount);
         ReleaseResources();
         throw;
     }
@@ -480,8 +415,6 @@ Terrain::~Terrain() {
 Terrain::Terrain(Terrain&& other) noexcept
     : renderer_(std::exchange(other.renderer_, nullptr)),
       physics_(std::exchange(other.physics_, nullptr)),
-      ecsWorld_(std::exchange(other.ecsWorld_, nullptr)),
-      rootEntityId_(std::exchange(other.rootEntityId_, 0u)),
       colliderBody_(std::exchange(other.colliderBody_, BodyId{})),
       chunkMeshes_(std::move(other.chunkMeshes_)),
       resolution_(std::exchange(other.resolution_, 0u)),
@@ -497,8 +430,6 @@ Terrain& Terrain::operator=(Terrain&& other) noexcept {
         ReleaseResources();
         renderer_ = std::exchange(other.renderer_, nullptr);
         physics_ = std::exchange(other.physics_, nullptr);
-        ecsWorld_ = std::exchange(other.ecsWorld_, nullptr);
-        rootEntityId_ = std::exchange(other.rootEntityId_, 0u);
         colliderBody_ = std::exchange(other.colliderBody_, BodyId{});
         chunkMeshes_ = std::move(other.chunkMeshes_);
         resolution_ = std::exchange(other.resolution_, 0u);
@@ -513,14 +444,6 @@ Terrain& Terrain::operator=(Terrain&& other) noexcept {
 }
 
 void Terrain::ReleaseResources() noexcept {
-    if (ecsWorld_ && rootEntityId_ != 0) {
-        const flecs::entity root(ecsWorld_->Raw(), rootEntityId_);
-        if (root.is_alive()) {
-            root.destruct();
-        }
-        rootEntityId_ = 0;
-        ecsWorld_ = nullptr;
-    }
     if (physics_ && colliderBody_.IsValid()) {
         physics_->RemoveBody(colliderBody_);
         colliderBody_ = BodyId{};

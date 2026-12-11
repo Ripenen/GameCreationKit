@@ -70,10 +70,6 @@ target_include_directories(miniaudio SYSTEM INTERFACE "${CMAKE_CURRENT_SOURCE_DI
 add_library(smaa INTERFACE)
 target_include_directories(smaa SYSTEM INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/smaa")
 
-add_library(flecs_headers INTERFACE)
-target_include_directories(flecs_headers SYSTEM INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/flecs")
-target_compile_definitions(flecs_headers INTERFACE FLECS_NO_HTTP FLECS_NO_REST)
-
 add_subdirectory(ozz-animation)
 
 add_library(RecastNav STATIC

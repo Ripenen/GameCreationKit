@@ -1,87 +1,8 @@
 # Слой Mid (`src/engine/mid/`)
 
-Высокоуровневые подсистемы движка: Flecs ECS (`mid/ecs/`), скелетные анимации, звук, физика, террейн, контроллер персонажа, загрузка моделей/текстур/шрифтов, частицы, 2D-рендер спрайтов/текста/UI, 3D-рендерер сцены и отладочный MCP-сервер.
+Высокоуровневые подсистемы движка: скелетные анимации, звук, физика, террейн, контроллер персонажа, загрузка моделей/текстур/шрифтов, частицы, 2D-рендер спрайтов/текста/UI, 3D-рендерер сцены и отладочный MCP-сервер.
 
 *(Внутренние компоненты 3D-рендерера из `src/engine/mid/renderer3d/` вынесены в [renderer3d.md](renderer3d.md).)*
-
----
-
-## `src/engine/mid/ecs/EcsComponents.hpp`
-
-**Назначение:** Объявление фаз пайплайна, тегов, иерархических/рендерных/физических/навигационных/сериализуемых компонентов и синглтонов мира Flecs v4.  
-**Пространство имён:** `gck::ecs`  
-**Ключевые типы:**
-- **Фазы пайплайна (в порядке выполнения):** `PhaseInput`, `PhasePhysics`, `PhaseGameplay`, `PhaseAnimation`, `PhaseTransform`, `PhaseRenderExtract`.
-- **Теги:** `SceneRootTag`, `SerializableTag`, `ViewmodelTag`, `HiddenTag`.
-- **Иерархия трансформаций (`flecs::ChildOf`):** `LocalTransform` (`Transform3D value`), `WorldTransform` (`Transform3D value`).
-- **Рендер и анимация:** `MeshRenderer` (`mesh`, `material`, `colorTint`, `visible`), `SkinnedMeshComponent` (`SkinnedPose pose`, `skinIndex`, `active`), `AnimatorComponent` (`animator`, `ownedAnimator`, `boundsPadding`, `autoUpdate`), `LocalLightComponent` (`LocalLight light`, `active`), `GlobalLightComponent` (`GlobalLight light`, `sunAngle`, `orbitEnabled`).
-- **Физика и навигация:** `RigidBodyComponent` (`BodyId bodyId`, `MotionType motionType`, `syncFromPhysics`), `NavObstacleComponent` (`NavObstacleId obstacleId`, `halfExtents`, `lastPosition`, `lastYaw`, `currentSpeedMps`, `disableAboveSpeedMps`, `enableBelowSpeedMps`, `moveThreshold`, `yawThresholdRad`, `active`).
-- **Сериализуемые метаданные и конфиги (`FLECS_META`):** `SceneEntityMeta` (`kind`, `assetPath`, `tag`), `TerrainConfigComponent`, `SunConfigComponent`, `SpawnPointComponent`.
-- **Синглтоны мира:** `EngineServices` (`renderer`, `physics`, `audio`, `jobs`, `navMesh`, `input`, `window`), `FrameContext` (`dt`, `aspect`, `physicsAlpha`, `cursorLocked`, `controlsEnabled`, `mcpFreeCamera`), `RenderExtractState` (`std::vector<Object3D> worldObjects`, `viewmodelObjects`, `std::vector<LocalLight> localLights`).
-
----
-
-## `src/engine/mid/ecs/EcsSystems.hpp`
-
-**Назначение:** Регистрация встроенных ECS-систем `Engine.dll` в мире Flecs.  
-**Пространство имён:** `gck::ecs`  
-**Ключевые типы и функции:**
-- `struct RegisteredEngineSystems` — хэндлы `flecs::entity`: `physicsSync`, `navObstacleSync`, `sunOrbit`, `animatorUpdate`, `transformHierarchy`, `renderExtract`.
-- `GCK_ENGINE_API RegisteredEngineSystems RegisterEngineSystems(flecs::world& world)` — регистрирует и связывает системные стадии движка.
-
----
-
-## `src/engine/mid/ecs/EcsSystems.cpp`
-
-**Назначение:** Реализация встроенных систем движка: синхронизация Jolt (`PhysicsSyncSystem` в `PhasePhysics`), автоматическое управление и очистка динамических препятствий Detour (`NavObstacleSystem` в `PhasePhysics` + observer `NavObstacleCleanup` по `flecs::OnRemove` с проверкой `ecs_is_fini`), орбита солнца (`SunOrbitSystem` в `PhaseGameplay`), параллельное обновление аниматоров через `JobSystem` (`AnimatorUpdateSystem` в `PhaseAnimation`), каскадное распространение `LocalTransform` → `WorldTransform` по `flecs::ChildOf` (`TransformHierarchySystem` в `PhaseTransform`) и zero-allocation экстракция в `RenderExtractState` (`RenderExtractSystem` в `PhaseRenderExtract`).  
-**Пространство имён:** `gck::ecs`  
-**Ключевые внутренние сущности:** `AnimatorScratchState` (переиспользуемый буфер указателей `Animator*` без аллокаций в кадре), `(anon) void ExtractObjectList(const WorldTransform&, const MeshRenderer&, const SkinnedMeshComponent*, std::vector<Object3D>&)`.
-
----
-
-## `src/engine/mid/ecs/EcsWorld.hpp`
-
-**Назначение:** RAII-обёртка над `flecs::world` с регистрацией фаз, reflection-метаданных, синглтонов и систем движка.  
-**Пространство имён:** `gck::ecs`  
-### Класс `EcsWorld`
-- `GCK_ENGINE_API EcsWorld()`, `GCK_ENGINE_API ~EcsWorld()` — конструктор (вызывает `RegisterEngineModule()`) и деструктор.
-- `flecs::world& Raw() noexcept`, `const flecs::world& Raw() const noexcept` — прямой доступ к миру Flecs.
-- `GCK_ENGINE_API void SetServices(const EngineServices& services)`, `GCK_ENGINE_API EngineServices& Services() noexcept`, `GCK_ENGINE_API const EngineServices& Services() const noexcept` — доступ к синглтону `EngineServices`.
-- `GCK_ENGINE_API FrameContext& Frame() noexcept`, `GCK_ENGINE_API const FrameContext& Frame() const noexcept` — доступ к контексту кадра.
-- `GCK_ENGINE_API void Step(float dt)` — обновляет `FrameContext::dt` и выполняет `world_.progress(dt)`.
-- `GCK_ENGINE_API void SyncNavObstaclesNow(float dt = 0.016f)` — внеочередной запуск `navObstacleSync`.
-- `GCK_ENGINE_API void PropagateTransformsNow()` — внеочередной запуск `transformHierarchy`.
-- `GCK_ENGINE_API void ExtractRenderNow()` — внеочередной запуск `renderExtract`.
-- `GCK_ENGINE_API std::span<const Object3D> RenderObjects() const noexcept`, `ViewmodelObjects() const noexcept`, `LocalLights() const noexcept` — zero-alloc представления подготовленных списков кадра.
-- `GCK_ENGINE_API std::uint64_t EngineComponentIdLocalTransform() const noexcept` — эталонный ID `LocalTransform` в `Engine.dll` для runtime-проверки границы DLL.
-
----
-
-## `src/engine/mid/ecs/EcsWorld.cpp`
-
-**Назначение:** Реализация `EcsWorld::RegisterEngineModule()` и методов шага/извлечения данных. Регистрирует все 6 фаз пайплайна, opaque-рефлексию `std::string`, описания `Vec3`/`Quat`/`Color3f`/`Transform3D`/`LocalTransform`/`WorldTransform`/`SceneEntityMeta`/`TerrainConfigComponent`/`SunConfigComponent`/`SpawnPointComponent`, резервирует `RenderExtractState` (`512` мировых объектов, `32` viewmodel, `16` источников света) и вызывает `RegisterEngineSystems(world_)`.  
-**Пространство имён:** `gck::ecs`
-
----
-
-## `src/engine/mid/ecs/SceneSerializer.hpp`
-
-**Назначение:** API сериализации/десериализации иерархических сцен Flecs в JSON с поддержкой VFS (`assets/` и `assets.gpack`).  
-**Пространство имён:** `gck::ecs`  
-**Ключевые типы и функции:**
-- `struct SceneSerializeResult` (`bool ok`, `std::size_t entityCount`, `std::string error`).
-- `GCK_ENGINE_API std::string SerializeSceneToJson(const EcsWorld& world, flecs::entity sceneRoot)` — сериализует сущности с `SerializableTag` (через `ecs_iter_to_json` с полными путями и порядком parent-before-children).
-- `GCK_ENGINE_API SceneSerializeResult SaveSceneToFile(const EcsWorld& world, flecs::entity sceneRoot, const std::filesystem::path& filePath)`.
-- `GCK_ENGINE_API SceneSerializeResult DeserializeSceneFromJson(EcsWorld& world, flecs::entity sceneRoot, std::string_view jsonText)` — очищает потомков `sceneRoot` и загружает JSON через `ecs_world_from_json`.
-- `GCK_ENGINE_API SceneSerializeResult LoadSceneFromAsset(EcsWorld& world, flecs::entity sceneRoot, std::string_view assetPath)` — читает JSON-сцену через VFS (`ReadAssetBytes`).
-- `GCK_ENGINE_API SceneSerializeResult LoadSceneFromFile(EcsWorld& world, flecs::entity sceneRoot, const std::filesystem::path& filePath)`.
-
----
-
-## `src/engine/mid/ecs/SceneSerializer.cpp`
-
-**Назначение:** Реализация фильтра компонентов `IsSerializableReflectedComponent` (сохраняет `SerializableTag` и reflection-компоненты, исключая вычисляемый `WorldTransform` и runtime-only компоненты), `DestroyChildren`, `SerializeSceneToJson`, `SaveSceneToFile`, `DeserializeSceneFromJson`, `LoadSceneFromAsset` и `LoadSceneFromFile`.  
-**Пространство имён:** `gck::ecs`
 
 ---
 
@@ -550,10 +471,8 @@
 - `Vec3 BoundsMin() const noexcept`, `BoundsMax()`, `BoundsCenter()`, `BoundsSize()` — AABB-границы модели.
 - `GCK_ENGINE_API std::size_t AppendInstances(std::vector<Object3D>& outObjects, const Transform3D& rootTransform = {}, Color3f colorTint = {1.0f, 1.0f, 1.0f}) const` — добавляет по одному `Object3D` на каждую часть модели и возвращает стартовый индекс.
 - `GCK_ENGINE_API void UpdateInstances(std::span<Object3D> objects, std::size_t firstIndex, const Transform3D& rootTransform) const noexcept` — обновляет мировые трансформации инстансов без аллокаций.
-- `GCK_ENGINE_API std::uint64_t SpawnEntities(ecs::EcsWorld& world, const Transform3D& rootTransform = {}, const char* name = nullptr, std::uint64_t parentEntityId = 0, Color3f colorTint = {1.0f, 1.0f, 1.0f}, bool isViewmodel = false, std::vector<std::uint64_t>* outPartEntities = nullptr) const` — создаёт корневую сущность Flecs и дочерние сущности (`flecs::ChildOf`) для каждой `ModelPart3D` с компонентами `LocalTransform`, `WorldTransform`, `MeshRenderer` и опциональным `ViewmodelTag`.
 - `GCK_ENGINE_API Animator CreateAnimator(std::size_t skeletonIndex = 0) const` — создаёт `Animator` для указанного скелета модели.
 - `GCK_ENGINE_API void BindAnimator(std::span<Object3D> objects, std::size_t firstIndex, const Animator& animator, std::int32_t skinIndex = 0, float boundsPadding = 0.5f) const noexcept` — прикрепляет/обновляет `SkinnedPose` от `animator` на скиннинговых частях модели.
-- `GCK_ENGINE_API void BindAnimatorEntities(ecs::EcsWorld& world, std::span<const std::uint64_t> partEntities, const Animator& animator, std::int32_t skinIndex = 0, float boundsPadding = 0.5f) const noexcept` — привязывает `SkinnedMeshComponent` от `animator` к ECS-сущностям частей модели.
 
 ---
 
@@ -938,11 +857,11 @@
 ### Класс `Terrain`
 
 - `GCK_ENGINE_API static PreparedTerrain PrepareCpu(TerrainDesc desc)` — потокобезопасная подготовка нормалей и всех чанковых LOD-мешей на CPU (`PreparedTerrain::SetMaterial(...)` позволяет задать материал позже перед созданием `Terrain`).
-- `Terrain() = default`, `GCK_ENGINE_API Terrain(SceneRenderer3D& renderer, Physics& physics, std::vector<Object3D>& objects, TerrainDesc desc)`, `GCK_ENGINE_API Terrain(SceneRenderer3D& renderer, Physics& physics, ecs::EcsWorld& world, TerrainDesc desc, std::uint64_t parentEntityId = 0)` и перегрузка `GCK_ENGINE_API Terrain(SceneRenderer3D& renderer, Physics& physics, ecs::EcsWorld& world, PreparedTerrain&& prepared, std::uint64_t parentEntityId = 0)` — создают статический коллайдер `HeightFieldShape`, регистрируют чанковые меши (синхронно через `PrepareCpu` или из готового `PreparedTerrain`) и добавляют `Object3D` либо `TerrainChunks`/`TerrainChunk_x_z` в `EcsWorld`.
+- `Terrain() = default`, `GCK_ENGINE_API Terrain(SceneRenderer3D& renderer, Physics& physics, std::vector<Object3D>& objects, TerrainDesc desc)` и перегрузка `GCK_ENGINE_API Terrain(SceneRenderer3D& renderer, Physics& physics, std::vector<Object3D>& objects, PreparedTerrain&& prepared)` — создают статический коллайдер `HeightFieldShape`, регистрируют чанковые меши (синхронно через `PrepareCpu` или из готового `PreparedTerrain`) и добавляют `Object3D` с расширением `Shadow` в `objects`.
 - `GCK_ENGINE_API ~Terrain()`, `Terrain(Terrain&&) noexcept`, `Terrain& operator=(Terrain&&) noexcept` — RAII-управление мешами и физическим телом.
 - `GCK_ENGINE_API float SampleHeight(float worldX, float worldZ) const noexcept` — точная интерполяция высоты в точке мира с диагональю треугольников, согласованной с Jolt `HeightFieldShape`.
 - `GCK_ENGINE_API Vec3 SampleNormal(float worldX, float worldZ) const noexcept` — точная нормаль треугольника террейна в мировых координатах `(worldX, worldZ)`.
-- `std::uint32_t Resolution() const noexcept`, `float WorldSizeX() const noexcept`, `float WorldSizeZ() const noexcept`, `Vec3 Origin() const noexcept`, `std::span<const float> Heights() const noexcept`, `BodyId ColliderBody() const noexcept`, `std::uint64_t RootEntityId() const noexcept` — геттеры параметров террейна и корневой ECS-сущности.
+- `std::uint32_t Resolution() const noexcept`, `float WorldSizeX() const noexcept`, `float WorldSizeZ() const noexcept`, `Vec3 Origin() const noexcept`, `std::span<const float> Heights() const noexcept`, `BodyId ColliderBody() const noexcept`, `std::span<const MeshHandle> ChunkMeshes() const noexcept` — геттеры параметров террейна, коллайдера и зарегистрированных чанковых мешей.
 
 ---
 
@@ -955,8 +874,8 @@
 
 - `(anon) Vec4 ComputeTerrainTangent(...) noexcept` и `std::vector<Vec3> ComputeGridNormals(...)` — расчёт нормалей центральными разностями и тангентов по сетке высот.
 - `(anon) void AppendTransitionRing(...)`, `std::vector<std::uint32_t> BuildChunkIndicesForStep(...)`, `TerrainChunkMeshData BuildChunkMeshWithLods(...)` — построение индексных буферов (с кешированием по `(quadsX, quadsZ)` в `PrepareCpu`) для шагов 1, 2 и 4 с кольцами переходов и смещением вершин на `origin.y`.
-- `(anon) TerrainCellSample SampleTerrainCell(...) noexcept` и `struct PreparedTerrainChunk` — выборка 4 вершин ячейки с проверкой `std::isfinite` и `origin.y` в `SampleHeight`.
-- `Terrain::PrepareCpu`, `Terrain::BuildFromPrepared` (с откатом `ReleaseResources()` при исключении и дочерне-именованными Flecs-чанками), `void Terrain::ReleaseResources() noexcept`.
+- `(anon) TerrainCellSample SampleTerrainCell(...) noexcept` — выборка 4 вершин ячейки с проверкой `std::isfinite` и `origin.y` в `SampleHeight`.
+- `Terrain::PrepareCpu`, `Terrain::BuildFromPrepared` (с откатом `outObjects` и `ReleaseResources()` при исключении), `void Terrain::ReleaseResources() noexcept`.
 
 ---
 

@@ -54,8 +54,8 @@ endif()
 
 # Options
 set(NRI_AGILITY_SDK_DIR "AgilitySDK" CACHE STRING "Directory where Agility SDK will be copied relative to the directory with binaries")
-set(NRI_AGILITY_SDK_VERSION_MAJOR "620" CACHE STRING "Agility SDK major version") # 722 ("D3D12_ERROR_INVALID_REDIST" if Windows developer mode is not enabled)
-set(NRI_AGILITY_SDK_VERSION_MINOR "2" CACHE STRING "Agility SDK minor version") # 0-preview
+set(NRI_AGILITY_SDK_VERSION_MAJOR "621" CACHE STRING "Agility SDK major version") # 722 ("D3D12_ERROR_INVALID_REDIST" if Windows developer mode is not enabled)
+set(NRI_AGILITY_SDK_VERSION_MINOR "0" CACHE STRING "Agility SDK minor version") # 1-preview
 set(NRI_WGPU_VERSION "v29.0.1.1")
 set(NRI_SHADERS_PATH "${CMAKE_CURRENT_SOURCE_DIR}/_Shaders" CACHE STRING "Shader output path override")
 set(NRI_NVAPI_CUSTOM_PATH "" CACHE STRING "Path to a custom NVAPI library directory")
@@ -243,7 +243,7 @@ if(NRI_ENABLE_VK_SUPPORT)
         DOWNLOAD_EXTRACT_TIMESTAMP 1
         DOWNLOAD_NO_PROGRESS 1
         SOURCE_SUBDIR "ignore CMakeLists.txt"
-        URL "https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.368.zip"
+        URL "https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.369.zip" # 370+ removes "VK_KHR_portability_subset", which MoltenVK needs
     )
     list(APPEND DEPS vulkan_headers)
 
@@ -377,7 +377,7 @@ if(NRI_ENABLE_SHADERMAKE AND NOT TARGET ShaderMake)
         shadermake
         DOWNLOAD_EXTRACT_TIMESTAMP 1
         DOWNLOAD_NO_PROGRESS 1
-        URL "https://github.com/NVIDIA-RTX/ShaderMake/archive/4f1ffd56dac27fc3d620ad7efeee42b4dd71fa72.zip"
+        URL "https://github.com/NVIDIA-RTX/ShaderMake/archive/d7550f0fc69e724461eafbb0462467f2bec1b708.zip"
     )
     list(APPEND DEPS shadermake)
 endif()
@@ -488,6 +488,12 @@ target_include_directories(NRI_Shared
         "Include"
         "Source/Shared"
     PRIVATE
+        $<$<BOOL:${NRI_ENABLE_NVAPI}>:
+            "${nvapi_SOURCE_DIR}"
+        >
+        $<$<BOOL:${NRI_ENABLE_AMDAGS}>:
+            "${amdags_SOURCE_DIR}/ags_lib/inc"
+        >
         $<$<BOOL:${NRI_ENABLE_AGILITY_SDK_SUPPORT}>:
             ${agilitysdk_SOURCE_DIR}/build/native/include
         >
@@ -539,6 +545,8 @@ target_compile_features(NRI_Shared
 )
 target_link_libraries(NRI_Shared
     PRIVATE
+        $<$<BOOL:${WIN32}>:user32>
+        $<$<BOOL:${NRI_ENABLE_NVAPI}>:${NVAPI_LIB}>
         $<$<BOOL:${NRI_ENABLE_NGX_SDK}>:
             ${NGX_LIB}
         >
@@ -546,6 +554,16 @@ target_link_libraries(NRI_Shared
             ${xess_SOURCE_DIR}/lib/libxess.lib
         >
 )
+if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+    target_link_libraries(NRI_Shared PRIVATE "-framework CoreFoundation" "-framework CoreGraphics" objc)
+elseif(NRI_ENABLE_XLIB_SUPPORT)
+    find_package(X11 QUIET MODULE COMPONENTS X11_xcb xcb xcb_randr)
+    if(X11_FOUND)
+        target_compile_definitions(NRI_Shared PRIVATE NRI_HAS_XCB_RANDR=1)
+        target_include_directories(NRI_Shared SYSTEM PRIVATE "${X11_xcb_randr_INCLUDE_PATH}")
+        target_link_libraries(NRI_Shared PRIVATE X11::X11_xcb X11::xcb_randr)
+    endif()
+endif()
 set_target_properties(NRI_Shared
     PROPERTIES
         POSITION_INDEPENDENT_CODE ON           # enable PIC...
@@ -1027,7 +1045,7 @@ file(WRITE "${OUT}" "${DATA}")
                 list(APPEND INPUTS -D "IN=${METALLIB}")
             endif()
             list(APPEND COMMANDS
-                COMMAND "${NRI_XCRUN}" -sdk ${SDK} metal -std=metal4.0 ${VERSION_MIN} -c "${SOURCE}" -o "${AIR}"
+                COMMAND "${NRI_XCRUN}" -sdk ${SDK} metal -std=metal4.0 ${VERSION_MIN} -I "${CMAKE_CURRENT_SOURCE_DIR}/Include" -c "${SOURCE}" -o "${AIR}"
                 COMMAND "${NRI_XCRUN}" -sdk ${SDK} metallib "${AIR}" -o "${METALLIB}"
             )
         endforeach()
@@ -1036,7 +1054,7 @@ file(WRITE "${OUT}" "${DATA}")
             OUTPUT "${HEADER}"
             ${COMMANDS}
             COMMAND "${CMAKE_COMMAND}" ${INPUTS} -D "OUT=${HEADER}" -D "NAME=${NAME}" -P "${NRI_METALLIB_SCRIPT}"
-            DEPENDS "${SOURCE}" "${NRI_METALLIB_SCRIPT}"
+            DEPENDS "${SOURCE}" "${CMAKE_CURRENT_SOURCE_DIR}/Include/NRI.metal" "${NRI_METALLIB_SCRIPT}"
             VERBATIM
         )
         add_custom_target(NRI_Metal_${NAME}Shader
@@ -1312,6 +1330,9 @@ target_compile_definitions(NRI
 target_link_libraries(NRI
     PRIVATE
         NRI_Shared
+        $<$<OR:$<BOOL:${NRI_ENABLE_D3D11_SUPPORT}>,$<BOOL:${NRI_ENABLE_D3D12_SUPPORT}>>:
+            gdi32
+        >
         $<$<NOT:$<BOOL:${WIN32}>>:
             ${CMAKE_DL_LIBS}
         >

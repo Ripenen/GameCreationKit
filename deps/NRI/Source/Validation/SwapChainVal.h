@@ -15,6 +15,10 @@ struct SwapChainVal final : public ObjectVal {
 
     Result Create();
 
+    inline uint64_t GetNativeObject() const {
+        return GetSwapChainInterfaceImpl().GetSwapChainNativeObject(GetImpl());
+    }
+
     inline SwapChain* GetImpl() const {
         return (SwapChain*)m_Impl;
     }
@@ -27,7 +31,9 @@ struct SwapChainVal final : public ObjectVal {
     Result AcquireNextTexture(Fence& acquireSemaphore, uint32_t& textureIndex);
     Result WaitForPresent(uint64_t presentId);
     Result Present(Fence& releaseSemaphore, uint64_t presentId);
+    Result GetPresentTimings(PresentTiming* presentTimings, uint32_t& presentTimingNum);
     Result GetDisplayDesc(DisplayDesc& displayDesc) const;
+    Result GetDisplayRefreshInfo(DisplayRefreshInfo& displayRefreshInfo) const;
 
     Result SetLatencySleepMode(const LatencySleepMode& latencySleepMode);
     Result SetLatencyMarker(uint64_t presentId, LatencyMarker latencyMarker);

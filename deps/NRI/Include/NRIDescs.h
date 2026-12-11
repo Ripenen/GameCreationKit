@@ -439,7 +439,7 @@ NriBits(FormatSupportBits, uint32_t,
 //   - "StagesBits" of all subsequent GPU work that must wait until the barrier execution is finished (stages to halt until the barrier is executed)
 //   - "Layout" for textures
 // D3D12 enhanced texture barriers:
-//   - With a defined layout and stages other than "StageBits::NONE", "AccessBits::NONE" uses conservative "COMMON" access to preserve execution dependencies (may flush caches)
+//   - With a defined layout and stages other than "StageBits::NONE", "AccessBits::NONE" may use conservative "COMMON" access (may flush caches)
 //   - "StageBits::NONE" requires no accesses or barriers to the affected subresources on that side within the same "QueueSubmit" scope
 // If "features.enhancedBarriers" is not supported:
 //   - https://microsoft.github.io/DirectX-Specs/d3d/D3D12EnhancedBarriers.html#compatibility-with-legacy-d3d12_resource_states
@@ -537,7 +537,7 @@ NriBits(StageBits, uint32_t,
 // https://docs.vulkan.org/refpages/latest/refpages/source/VkAccessFlagBits2.html
 // https://microsoft.github.io/DirectX-Specs/d3d/D3D12EnhancedBarriers.html#d3d12_barrier_access
 NriBits(AccessBits, uint32_t,
-    NONE                            = 0,        // Mapped to "COMMON" (aka "GENERAL" access), if AgilitySDK is not available, leading to potential discrepancies with VK
+    NONE                            = 0,        // D3D12 may infer an access scope or fall back to "COMMON" (may flush caches)
 
     // Buffer                                   // Access   Compatible "StageBits" (including ALL)
     INDEX_BUFFER                    = NriBit(0),    // R        INDEX_INPUT
@@ -1335,6 +1335,7 @@ NriStruct(VertexStreamDesc) {
     uint16_t bindingSlot;
     Nri(VertexStreamStepRate) stepRate;
     NriOptional uint16_t stride; // fallback if "features.extendedDynamicState" is not supported
+    NriOptional uint32_t instanceStepRate; // "PER_INSTANCE" streams advance every "instanceStepRate" instances (0 means 1). Values > 1 require "features.instanceStepRate".
 };
 
 NriStruct(VertexInputDesc) {
@@ -1671,6 +1672,7 @@ NriStruct(ComputePipelineDesc) {
     Nri(ComputePipelineBits) flags;
     Nri(Robustness) robustness;
     NriOptional const NriPtr(PipelineCache) cache; // uses a cached blob on a hit and stores the result on a miss
+    NriOptional uint32_t waveLaneNum;              // VK: requested wave size; 0 = driver choice, ignored if unsupported (D3D12: use "[WaveSize]" in the shader)
 };
 
 #pragma endregion
@@ -2110,6 +2112,7 @@ NriStruct(DeviceDesc) {
         struct {
             uint32_t attributeMaxNum;
             uint32_t streamMaxNum;
+            uint32_t instanceStepRateMax; // see "VertexStreamDesc::instanceStepRate"
             uint32_t outputComponentMaxNum;
         } vertex;
 
@@ -2188,6 +2191,8 @@ NriStruct(DeviceDesc) {
         struct {
             uint32_t shaderGroupIdentifierSize;
             uint32_t shaderBindingTableMaxStride;
+            uint32_t shaderBindingTableMaxHitGroupRecordIndex; // SER hit-object table index limit (requires "tiers.shaderExecutionReordering >= 1")
+            uint32_t shaderBindingTableMaxMissRecordIndex;     // SER hit-object table index limit (requires "tiers.shaderExecutionReordering >= 1")
             uint32_t recursionMaxDepth;
         } rayTracing;
     } shaderStage;
@@ -2255,8 +2260,12 @@ NriStruct(DeviceDesc) {
         // https://microsoft.github.io/DirectX-Specs/d3d/Raytracing.html#checkfeaturesupport-structures
         // 1 - DXR 1.0: full raytracing functionality, except features below
         // 2 - DXR 1.1: adds - ray query, "CmdDispatchRaysIndirect", "GeometryIndex()" intrinsic, additional ray flags & vertex formats
-        // 3 - DXR 1.2: adds - micromap, shader execution reordering
+        // 3 - adds opacity micromaps (DXR 1.2), shader execution reordering (see "shaderExecutionReordering")
         uint8_t rayTracing;
+
+        // 1 - SER shaders and hit objects are supported; reordering may be a no-op
+        // 2 - additionally, the implementation reports that it can reorder shader invocations
+        uint8_t shaderExecutionReordering;
 
         // https://microsoft.github.io/DirectX-Specs/d3d/VariableRateShading.html#feature-tiering
         // 1 - shading rate can be specified only per draw
@@ -2287,9 +2296,10 @@ NriStruct(DeviceDesc) {
         // Swap chain
         bool swapChain;                                           // NRISwapChain
         bool presentFromCompute;                                  // see "SwapChainDesc::queue"
-        bool waitableSwapChain;                                   // see "SwapChainDesc::waitable"
+        bool waitableSwapChain;                                   // see "SwapChainBits::WAITABLE"
         bool resizableSwapChain;                                  // swap chain can be resized without triggering an "OUT_OF_DATE" error
         bool latestReadySwapChain;                                // see "SwapChainBits::LATEST_READY"
+        bool presentTiming;                                       // see "SwapChainBits::PRESENT_TIMING"
 
         // Multi view
         bool flexibleMultiview;                                   // see "Multiview::FLEXIBLE"
@@ -2360,6 +2370,8 @@ NriStruct(DeviceDesc) {
         bool extendedDynamicState;                                // VK: allows to use "VertexBufferDesc::stride" (dynamic) instead of "VertexStreamDesc::stride" (static). Widely supported
         bool unifiedTextureLayouts;                               // VK: allows to use "GENERAL" everywhere: https://docs.vulkan.org/refpages/latest/refpages/source/VK_KHR_unified_image_layouts.html
         bool resourceAliasing;                                    // binding multiple distinct texture or buffer objects to overlap the same underlying memory allocation (unsupported only in D3D11)
+        bool waveLaneNumControl;                                  // see "ComputePipelineDesc::waveLaneNum"
+        bool instanceStepRate;                                    // see "VertexStreamDesc::instanceStepRate"
     } features;
 
     // Shader features

@@ -489,32 +489,6 @@ Result DeviceD3D12::Create(const DeviceCreationDesc& desc, const DeviceCreationD
     // Get adapter description as early as possible for meaningful error reporting
     m_Desc.adapterDesc = *desc.adapterDesc;
 
-#if NRI_ENABLE_AGILITY_SDK_SUPPORT
-    if (desc.d3d12AgilitySdkPath && !m_IsWrapped) {
-        // Resolve on demand so that a NULL path does not require this export on older Windows versions
-        auto getInterface = (decltype(&D3D12GetInterface))GetProcAddress(GetModuleHandleW(L"d3d12.dll"), "D3D12GetInterface");
-        NRI_RETURN_ON_FAILURE(this, getInterface != nullptr, Result::UNSUPPORTED, "D3D12GetInterface is not supported");
-
-        ComPtr<ID3D12SDKConfiguration1> sdkConfiguration;
-        HRESULT hr = getInterface(CLSID_D3D12SDKConfiguration, IID_PPV_ARGS(&sdkConfiguration));
-        NRI_RETURN_ON_BAD_HRESULT(this, hr, "D3D12GetInterface(CLSID_D3D12SDKConfiguration)");
-
-        ComPtr<ID3D12DeviceFactory> deviceFactory;
-        hr = sdkConfiguration->CreateDeviceFactory(NRI_AGILITY_SDK_VERSION_MAJOR, desc.d3d12AgilitySdkPath, IID_PPV_ARGS(&deviceFactory));
-        NRI_RETURN_ON_BAD_HRESULT(this, hr, "ID3D12SDKConfiguration1::CreateDeviceFactory");
-
-        // Preserve process-global settings (the debug layer, GPU validation, DRED and experimental features)
-        hr = deviceFactory->InitializeFromGlobalState();
-        NRI_RETURN_ON_BAD_HRESULT(this, hr, "ID3D12DeviceFactory::InitializeFromGlobalState");
-
-        // Apply to the process state so that every D3D12 entry point below, including the debug layer and AGS, uses the SDK. The runtime rejects SDK changes incompatible with live devices
-        hr = deviceFactory->ApplyToGlobalState();
-        NRI_RETURN_ON_BAD_HRESULT(this, hr, "ID3D12DeviceFactory::ApplyToGlobalState");
-
-        NRI_REPORT_INFO(this, "Using Agility SDK v1.%u from '%s'", (uint32_t)NRI_AGILITY_SDK_VERSION_MAJOR, desc.d3d12AgilitySdkPath);
-    }
-#endif
-
     // IMPORTANT: Must be called before the D3D12 device is created, or the D3D12 runtime removes the device
     if (desc.enableGraphicsAPIValidation) {
         ComPtr<ID3D12Debug> debugController;
@@ -1113,6 +1087,7 @@ void DeviceD3D12::FillDesc(bool disableD3D12EnhancedBarrier) {
 
     m_Desc.shaderStage.vertex.attributeMaxNum = D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT;
     m_Desc.shaderStage.vertex.streamMaxNum = D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT;
+    m_Desc.shaderStage.vertex.instanceStepRateMax = UINT32_MAX;
     m_Desc.shaderStage.vertex.outputComponentMaxNum = D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT * 4;
 
     m_Desc.shaderStage.tesselationControl.generationMaxLevel = D3D12_HS_MAXTESSFACTOR_UPPER_BOUND;
@@ -1220,6 +1195,17 @@ void DeviceD3D12::FillDesc(bool disableD3D12EnhancedBarrier) {
     m_Desc.tiers.shadingRate = (uint8_t)options6.VariableShadingRateTier;
     m_Desc.tiers.memory = options.ResourceHeapTier == D3D12_RESOURCE_HEAP_TIER_2 ? 1 : 0;
 
+    if (m_Desc.tiers.rayTracing && m_Desc.shaderModel >= NriShaderModel(6, 9)) {
+        m_Desc.tiers.shaderExecutionReordering = 1;
+#if NRI_ENABLE_AGILITY_SDK_SUPPORT
+        if (options22.ShaderExecutionReorderingActuallyReorders)
+            m_Desc.tiers.shaderExecutionReordering = 2;
+#endif
+        // https://microsoft.github.io/DirectX-Specs/d3d/Raytracing.html#hitobject-setshadertableindex
+        m_Desc.shaderStage.rayTracing.shaderBindingTableMaxHitGroupRecordIndex = 0x0FFFFFFF;
+        m_Desc.shaderStage.rayTracing.shaderBindingTableMaxMissRecordIndex = 0xFFFF;
+    }
+
     if (options.ResourceBindingTier == D3D12_RESOURCE_BINDING_TIER_3 && currentShaderModel >= D3D_SHADER_MODEL_6_6)
         m_Desc.tiers.bindless = 2;
     else if (levels.MaxSupportedFeatureLevel >= D3D_FEATURE_LEVEL_12_0)
@@ -1235,6 +1221,7 @@ void DeviceD3D12::FillDesc(bool disableD3D12EnhancedBarrier) {
 
     m_Desc.features.swapChain = HasOutput();
     m_Desc.features.waitableSwapChain = m_Desc.features.swapChain && SUCCEEDED(hr);
+    m_Desc.features.presentTiming = m_Desc.features.swapChain;
     m_Desc.features.resizableSwapChain = m_Desc.features.swapChain;
     m_Desc.features.flexibleMultiview = options3.ViewInstancingTier != D3D12_VIEW_INSTANCING_TIER_NOT_SUPPORTED;
     m_Desc.features.layerBasedMultiview = options3.ViewInstancingTier != D3D12_VIEW_INSTANCING_TIER_NOT_SUPPORTED;
@@ -1281,6 +1268,7 @@ void DeviceD3D12::FillDesc(bool disableD3D12EnhancedBarrier) {
     m_Desc.features.descriptorHeap = m_Desc.tiers.bindless >= 2;
     m_Desc.features.video = m_Desc.adapterDesc.queueNum[(size_t)QueueType::VIDEO_DECODE] != 0 || m_Desc.adapterDesc.queueNum[(size_t)QueueType::VIDEO_ENCODE] != 0;
     m_Desc.features.extendedDynamicState = true;
+    m_Desc.features.instanceStepRate = true;
     m_Desc.features.resourceAliasing = true;
 
     ComPtr<ID3D12VideoDevice> videoDevice;

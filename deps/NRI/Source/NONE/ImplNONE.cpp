@@ -95,6 +95,7 @@ struct DeviceNONE final : public DeviceBase {
 
         m_Desc.shaderStage.vertex.attributeMaxNum = 32;
         m_Desc.shaderStage.vertex.streamMaxNum = 32;
+        m_Desc.shaderStage.vertex.instanceStepRateMax = uint32_t(-1);
         m_Desc.shaderStage.vertex.outputComponentMaxNum = 128;
 
         m_Desc.shaderStage.tesselationControl.generationMaxLevel = 64.0f;
@@ -152,6 +153,8 @@ struct DeviceNONE final : public DeviceBase {
 
         m_Desc.shaderStage.rayTracing.shaderGroupIdentifierSize = 32;
         m_Desc.shaderStage.rayTracing.shaderBindingTableMaxStride = (uint32_t)(-1);
+        m_Desc.shaderStage.rayTracing.shaderBindingTableMaxHitGroupRecordIndex = (uint32_t)(-1);
+        m_Desc.shaderStage.rayTracing.shaderBindingTableMaxMissRecordIndex = (uint32_t)(-1);
         m_Desc.shaderStage.rayTracing.recursionMaxDepth = 31;
 
         m_Desc.accelerationStructure.primitiveMaxNum = (uint32_t)(-1);
@@ -939,7 +942,8 @@ static Result NRI_CALL LatencySleep(SwapChain&, uint64_t) {
     return Result::SUCCESS;
 }
 
-static Result NRI_CALL GetLatencyReport(const SwapChain&, LatencyReport&) {
+static Result NRI_CALL GetLatencyReport(const SwapChain&, LatencyReport& latencyReport) {
+    latencyReport = {};
     return Result::SUCCESS;
 }
 
@@ -1380,6 +1384,10 @@ static Result NRI_CALL CreateSwapChain(Device&, const SwapChainDesc&, SwapChain*
 static void NRI_CALL DestroySwapChain(SwapChain*) {
 }
 
+static uint64_t NRI_CALL GetSwapChainNativeObject(const SwapChain*) {
+    return 0;
+}
+
 static Texture* const* NRI_CALL GetSwapChainTextures(const SwapChain&, uint32_t& textureNum) {
     static Texture* const textures[1] = {DummyObject<Texture>()};
     textureNum = 1;
@@ -1391,6 +1399,12 @@ static Result NRI_CALL GetDisplayDesc(SwapChain&, DisplayDesc& displayDesc) {
     displayDesc = {};
 
     return Result::SUCCESS;
+}
+
+static Result NRI_CALL GetDisplayRefreshInfo(SwapChain&, DisplayRefreshInfo& displayRefreshInfo) {
+    displayRefreshInfo = {};
+
+    return Result::UNSUPPORTED;
 }
 
 static Result NRI_CALL AcquireNextTexture(SwapChain&, Fence&, uint32_t& textureIndex) {
@@ -1407,6 +1421,12 @@ static Result NRI_CALL QueuePresent(SwapChain&, Fence&, uint64_t) {
     return Result::SUCCESS;
 }
 
+static Result NRI_CALL GetPresentTimings(SwapChain&, PresentTiming*, uint32_t& presentTimingNum) {
+    presentTimingNum = 0;
+
+    return Result::SUCCESS;
+}
+
 Result DeviceNONE::FillFunctionTable(SwapChainInterface& table) const {
     table.CreateSwapChain = ::CreateSwapChain;
     table.DestroySwapChain = ::DestroySwapChain;
@@ -1415,6 +1435,9 @@ Result DeviceNONE::FillFunctionTable(SwapChainInterface& table) const {
     table.AcquireNextTexture = ::AcquireNextTexture;
     table.WaitForPresent = ::WaitForPresent;
     table.QueuePresent = ::QueuePresent;
+    table.GetSwapChainNativeObject = ::GetSwapChainNativeObject;
+    table.GetPresentTimings = ::GetPresentTimings;
+    table.GetDisplayRefreshInfo = ::GetDisplayRefreshInfo;
 
     return Result::SUCCESS;
 }

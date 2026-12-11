@@ -51,6 +51,27 @@ static inline bool IsTextureViewLayoutValid(const TextureViewDesc& desc, const T
     }
 }
 
+static inline bool IsChromaticityValid(const ChromaticityCoords& coords) {
+    return coords.x >= 0.0f && coords.x <= 1.0f && coords.y >= 0.0f && coords.y <= 1.0f;
+}
+
+static inline bool IsLuminanceValid(float luminance) {
+    return std::isfinite(luminance) && luminance >= 0.0f;
+}
+
+static inline Result WrapSwapChain(DeviceVal& device, SwapChain* swapChainImpl, SwapChainBits flags, SwapChain*& swapChain) {
+    SwapChainDesc desc = {};
+    desc.flags = flags;
+
+    SwapChainVal* wrapper = Allocate<SwapChainVal>(device.GetAllocationCallbacks(), device, swapChainImpl, desc);
+    Result result = CreateImplementation(device.GetAllocationCallbacks(), swapChain, wrapper);
+
+    if (result != Result::SUCCESS)
+        device.GetSwapChainInterfaceImpl().DestroySwapChain(swapChainImpl);
+
+    return result;
+}
+
 static inline bool IsShaderStageMaskValid(StageBits shaderStages) {
     return (shaderStages & StageBits::ALL_SHADERS) == (uint32_t)shaderStages;
 }
@@ -78,7 +99,7 @@ static inline bool IsRayTracingShaderStageValid(StageBits shaderStages, StageBit
         x >>= 1;
     }
 
-    return n == 1;
+    return n == 1 && (shaderStages & allowedStages) == (uint32_t)shaderStages;
 }
 
 #if NRI_ENABLE_D3D12_SUPPORT
@@ -281,6 +302,20 @@ NRI_INLINE Result DeviceVal::CreateSwapChain(const SwapChainDesc& swapChainDesc,
     NRI_RETURN_ON_FAILURE(this, swapChainDesc.scaling < Scaling::MAX_NUM, Result::INVALID_ARGUMENT, "'scaling' is invalid");
     NRI_RETURN_ON_FAILURE(this, swapChainDesc.gravityX < Gravity::MAX_NUM, Result::INVALID_ARGUMENT, "'gravityX' is invalid");
     NRI_RETURN_ON_FAILURE(this, swapChainDesc.gravityY < Gravity::MAX_NUM, Result::INVALID_ARGUMENT, "'gravityY' is invalid");
+
+    if (swapChainDesc.hdrMetadata) {
+        const HdrMetadata& metadata = *swapChainDesc.hdrMetadata;
+        NRI_RETURN_ON_FAILURE(this, IsChromaticityValid(metadata.redPrimary), Result::INVALID_ARGUMENT, "'hdrMetadata.redPrimary' must be in [0; 1]");
+        NRI_RETURN_ON_FAILURE(this, IsChromaticityValid(metadata.greenPrimary), Result::INVALID_ARGUMENT, "'hdrMetadata.greenPrimary' must be in [0; 1]");
+        NRI_RETURN_ON_FAILURE(this, IsChromaticityValid(metadata.bluePrimary), Result::INVALID_ARGUMENT, "'hdrMetadata.bluePrimary' must be in [0; 1]");
+        NRI_RETURN_ON_FAILURE(this, IsChromaticityValid(metadata.whitePoint), Result::INVALID_ARGUMENT, "'hdrMetadata.whitePoint' must be in [0; 1]");
+        NRI_RETURN_ON_FAILURE(this, IsLuminanceValid(metadata.minLuminance), Result::INVALID_ARGUMENT, "'hdrMetadata.minLuminance' must be finite and non-negative");
+        NRI_RETURN_ON_FAILURE(this, IsLuminanceValid(metadata.maxLuminance), Result::INVALID_ARGUMENT, "'hdrMetadata.maxLuminance' must be finite and non-negative");
+        NRI_RETURN_ON_FAILURE(this, IsLuminanceValid(metadata.maxContentLightLevel), Result::INVALID_ARGUMENT, "'hdrMetadata.maxContentLightLevel' must be finite and non-negative");
+        NRI_RETURN_ON_FAILURE(this, IsLuminanceValid(metadata.maxFrameAverageLightLevel), Result::INVALID_ARGUMENT, "'hdrMetadata.maxFrameAverageLightLevel' must be finite and non-negative");
+        NRI_RETURN_ON_FAILURE(this, metadata.maxLuminance == 0.0f || metadata.minLuminance <= metadata.maxLuminance, Result::INVALID_ARGUMENT, "'hdrMetadata.minLuminance' exceeds 'maxLuminance'");
+        NRI_RETURN_ON_FAILURE(this, metadata.maxContentLightLevel == 0.0f || metadata.maxFrameAverageLightLevel <= metadata.maxContentLightLevel, Result::INVALID_ARGUMENT, "'hdrMetadata.maxFrameAverageLightLevel' exceeds 'maxContentLightLevel'");
+    }
 
     auto swapChainDescImpl = swapChainDesc;
     swapChainDescImpl.queue = NRI_GET_IMPL(Queue, swapChainDesc.queue);
@@ -757,6 +792,9 @@ NRI_INLINE Result DeviceVal::CreatePipeline(const GraphicsPipelineDesc& graphics
         for (uint32_t i = 0; i < graphicsPipelineDesc.vertexInput->streamNum; i++) {
             NRI_RETURN_ON_FAILURE(this, graphicsPipelineDesc.vertexInput->streams[i].bindingSlot < GetDesc().shaderStage.vertex.streamMaxNum, Result::INVALID_ARGUMENT, "'vertexInput->streams[%u].bindingSlot' must be < 'shaderStage.vertex.streamMaxNum'", i);
             NRI_RETURN_ON_FAILURE(this, graphicsPipelineDesc.vertexInput->streams[i].stepRate < VertexStreamStepRate::MAX_NUM, Result::INVALID_ARGUMENT, "'vertexInput->streams[%u].stepRate' is invalid", i);
+            NRI_RETURN_ON_FAILURE(this, graphicsPipelineDesc.vertexInput->streams[i].instanceStepRate <= 1 || graphicsPipelineDesc.vertexInput->streams[i].stepRate == VertexStreamStepRate::PER_INSTANCE, Result::INVALID_ARGUMENT, "'vertexInput->streams[%u].instanceStepRate' needs 'PER_INSTANCE'", i);
+            NRI_RETURN_ON_FAILURE(this, graphicsPipelineDesc.vertexInput->streams[i].instanceStepRate <= 1 || GetDesc().features.instanceStepRate, Result::INVALID_ARGUMENT, "'vertexInput->streams[%u].instanceStepRate' is > 1, but 'features.instanceStepRate' is false", i);
+            NRI_RETURN_ON_FAILURE(this, graphicsPipelineDesc.vertexInput->streams[i].instanceStepRate <= GetDesc().shaderStage.vertex.instanceStepRateMax, Result::INVALID_ARGUMENT, "'vertexInput->streams[%u].instanceStepRate' exceeds 'shaderStage.vertex.instanceStepRateMax'", i);
             NRI_RETURN_ON_FAILURE(this, GetDesc().features.extendedDynamicState || graphicsPipelineDesc.vertexInput->streams[i].stride != 0, Result::INVALID_ARGUMENT, "'vertexInput->streams[%u].stride' is 0, but 'features.extendedDynamicState' is false", i);
         }
     }
@@ -1518,6 +1556,37 @@ NRI_INLINE FormatSupportBits DeviceVal::GetFormatSupport(Format format) const {
 
 #if NRI_ENABLE_VK_SUPPORT
 
+NRI_INLINE Result DeviceVal::CreateSwapChain(const SwapChainVKDesc& swapChainVKDesc, SwapChain*& swapChain) {
+    swapChain = nullptr;
+
+    NRI_RETURN_ON_FAILURE(this, m_IsExtSupported.swapChain, Result::UNSUPPORTED, "Swap chains are not supported");
+
+    NRI_RETURN_ON_FAILURE(this, swapChainVKDesc.vkSwapChain != 0, Result::INVALID_ARGUMENT, "'vkSwapChain' is NULL");
+    NRI_RETURN_ON_FAILURE(this, swapChainVKDesc.queue != nullptr, Result::INVALID_ARGUMENT, "'queue' is NULL");
+    NRI_RETURN_ON_FAILURE(this, nriConvertVKFormatToNRI(swapChainVKDesc.vkFormat) != Format::UNKNOWN, Result::INVALID_ARGUMENT, "'vkFormat' is invalid");
+    NRI_RETURN_ON_FAILURE(this, swapChainVKDesc.vkImageUsageFlags != 0, Result::INVALID_ARGUMENT, "'vkImageUsageFlags' is 0");
+    NRI_RETURN_ON_FAILURE(this, swapChainVKDesc.width != 0 && swapChainVKDesc.width <= m_Desc.dimensions.texture2DMaxDim, Result::INVALID_ARGUMENT, "'width' is invalid");
+    NRI_RETURN_ON_FAILURE(this, swapChainVKDesc.height != 0 && swapChainVKDesc.height <= m_Desc.dimensions.texture2DMaxDim, Result::INVALID_ARGUMENT, "'height' is invalid");
+    NRI_RETURN_ON_FAILURE(this, swapChainVKDesc.layerNum != 0 && swapChainVKDesc.layerNum <= m_Desc.dimensions.textureLayerMaxNum, Result::INVALID_ARGUMENT, "'layerNum' is invalid");
+    NRI_RETURN_ON_FAILURE(this, (swapChainVKDesc.flags & SwapChainBits::WAITABLE) == 0 || m_Desc.features.waitableSwapChain, Result::INVALID_ARGUMENT, "'features.waitableSwapChain' is false");
+    NRI_RETURN_ON_FAILURE(this, (swapChainVKDesc.flags & SwapChainBits::ALLOW_LOW_LATENCY) == 0 || m_Desc.features.lowLatency, Result::INVALID_ARGUMENT, "'features.lowLatency' is false");
+
+    const QueueType queueType = ((const QueueVal*)swapChainVKDesc.queue)->GetType();
+    NRI_RETURN_ON_FAILURE(this, queueType == QueueType::GRAPHICS || queueType == QueueType::COMPUTE, Result::INVALID_ARGUMENT, "'queue' must be GRAPHICS or COMPUTE");
+    NRI_RETURN_ON_FAILURE(this, queueType != QueueType::COMPUTE || m_Desc.features.presentFromCompute, Result::INVALID_ARGUMENT, "'features.presentFromCompute' is false");
+
+    auto swapChainDescImpl = swapChainVKDesc;
+    swapChainDescImpl.queue = NRI_GET_IMPL(Queue, swapChainVKDesc.queue);
+
+    SwapChain* swapChainImpl = nullptr;
+    Result result = m_iWrapperVKImpl.CreateSwapChainVK(m_Impl, swapChainDescImpl, swapChainImpl);
+
+    if (result == Result::SUCCESS)
+        result = WrapSwapChain(*this, swapChainImpl, swapChainVKDesc.flags, swapChain);
+
+    return result;
+}
+
 NRI_INLINE Result DeviceVal::CreateCommandAllocator(const CommandAllocatorVKDesc& commandAllocatorVKDesc, CommandAllocator*& commandAllocator) {
     NRI_RETURN_ON_FAILURE(this, commandAllocatorVKDesc.vkCommandPool != 0, Result::INVALID_ARGUMENT, "'vkCommandPool' is NULL");
     NRI_RETURN_ON_FAILURE(this, commandAllocatorVKDesc.queueType < QueueType::MAX_NUM, Result::INVALID_ARGUMENT, "'queueType' is invalid");
@@ -1663,6 +1732,21 @@ NRI_INLINE Result DeviceVal::CreateAccelerationStructure(const AccelerationStruc
 
 #if NRI_ENABLE_D3D11_SUPPORT
 
+NRI_INLINE Result DeviceVal::CreateSwapChain(const SwapChainD3D11Desc& swapChainD3D11Desc, SwapChain*& swapChain) {
+    swapChain = nullptr;
+
+    NRI_RETURN_ON_FAILURE(this, m_IsExtSupported.swapChain, Result::UNSUPPORTED, "Swap chains are not supported");
+    NRI_RETURN_ON_FAILURE(this, swapChainD3D11Desc.dxgiSwapChain != nullptr, Result::INVALID_ARGUMENT, "'dxgiSwapChain' is NULL");
+
+    SwapChain* swapChainImpl = nullptr;
+    Result result = m_iWrapperD3D11Impl.CreateSwapChainD3D11(m_Impl, swapChainD3D11Desc, swapChainImpl);
+
+    if (result == Result::SUCCESS)
+        result = WrapSwapChain(*this, swapChainImpl, swapChainD3D11Desc.flags, swapChain);
+
+    return result;
+}
+
 NRI_INLINE Result DeviceVal::CreateCommandBuffer(const CommandBufferD3D11Desc& commandBufferD3D11Desc, CommandBuffer*& commandBuffer) {
     NRI_RETURN_ON_FAILURE(this, commandBufferD3D11Desc.d3d11DeviceContext != nullptr, Result::INVALID_ARGUMENT, "'d3d11DeviceContext' is NULL");
 
@@ -1705,6 +1789,21 @@ NRI_INLINE Result DeviceVal::CreateTexture(const TextureD3D11Desc& textureD3D11D
 #endif
 
 #if NRI_ENABLE_D3D12_SUPPORT
+
+NRI_INLINE Result DeviceVal::CreateSwapChain(const SwapChainD3D12Desc& swapChainD3D12Desc, SwapChain*& swapChain) {
+    swapChain = nullptr;
+
+    NRI_RETURN_ON_FAILURE(this, m_IsExtSupported.swapChain, Result::UNSUPPORTED, "Swap chains are not supported");
+    NRI_RETURN_ON_FAILURE(this, swapChainD3D12Desc.dxgiSwapChain != nullptr, Result::INVALID_ARGUMENT, "'dxgiSwapChain' is NULL");
+
+    SwapChain* swapChainImpl = nullptr;
+    Result result = m_iWrapperD3D12Impl.CreateSwapChainD3D12(m_Impl, swapChainD3D12Desc, swapChainImpl);
+
+    if (result == Result::SUCCESS)
+        result = WrapSwapChain(*this, swapChainImpl, swapChainD3D12Desc.flags, swapChain);
+
+    return result;
+}
 
 NRI_INLINE Result DeviceVal::CreateCommandBuffer(const CommandBufferD3D12Desc& commandBufferD3D12Desc, CommandBuffer*& commandBuffer) {
     NRI_RETURN_ON_FAILURE(this, commandBufferD3D12Desc.d3d12CommandList != nullptr, Result::INVALID_ARGUMENT, "'d3d12CommandList' is NULL");
@@ -1871,14 +1970,40 @@ NRI_INLINE Result DeviceVal::CreatePipeline(const RayTracingPipelineDesc& rayTra
     NRI_RETURN_ON_FAILURE(this, rayTracingPipelineDesc.shaderGroups != nullptr, Result::INVALID_ARGUMENT, "'shaderGroups' is NULL");
     NRI_RETURN_ON_FAILURE(this, rayTracingPipelineDesc.shaderGroupNum != 0, Result::INVALID_ARGUMENT, "'shaderGroupNum' is 0");
     NRI_RETURN_ON_FAILURE(this, rayTracingPipelineDesc.recursionMaxDepth != 0, Result::INVALID_ARGUMENT, "'recursionMaxDepth' is 0");
+    NRI_RETURN_ON_FAILURE(this, rayTracingPipelineDesc.recursionMaxDepth <= GetDesc().shaderStage.rayTracing.recursionMaxDepth, Result::INVALID_ARGUMENT, "'recursionMaxDepth' exceeds the supported limit");
     NRI_RETURN_ON_FAILURE(this, rayTracingPipelineDesc.robustness < Robustness::MAX_NUM, Result::INVALID_ARGUMENT, "'robustness' is invalid");
 
-    for (uint32_t i = 0; i < rayTracingPipelineDesc.shaderLibrary->shaderNum; i++) {
-        const ShaderDesc& shaderDesc = rayTracingPipelineDesc.shaderLibrary->shaders[i];
+    const ShaderLibraryDesc& shaderLibrary = *rayTracingPipelineDesc.shaderLibrary;
+    NRI_RETURN_ON_FAILURE(this, shaderLibrary.shaders != nullptr, Result::INVALID_ARGUMENT, "'shaderLibrary->shaders' is NULL");
+    NRI_RETURN_ON_FAILURE(this, shaderLibrary.shaderNum != 0, Result::INVALID_ARGUMENT, "'shaderLibrary->shaderNum' is 0");
+
+    for (uint32_t i = 0; i < shaderLibrary.shaderNum; i++) {
+        const ShaderDesc& shaderDesc = shaderLibrary.shaders[i];
 
         NRI_RETURN_ON_FAILURE(this, shaderDesc.bytecode != nullptr, Result::INVALID_ARGUMENT, "'shaderLibrary->shaders[%u].bytecode' is NULL", i);
         NRI_RETURN_ON_FAILURE(this, shaderDesc.size != 0, Result::INVALID_ARGUMENT, "'shaderLibrary->shaders[%u].size' is 0", i);
         NRI_RETURN_ON_FAILURE(this, IsRayTracingShaderStageValid(shaderDesc.stage, StageBits::RAY_TRACING_SHADERS), Result::INVALID_ARGUMENT, "'shaderLibrary->shaders[%u].stage' must include only 1 ray tracing shader stage", i);
+    }
+
+    const uint32_t generalStages = (uint32_t)(StageBits::RAYGEN_SHADER | StageBits::MISS_SHADER | StageBits::CALLABLE_SHADER);
+
+    for (uint32_t i = 0; i < rayTracingPipelineDesc.shaderGroupNum; i++) {
+        uint32_t stages = 0;
+        uint32_t shaderNum = 0;
+
+        for (uint32_t index : rayTracingPipelineDesc.shaderGroups[i].shaderIndices) {
+            if (!index)
+                continue;
+
+            NRI_RETURN_ON_FAILURE(this, index <= shaderLibrary.shaderNum, Result::INVALID_ARGUMENT, "'shaderGroups[%u].shaderIndices' is out of range", i);
+
+            const uint32_t stage = (uint32_t)shaderLibrary.shaders[index - 1].stage;
+            NRI_RETURN_ON_FAILURE(this, !(stages & stage), Result::INVALID_ARGUMENT, "'shaderGroups[%u]' has more than one shader of a stage", i);
+            stages |= stage;
+            shaderNum++;
+        }
+
+        NRI_RETURN_ON_FAILURE(this, !(stages & generalStages) || shaderNum == 1, Result::INVALID_ARGUMENT, "'shaderGroups[%u]' must contain either one general shader or only hit shaders", i);
     }
 
     if (rayTracingPipelineDesc.flags & RayTracingPipelineBits::FAIL_ON_CACHE_MISS) {

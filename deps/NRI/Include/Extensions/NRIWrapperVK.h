@@ -8,6 +8,7 @@
 
 #include "NRIDeviceCreation.h"
 #include "NRIRayTracing.h"
+#include "NRISwapChain.h"
 
 typedef void* VKHandle;
 typedef int32_t VKEnum;
@@ -23,6 +24,7 @@ NriStruct(QueueFamilyVKDesc) {
     uint32_t familyIndex;
 };
 
+// All supported Vulkan 1.0 features must be enabled on "vkDevice"
 NriStruct(DeviceCreationVKDesc) {
     NriOptional Nri(CallbackInterface) callbackInterface;
     NriOptional Nri(AllocationCallbacks) allocationCallbacks;
@@ -39,6 +41,10 @@ NriStruct(DeviceCreationVKDesc) {
     // Switches (disabled by default)
     bool enableNRIValidation;
     bool enableMemoryZeroInitialization;                // page-clears are fast, but memory is not cleared by default in VK
+
+    // Treat optional Vulkan 1.1+ features as disabled; Vulkan 1.3 commands require entries in "vkExtensions"
+    // Fences and "ResetQueries" still require "timelineSemaphore" and "hostQueryReset" enabled on "vkDevice"
+    bool unknownFeatures;
 };
 
 NriStruct(CommandAllocatorVKDesc) {
@@ -76,6 +82,22 @@ NriStruct(TextureVKDesc) {
     Nri(Dim_t) mipNum;
     Nri(Dim_t) layerNum;
     Nri(Sample_t) sampleNum;
+};
+
+// Borrows native objects; release NRI views and wrapper before replacing them
+// WAITABLE requires enabled presentId2/presentWait2 features, surface support, and VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR | VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR
+// ALLOW_LOW_LATENCY requires enabled presentId2, surface support, VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR, and latencyModeEnable at native creation
+// PRESENT_TIMING is unsupported for wrapped swap chains
+NriStruct(SwapChainVKDesc) {
+    VKNonDispatchableHandle vkSwapChain;
+    const NriPtr(Queue) queue;                  // GRAPHICS or COMPUTE (requires "features.presentFromCompute")
+    VKEnum vkFormat;
+    VKFlags vkImageUsageFlags;
+    Nri(Dim_t) width;
+    Nri(Dim_t) height;
+    Nri(Dim_t) layerNum;
+    Nri(SwapChainBits) flags;                   // must match native creation; does not reconfigure the swap chain
+    NriOptional Nri(WindowsWindow) window;      // used by GetDisplayDesc and GetDisplayRefreshInfo
 };
 
 NriStruct(MemoryVKDesc) {
@@ -128,6 +150,8 @@ NriStruct(WrapperVKInterface) {
     VKHandle    (NRI_CALL *GetInstanceVK)                   (const NriRef(Device) device);
     void*       (NRI_CALL *GetInstanceProcAddrVK)           (const NriRef(Device) device);
     void*       (NRI_CALL *GetDeviceProcAddrVK)             (const NriRef(Device) device);
+
+    Nri(Result) (NRI_CALL *CreateSwapChainVK)               (NriRef(Device) device, const NriRef(SwapChainVKDesc) swapChainVKDesc, NriOut NriRef(SwapChain*) swapChain);
 };
 
 NRI_API Nri(Result) NRI_CALL nriCreateDeviceFromVKDevice(const NriRef(DeviceCreationVKDesc) deviceDesc, NriOut NriRef(Device*) device);

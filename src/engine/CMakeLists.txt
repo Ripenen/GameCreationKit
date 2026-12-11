@@ -2,7 +2,6 @@ add_subdirectory(shaders)
 
 add_library(Engine SHARED
     EngineRunner.cpp
-    "${PROJECT_SOURCE_DIR}/deps/flecs/flecs.c"
     core/AssetPack.cpp
     core/AssetPath.cpp
     core/ConfigAsset.cpp
@@ -28,9 +27,6 @@ add_library(Engine SHARED
     mid/PhysicsVehicle.cpp
     mid/PostProcessConfig.cpp
     mid/SceneRenderer3D.cpp
-    mid/ecs/EcsSystems.cpp
-    mid/ecs/EcsWorld.cpp
-    mid/ecs/SceneSerializer.cpp
     mid/renderer3d/IblBaker.cpp
     mid/renderer3d/LocalShadowMap3D.cpp
     mid/renderer3d/ParticleRenderer3D.cpp
@@ -50,16 +46,10 @@ add_library(Engine SHARED
     platform/Win32Window.cpp
 )
 
-set_source_files_properties("${PROJECT_SOURCE_DIR}/deps/flecs/flecs.c" PROPERTIES
-    COMPILE_OPTIONS "$<$<C_COMPILER_ID:MSVC>:/W0>"
-    COMPILE_DEFINITIONS "_CRT_SECURE_NO_WARNINGS"
-)
-
 target_compile_features(Engine PUBLIC cxx_std_20)
 target_compile_options(Engine PRIVATE "$<$<CXX_COMPILER_ID:MSVC>:/utf-8;/W4>")
 target_compile_definitions(Engine PRIVATE
     GCK_ENGINE_EXPORTS
-    flecs_EXPORTS
     WIN32_LEAN_AND_MEAN
     NOMINMAX
     UNICODE
@@ -70,7 +60,6 @@ target_include_directories(Engine SYSTEM PRIVATE "${PROJECT_SOURCE_DIR}/deps/Jol
 target_link_libraries(Engine
     PUBLIC
         NRIHeaders
-        flecs_headers
     PRIVATE
         EngineShaders
         NRI
