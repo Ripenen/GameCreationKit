@@ -28,6 +28,7 @@ public:
 
     virtual void SetCursorLocked(bool locked) = 0;
     virtual bool IsCursorLocked() const = 0;
+    virtual void InjectKeyInput(Key /*key*/, bool /*down*/, bool /*isRepeat*/ = false) {}
     virtual void InjectMouseInput(const SyntheticMouseEvent& /*event*/) {}
 };
 

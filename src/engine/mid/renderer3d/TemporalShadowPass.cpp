@@ -1,5 +1,7 @@
 #include "mid/renderer3d/TemporalShadowPass.hpp"
 
+#include "core/SimulationClock.hpp"
+
 #include <FullscreenVS.hpp>
 #include <TemporalShadowRawPS.hpp>
 #include <TemporalShadowRawSinglePS.hpp>
@@ -270,6 +272,14 @@ void TemporalShadowPass::Execute(nri::CommandBuffer& commands, std::uint32_t fra
     const TemporalShadowInput& input) {
     SyncFrameDescriptors(frameSlot);
 
+    const std::uint64_t resetEpoch = SimulationVisualResetEpoch();
+    if (resetEpoch != lastVisualResetEpoch_) {
+        lastVisualResetEpoch_ = resetEpoch;
+        hasPrevFrame_ = false;
+        frameCounter_ = 0;
+        lastSimFrame_ = UINT64_MAX;
+    }
+
     const std::uint32_t prevSlot = (frameSlot + GpuContext::FramesInFlight - 1u) % GpuContext::FramesInFlight;
     const Vec3 camDelta = input.cameraPos - prevCameraPos_;
     const bool teleported = hasPrevFrame_ && (Dot(camDelta, camDelta) > 25.0f);
@@ -421,7 +431,15 @@ void TemporalShadowPass::Execute(nri::CommandBuffer& commands, std::uint32_t fra
     prevViewProj_ = input.viewProj;
     prevCameraPos_ = input.cameraPos;
     hasPrevFrame_ = true;
-    ++frameCounter_;
+    if (IsSimulationClockActive()) {
+        const std::uint64_t simFrame = SimulationFrameCounter();
+        if (simFrame != lastSimFrame_) {
+            lastSimFrame_ = simFrame;
+            ++frameCounter_;
+        }
+    } else {
+        ++frameCounter_;
+    }
 }
 
 } // namespace gck::detail3d

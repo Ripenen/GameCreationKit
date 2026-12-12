@@ -303,6 +303,31 @@
 
 ---
 
+## `src/engine/core/Random.hpp`
+
+**Назначение:** Детерминированный ГПСЧ `Random` (Xoshiro256**, инициализируемый через SplitMix64) без аллокаций и глобальное хранилище сида для воспроизводимых прогонов.  
+**Пространство имён:** `gck`  
+**Ключевые типы / макросы:** `Random` (`DefaultSeed = 0x5EED123456789ABCu`).
+
+### Класс `Random`
+
+- `constexpr explicit Random(std::uint64_t seed = DefaultSeed) noexcept`, `constexpr void Seed(std::uint64_t seed) noexcept` — инициализация состояния через SplitMix64.
+- `[[nodiscard]] constexpr std::uint64_t NextU64() noexcept`, `NextU32() noexcept`, `NextFloat01() noexcept` (`[0, 1)`), `NextSigned01() noexcept` (`[-1, 1)`), `RangeFloat(float a, float b) noexcept`, `RangeInt(std::int32_t minInclusive, std::int32_t maxInclusive) noexcept` — генерация детерминированных значений.
+
+### Свободные функции
+
+- `GCK_ENGINE_API void SetRandomSeed(std::uint64_t seed) noexcept` — переинициализирует `GlobalRandom()`, обновляет `CurrentRandomSeed()` и увеличивает `RandomSeedEpoch()`.
+- `[[nodiscard]] GCK_ENGINE_API std::uint64_t CurrentRandomSeed() noexcept`, `RandomSeedEpoch() noexcept`, `Random& GlobalRandom() noexcept` — доступ к текущему сиду, эпохе переинициализации и общему генератору.
+
+---
+
+## `src/engine/core/Random.cpp`
+
+**Назначение:** Реализация `SetRandomSeed`, `CurrentRandomSeed`, `RandomSeedEpoch` и `GlobalRandom` (атомарное хранение сида и эпохи).  
+**Пространство имён:** `gck`
+
+---
+
 ## `src/engine/core/RangeAllocator.hpp`
 
 **Назначение:** Линейный first-fit аллокатор диапазонов с объединением смежных свободных блоков (используется в `SpriteRenderer` и `ResourceStore3D`).  
@@ -332,6 +357,27 @@
 
 - `constexpr bool IsValid() const noexcept` — у каждого из четырёх хендлов проверяет, что `index`/`slot != Invalid`.
 - `constexpr bool operator==(const <Handle>&) const noexcept = default` — сравнение по индексу/слоту и поколению.
+
+---
+
+## `src/engine/core/SimulationClock.hpp`
+
+**Назначение:** Общие детерминированные часы симуляции для визуальных эффектов движка (`PostProcess3D` film grain, `TemporalShadowPass`), управляемые из главного цикла `RunEngine`.  
+**Пространство имён:** `gck`
+
+### Свободные функции
+
+- `GCK_ENGINE_API void SetSimulationClockActive(bool active) noexcept` — включает или сбрасывает режим часов движка (при `false` обнуляет накопленное время и счётчик кадров).
+- `GCK_ENGINE_API void AdvanceSimulationClock(float simDt) noexcept` — продвигает накопленное время симуляции на `simDt` и увеличивает счётчик кадров симуляции.
+- `GCK_ENGINE_API void ResetSimulationVisualClock() noexcept` — обнуляет накопленное время симуляции и увеличивает эпоху сброса `SimulationVisualResetEpoch()`.
+- `[[nodiscard]] GCK_ENGINE_API bool IsSimulationClockActive() noexcept`, `double SimulationElapsedSeconds() noexcept`, `std::uint64_t SimulationFrameCounter() noexcept`, `std::uint64_t SimulationVisualResetEpoch() noexcept` — lock-free чтение состояния часов.
+
+---
+
+## `src/engine/core/SimulationClock.cpp`
+
+**Назначение:** Реализация атомарных счётчиков часов симуляции (запись только на главном потоке, чтение без блокировок).  
+**Пространство имён:** `gck`
 
 ---
 

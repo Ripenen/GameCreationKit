@@ -3,7 +3,7 @@
 #include "core/Math3D.hpp"
 #include "mid/renderer3d/ObjectGeometry.hpp"
 #ifdef GCK_ENABLE_MCP
-#include "mid/McpSceneInspector.hpp"
+#include "mid/mcp/McpSceneInspector.hpp"
 #endif
 #include "mid/Shadow.hpp"
 #include "mid/renderer3d/IblBaker.hpp"

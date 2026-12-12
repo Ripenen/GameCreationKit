@@ -1,9 +1,10 @@
 #include "GameApi.hpp"
 
 #include "core/AssetPath.hpp"
+#include "core/SimulationClock.hpp"
 
 #ifdef GCK_ENABLE_MCP
-#include "mid/McpServer.hpp"
+#include "mid/mcp/McpServer.hpp"
 #endif
 
 #include <algorithm>
@@ -17,6 +18,11 @@ int RunEngine(IGame& game, const wchar_t* windowTitle) {
     const struct AssetPackGuard {
         ~AssetPackGuard() { UnmountAssetPack(); }
     } assetPackGuard{};
+
+    SetSimulationClockActive(true);
+    const struct SimClockGuard {
+        ~SimClockGuard() { SetSimulationClockActive(false); }
+    } simClockGuard{};
 
     JobSystem jobs;
     std::unique_ptr<Window> window = CreatePlatformWindow(windowTitle);
@@ -38,7 +44,7 @@ int RunEngine(IGame& game, const wchar_t* windowTitle) {
     } shutdownGuard{game, *gpu};
 
 #ifdef GCK_ENABLE_MCP
-    McpServer mcp(*gpu, window->NativeHandle());
+    McpServer mcp(*gpu, window->NativeHandle(), game);
 #endif
 
     const GpuContext::PrePassCommands prePass = [&game](nri::CommandBuffer& commands, WindowSize size) {
@@ -60,17 +66,23 @@ int RunEngine(IGame& game, const wchar_t* windowTitle) {
         }
 
         const auto now = Clock::now();
-        const float dt = std::min(std::chrono::duration<float>(now - lastTime).count(), 0.05f);
+        const float wallDt = std::min(std::chrono::duration<float>(now - lastTime).count(), 0.05f);
         lastTime = now;
 
 #ifdef GCK_ENABLE_MCP
-        mcp.ProcessMainThread(engine, game);
-#endif
-        game.Update(engine, dt);
+        const McpFramePlan frame = mcp.BeginFrame(engine, game, wallDt);
+        if (frame.runUpdate) {
+            AdvanceSimulationClock(frame.simDt);
+            game.Update(engine, frame.simDt);
+        }
 
         gpu->RenderAndPresent(size, draw, prePass, false);
-#ifdef GCK_ENABLE_MCP
-        mcp.OnFramePresented();
+        mcp.EndFrame(frame.runUpdate, frame.simDt);
+#else
+        AdvanceSimulationClock(wallDt);
+        game.Update(engine, wallDt);
+
+        gpu->RenderAndPresent(size, draw, prePass, false);
 #endif
     }
 

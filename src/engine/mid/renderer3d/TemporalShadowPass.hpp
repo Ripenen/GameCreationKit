@@ -91,6 +91,8 @@ private:
     Mat4 prevViewProj_{};
     Vec3 prevCameraPos_{};
     std::uint32_t frameCounter_ = 0;
+    std::uint64_t lastVisualResetEpoch_ = 0;
+    std::uint64_t lastSimFrame_ = UINT64_MAX;
 
     nri::Descriptor* cachedDepthSrv_ = nullptr;
     std::array<nri::Descriptor*, ShadowMapCount> cachedShadowSrvs_{};

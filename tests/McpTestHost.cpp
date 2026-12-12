@@ -1,9 +1,15 @@
 #include "GameApi.hpp"
+#include "core/Random.hpp"
 #include "mid/SceneRenderer3D.hpp"
+#ifdef GCK_ENABLE_MCP
+#include "mid/mcp/McpToolRegistry.hpp"
+#endif
 
 #include <NRIAgilitySDK.h>
 
 #include <cstdio>
+#include <stdexcept>
+#include <string>
 #include <thread>
 
 namespace {
@@ -13,6 +19,25 @@ class TestGame final : public gck::IGame {
     std::vector<gck::Object3D> objects;
     gck::Camera3D camera{};
     gck::LocalLight lamp{};
+
+    std::uint64_t updateCount = 0;
+    double simTime = 0.0;
+    std::string currentLevel = "Start";
+    float moverX = 0.0f;
+    std::uint32_t wHeldFrames = 0;
+    std::uint32_t wPressedCount = 0;
+    std::uint32_t wReleasedCount = 0;
+    std::uint32_t ePressedCount = 0;
+    std::uint64_t lastSeed = 0;
+    std::uint64_t rolledValue = 0;
+
+    void ResetScenarioState() {
+        moverX = 0.0f;
+        wHeldFrames = 0;
+        wPressedCount = 0;
+        wReleasedCount = 0;
+        ePressedCount = 0;
+    }
 
     void Initialize(gck::EngineContextView engine) override {
         renderer = gck::SceneRenderer3D::Create(engine.gpu);
@@ -31,11 +56,93 @@ class TestGame final : public gck::IGame {
         objects.push_back(objects.front());
         objects.back().transform.position.x = 2;
     }
-    void Update(gck::EngineContextView engine, float) override {
-        if (engine.window.Input().WasPressed(gck::Key::R) && objects.size() == 2) {
+
+    void Update(gck::EngineContextView engine, float dt) override {
+        ++updateCount;
+        simTime += static_cast<double>(dt);
+        const auto& input = engine.window.Input();
+        if (input.WasPressed(gck::Key::R) && objects.size() == 2) {
             objects.erase(objects.begin());
         }
+        if (input.WasPressed(gck::Key::W)) {
+            ++wPressedCount;
+        }
+        if (input.IsDown(gck::Key::W)) {
+            ++wHeldFrames;
+            moverX += dt * 2.0f + gck::GlobalRandom().NextFloat01() * 0.01f;
+        }
+        if (input.WasReleased(gck::Key::W)) {
+            ++wReleasedCount;
+        }
+        if (input.WasPressed(gck::Key::E)) {
+            ++ePressedCount;
+        }
     }
+
+    void ApplyMcpRandomSeed(gck::EngineContextView, std::uint64_t seed) override {
+        lastSeed = seed;
+        rolledValue = gck::GlobalRandom().NextU64();
+        ResetScenarioState();
+    }
+
+#ifdef GCK_ENABLE_MCP
+    void RegisterMcpTools(gck::McpToolRegistry& registry) override {
+        registry.Register(
+            gck::McpToolSpec{
+                .name = "load_level",
+                .description = "Switch test level and reset deterministic scenario counters",
+                .inputSchema = {
+                    {"type", "object"},
+                    {"properties", {{"level", {{"type", "string"}, {"minLength", 1}}}}},
+                    {"required", nlohmann::json::array({"level"})},
+                    {"additionalProperties", false},
+                },
+                .readOnly = false,
+                .defaultArgKey = "level",
+            },
+            [this](gck::EngineContextView, const nlohmann::json& args) {
+                if (!args.contains("level") || !args["level"].is_string() ||
+                    args["level"].get_ref<const std::string&>().empty()) {
+                    throw gck::McpInvalidParamsError("load_level requires a non-empty string 'level'");
+                }
+                currentLevel = args["level"].get<std::string>();
+                ResetScenarioState();
+                return gck::McpToolResult::Json({
+                    {"level", currentLevel},
+                    {"moverX", moverX},
+                });
+            });
+
+        registry.RegisterJson(
+            "get_game_state",
+            [this](gck::EngineContextView, const nlohmann::json&) {
+                return nlohmann::json{
+                    {"level", currentLevel},
+                    {"updateCount", updateCount},
+                    {"simTime", simTime},
+                    {"moverX", moverX},
+                    {"wHeldFrames", wHeldFrames},
+                    {"wPressedCount", wPressedCount},
+                    {"wReleasedCount", wReleasedCount},
+                    {"ePressedCount", ePressedCount},
+                    {"lastSeed", lastSeed},
+                    {"rolledValue", rolledValue},
+                };
+            },
+            "Inspect custom TestGame state for MCP verification",
+            {{"type", "object"}, {"additionalProperties", false}},
+            true);
+
+        registry.Register(
+            "fail_tool",
+            [](gck::EngineContextView, const nlohmann::json&) -> gck::McpToolResult {
+                throw std::runtime_error("Simulated game tool failure");
+            },
+            "Always fails with a runtime error for sequence error-handling tests",
+            {{"type", "object"}, {"additionalProperties", false}});
+    }
+#endif
+
     bool QueryMcpState(gck::EngineContextView engine, gck::McpGameState&) const override {
         // Exercise an already running task that outlives the queue timeout.
         if (engine.window.Input().IsDown(gck::Key::T)) {
@@ -43,12 +150,15 @@ class TestGame final : public gck::IGame {
         }
         return false;
     }
+
     void RenderOffscreen(nri::CommandBuffer& commands, gck::WindowSize) override {
         renderer->RenderOffscreenPasses(commands, camera, {640, 360}, {}, objects, {&lamp, 1});
     }
+
     void DrawOverlay(nri::CommandBuffer& commands, gck::WindowSize, nri::Format format) override {
         renderer->Draw(commands, format);
     }
+
     void Shutdown() noexcept override { renderer.reset(); }
 };
 

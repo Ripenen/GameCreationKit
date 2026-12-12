@@ -24,6 +24,10 @@ ParticleSystem::ParticleSystem(std::size_t maxParticles, std::uint32_t seed)
     renderData_.reserve(maxParticles_);
 }
 
+void ParticleSystem::SetSeed(std::uint32_t seed) noexcept {
+    rngState_ = seed ? seed : 0x5EED1234u;
+}
+
 float ParticleSystem::NextFloat01() noexcept {
     std::uint32_t x = rngState_;
     x ^= x << 13u;

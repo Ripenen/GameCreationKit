@@ -9,6 +9,8 @@ add_library(Engine SHARED
     core/ExtensionSet.cpp
     core/JobSystem.cpp
     core/PerfMonitor.cpp
+    core/Random.cpp
+    core/SimulationClock.cpp
     low/GpuContext.cpp
     mid/Animation.cpp
     mid/AsyncLoader.cpp
@@ -77,13 +79,27 @@ target_link_libraries(Engine
 string(TOUPPER "${CMAKE_BUILD_TYPE}" gck_build_type)
 if(GCK_ENABLE_MCP AND (CMAKE_CONFIGURATION_TYPES OR gck_build_type STREQUAL "DEBUG"))
     target_sources(Engine PRIVATE
-        "$<$<CONFIG:Debug>:mid/McpServer.cpp>"
-        "$<$<CONFIG:Debug>:mid/McpSceneInspector.cpp>"
-        "$<$<CONFIG:Debug>:mid/McpVideoRecorder.cpp>"
+        "$<$<CONFIG:Debug>:mid/mcp/McpServer.cpp>"
+        "$<$<CONFIG:Debug>:mid/mcp/McpTransport.cpp>"
+        "$<$<CONFIG:Debug>:mid/mcp/McpToolRegistry.cpp>"
+        "$<$<CONFIG:Debug>:mid/mcp/McpMainThreadQueue.cpp>"
+        "$<$<CONFIG:Debug>:mid/mcp/McpSimulationControl.cpp>"
+        "$<$<CONFIG:Debug>:mid/mcp/McpFrameCapture.cpp>"
+        "$<$<CONFIG:Debug>:mid/mcp/McpVideoRecorder.cpp>"
+        "$<$<CONFIG:Debug>:mid/mcp/McpSceneInspector.cpp>"
+        "$<$<CONFIG:Debug>:mid/mcp/tools/InputTools.cpp>"
+        "$<$<CONFIG:Debug>:mid/mcp/tools/CameraTools.cpp>"
+        "$<$<CONFIG:Debug>:mid/mcp/tools/SceneTools.cpp>"
+        "$<$<CONFIG:Debug>:mid/mcp/tools/RenderTools.cpp>"
+        "$<$<CONFIG:Debug>:mid/mcp/tools/ProfilerTools.cpp>"
+        "$<$<CONFIG:Debug>:mid/mcp/tools/SimulationTools.cpp>"
     )
     target_compile_definitions(Engine PUBLIC "$<$<CONFIG:Debug>:GCK_ENABLE_MCP>")
-    target_link_libraries(Engine PRIVATE
-        "$<$<CONFIG:Debug>:nlohmann_json::nlohmann_json;windowscodecs;ole32;crypt32;mfplat;mfreadwrite;mfuuid>"
+    target_link_libraries(Engine
+        PUBLIC
+            "$<$<CONFIG:Debug>:nlohmann_json::nlohmann_json>"
+        PRIVATE
+            "$<$<CONFIG:Debug>:windowscodecs;ole32;crypt32;mfplat;mfreadwrite;mfuuid>"
     )
 endif()
 

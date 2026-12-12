@@ -68,7 +68,7 @@ public:
     bool Begin(SceneRenderer3D& renderer, const detail3d::ResourceStore3D& resources,
         const Camera3D& inputCamera, const GlobalLight& inputLight, WindowSize viewport,
         std::span<const Object3D> objects, std::span<const LocalLight> lights);
-    void EndFrame(float gpuMs) noexcept;
+    void EndFrame(float gpuMs, float simDt) noexcept;
     void Detach(SceneRenderer3D& renderer) noexcept;
     static McpSceneInspector& Active();
     bool ReadState(Window& window, McpGameState& state) const;

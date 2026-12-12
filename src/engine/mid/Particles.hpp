@@ -99,6 +99,7 @@ class ParticleSystem final {
 public:
     GCK_ENGINE_API explicit ParticleSystem(std::size_t maxParticles = 4096, std::uint32_t seed = 0x5EED1234u);
 
+    GCK_ENGINE_API void SetSeed(std::uint32_t seed) noexcept;
     GCK_ENGINE_API void Update(float deltaTime);
     GCK_ENGINE_API void Emit(const ParticleSpawnDesc& desc);
     GCK_ENGINE_API void EmitBurst(const ParticleSpawnDesc& desc, std::uint32_t count);

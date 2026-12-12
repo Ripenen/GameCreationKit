@@ -23,6 +23,7 @@
 - `virtual const InputState& Input() const = 0` — возвращает константную ссылку на состояние ввода текущего кадра.
 - `virtual void SetCursorLocked(bool locked) = 0` — включает или выключает захват и скрытие курсора внутри окна.
 - `virtual bool IsCursorLocked() const = 0` — возвращает состояние флага захвата курсора.
+- `virtual void InjectKeyInput(Key /*key*/, bool /*down*/, bool /*isRepeat*/ = false)` — опциональная детерминированная инъекция нажатий/отпусканий клавиш напрямую в `InputState` (используется MCP-сервером).
 - `virtual void InjectMouseInput(const SyntheticMouseEvent& /*event*/)` — опциональная инъекция синтетических событий мыши (всегда объявлена для сохранения ABI).
 
 ### Свободные функции

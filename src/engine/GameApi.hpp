@@ -11,6 +11,7 @@ struct McpGameState;
 struct McpCameraCommand;
 struct McpSettingsCommand;
 struct McpSunCommand;
+class McpToolRegistry;
 
 struct EngineContextView {
     Window& window;
@@ -30,6 +31,8 @@ public:
     virtual void Shutdown() noexcept = 0;
 
     virtual bool QueryMcpState(EngineContextView /*engine*/, McpGameState& /*out*/) const { return false; }
+    virtual void RegisterMcpTools(McpToolRegistry& /*registry*/) {}
+    virtual void ApplyMcpRandomSeed(EngineContextView /*engine*/, std::uint64_t /*seed*/) {}
 #ifdef GCK_ENABLE_MCP
     // Default debug implementations control the rendered scene only.
     GCK_ENGINE_API virtual void ApplyMcpCamera(EngineContextView engine, const McpCameraCommand& cmd);

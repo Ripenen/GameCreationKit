@@ -2,7 +2,7 @@
 
 Высокоуровневые подсистемы движка: скелетные анимации, звук, физика, террейн, контроллер персонажа, загрузка моделей/текстур/шрифтов, частицы, 2D-рендер спрайтов/текста/UI, 3D-рендерер сцены и отладочный MCP-сервер.
 
-*(Внутренние компоненты 3D-рендерера из `src/engine/mid/renderer3d/` вынесены в [renderer3d.md](renderer3d.md).)*
+*(Внутренние компоненты 3D-рендерера из `src/engine/mid/renderer3d/` вынесены в [renderer3d.md](renderer3d.md), а подсистема MCP-сервера из `src/engine/mid/mcp/` — в [mcp.md](mcp.md).)*
 
 ---
 
@@ -377,103 +377,7 @@
 - `McpSunCommand` — опциональные `angleRadians` и `orbitEnabled`.
 - `McpGameState` — полный снимок состояния игры: `PerfSnapshot`, статистика min/max/p99, `RenderStats3D`, размеры окна/рендера, `GraphicsSettings`, камера, игрок, транспорт и солнце. В автоматическом режиме `rendererLodBias` содержит фактический коэффициент LOD. Сервер пропускает поля игры, для которых у рендерера нет данных.
 
----
-
-## `src/engine/mid/McpServer.hpp`
-
-**Назначение:** Интерфейс фонового MCP JSON-RPC сервера поверх stdio (включается в Debug при `GCK_ENABLE_MCP=ON`).  
-**Пространство имён:** `gck`  
-**Ключевые типы / макросы:** `McpServer` (PIMPL).
-
-### Класс `McpServer`
-
-- `GCK_ENGINE_API McpServer(GpuContext& gpu, void* windowHandle)` — запускает фоновый поток `std::jthread`, обслуживающий stdin/stdout при подключении через pipe.
-- `GCK_ENGINE_API ~McpServer()` — сигнализирует остановку, отменяет синхронный ввод (`CancelSynchronousIo`) и дожидается завершения рабочего потока.
-- `GCK_ENGINE_API void ProcessMainThread(EngineContextView engine, IGame& game)` — выполняет на главном потоке в начале кадра не более одной отложенной задачи от MCP-потока.
-- `GCK_ENGINE_API void OnFramePresented() noexcept` — увеличивает счётчик завершённых кадров и будит ожидающих `wait_frames`.
-
----
-
-## `src/engine/mid/McpServer.cpp`
-
-Сервер принимает JSON-RPC 2.0 по stdio. Доступны 17 инструментов — `capture_frame`, `press_key`, `mouse_input`, `wait_frames`, `get_stats`, `set_camera`, `set_settings`, `set_sun`, `record_video` и восемь [команд инспектора](#инструменты-инспектора).
-
-**Пространство имён:** `gck`
-
-### Ключевые внутренние функции и вспомогательные сущности
-
-- `struct McpServer::Impl` — хранит синхронизацию с главным потоком; методы:
-  - `void RunOnMainThread(std::stop_token stop, std::function<void(EngineContextView, IGame&)> fn)` — ждёт начала задачи до 5 секунд. Отменяет только задачу в очереди. Если главный поток уже забрал функцию, дожидается её завершения до освобождения захваченных данных и передаёт исключение вызывающему потоку.
-  - `void WaitFrames(std::stop_token stop, std::uint32_t count)` — детерминированно ждёт завершения `count` кадров с ограниченным таймаутом.
-  - Декомпозированные обработчики инструментов (`HandleCaptureFrame`, `HandlePressKey`, `HandleMouseInput`, `HandleSetCamera`, `HandleSetSettings`, `HandleSetSun`, `HandleRecordVideo`) с использованием парсеров `TryParse*` из `GraphicsSettings.hpp`.
-  - `nlohmann::json HandleRequest(std::string_view line, std::stop_token stop, bool& initialized)` — диспетчер JSON-RPC (`server/discover`, `initialize`, `ping`, `tools/list`, `tools/call`).
-  - `void Serve(HANDLE input, HANDLE output, std::stop_token stop)` — цикл чтения построчного JSON из Win32 pipe.
-- `(anon) std::optional<UINT> ParseVirtualKey(std::string_view key) noexcept` и `void PostKeyEvent(HWND window, UINT vk, std::string_view action)` — маппинг имён клавиш и отправка `WM_KEYDOWN`/`WM_KEYUP` окну.
-- `(anon) std::string EncodePng(const FramePixels& pixels, std::uint32_t scale)` — масштабирование (1×–4×) и кодирование в 24bpp BGR PNG через WIC + Base64. Во время записи видео `HandleCaptureFrame` копирует только выбранный прямоугольник и освобождает `captureMutex` до кодирования. Вне записи читает напрямую из GPU readback.
-- `(anon) void SetJsonResult(Json& result, Json data)` — заполняет `structuredContent` и совместимое текстовое представление.
-- `(anon) Json BuildToolList()` и `Json StateToJson(const McpGameState& s)` — схемы инструментов MCP и сериализация телеметрии.
-- `(anon) bool WriteResponse(HANDLE output, const Json& response)` — запись JSON-строки в pipe.
-
----
-
-## `src/engine/mid/McpSceneInspector.hpp`
-
-Внутренний интерфейс отладки `gck` для сборки Debug с `GCK_ENABLE_MCP=ON`. `McpSceneRequest` переносит проверенные аргументы и копию результата. Указатели на элементы сцены и GPU-ресурсы остаются на главном потоке.
-
-- `std::optional<Vec3> ParseMcpVec3(const nlohmann::json& arr)` — проверка трёх конечных чисел для камеры и трансформаций.
-- `McpSceneRequest` предоставляет `static void AppendTools(nlohmann::json& list)`, `static std::shared_ptr<McpSceneRequest> Parse(std::string_view name, const nlohmann::json& args)` и `nlohmann::json Result() const`. Рабочий поток обрабатывает JSON и получает результат после завершения кадра.
-- `McpSceneInspector` привязан к главному потоку через `static thread_local McpSceneInspector* current` только при подключении по pipe. `static McpSceneInspector& Active()` требует активного рендерера.
-- `bool Begin(SceneRenderer3D& renderer, const detail3d::ResourceStore3D& resources, const Camera3D& inputCamera, const GlobalLight& inputLight, WindowSize viewport, std::span<const Object3D> objects, std::span<const LocalLight> lights)` — принимает первый вызов с ненулевым размером кадра и применяет настройки камеры и света.
-- `const Edit* Find(std::uint64_t id) noexcept` — находит временные изменения и отмечает экземпляр как присутствующий в кадре.
-- `void EndFrame(float gpuMs) noexcept` — обновляет `PerfMonitor`, удаляет изменения исчезнувших объектов и завершает запросы. `void Detach(SceneRenderer3D& renderer) noexcept` сбрасывает привязку при смене или уничтожении рендерера.
-- `bool ReadState(Window& window, McpGameState& state) const` — собирает доступную телеметрию, включая `skinnedDispatches` и `skinnedVertices`. Статистика времени кадра учитывает до 60 последних измерений.
-- `void SetCamera(const McpCameraCommand& cmd)`, `void SetSettings(const McpSettingsCommand& cmd)`, `void SetSun(const McpSunCommand& cmd)` — реализации для стандартных методов `IGame`. Режим камеры `player` возвращает управление игре. Угол света задаёт азимут в плоскости XZ, скорость вращения 0,1 рад/с. Режим `vehicle`, пресеты, масштаб рендера, запись настроек, HUD и курсор требуют реализации со стороны игры.
-
-### Инструменты инспектора
-
-Команды работают с массивом `objects` первого прохода `SceneRenderer3D`. Интерфейс, частицы и `viewmodelObjects` в выборку не входят. Изменения действуют только на рендер, пока экземпляр присутствует в кадрах. Физика, игровые данные и файлы остаются без изменений.
-
-| Команда | Пример аргументов | Результат |
-| --- | --- | --- |
-| `list_objects` | `{"offset":0,"limit":32,"visible":true}` | Объекты, `offset` и общее число совпадений `total`. Поле `visible` отражает разрешение отрисовки в инспекторе до отсечения по камере. |
-| `find_object` | `{"query":"stone"}` | Поиск подстроки в имени части, пути `.gmdl` и материале. Регистр ASCII игнорируется. Фильтр `query` также доступен в `list_objects`. |
-| `get_object` | `{"id":1}` | Дескриптор меша, материал, цвета, позиция, кватернион XYZW, масштаб и мировая сфера. ID берётся из ответа сервера. |
-| `set_transform` | `{"id":1,"position":[1,2,3],"rotation":[0,1,0]}` | Фиксирует мировую трансформацию. Углы XYZ в радианах, порядок YXZ. Доступен `scale`. Сброс через `{"id":1,"reset":true}`. |
-| `set_visibility` | `{"id":1,"visible":false}` | Исключает экземпляр из рендера и расчёта теней. Для возврата передайте `true`. |
-| `highlight_object` | `{"id":1,"enabled":true}` | Оранжевая подсветка без изменения общего материала. Снятие через `false`. |
-| `pick_object` | `{"x":640,"y":360}` | Приближённое пересечение луча с ближайшей сферой. При промахе `id` равен `null`. Пиксели отсчитываются сверху слева по полному снимку без увеличения. Для растянутой картинки передайте `preserveAspect:false`. |
-| `list_lights` | `{"offset":0,"limit":16}` | Глобальный и локальные источники до отсечения. |
-
-Для списков `limit` по умолчанию равен 32, допустимо от 1 до 128. Ошибочные аргументы дают JSON-RPC `-32602`, недоступный объект или режим — `isError`. Проверка из корня самостоятельной сборки с MCP требует D3D12. Соберите `cmake --build build --config Debug --target McpTestHost` и запустите `python tests/mcp_scene.py`.
-
----
-
-## `src/engine/mid/McpSceneInspector.cpp`
-
-- `(anon) Json MakeSchema(Tool tool)` и `const Json& Schema(Tool tool)` — общие схемы для `tools/list` и валидации. `bool Contains(std::string_view text, std::string_view query) noexcept` выполняет поиск без временных строк. `Json ObjectJson(const McpSceneRequest::Item& item, bool detail)` сериализует запись.
-- `void McpSceneInspector::Inspect(McpSceneRequest& request, const detail3d::ResourceStore3D& resources, std::span<const Object3D> objects, std::span<const LocalLight> lights)` — обходит сцену по запросу, выбирает страницу, вычисляет пересечения и применяет изменения по ID. Использует `BuildObjectGeometry` без дополнительного GPU-прохода.
-- `McpObjectId::McpObjectId() noexcept` выдаёт ID из общего атомарного счётчика движка. Реализации `IGame::ApplyMcpCamera`, `IGame::ApplyMcpSettings` и `IGame::ApplyMcpSun` делегируют команды активному инспектору.
-
----
-
-## `src/engine/mid/McpVideoRecorder.hpp`
-
-`gck::McpVideoRecorder` записывает видео в отдельном потоке. `VideoRecordOptions` задаёт путь, частоту, уменьшение размера и длительность. `VideoRecordStats` содержит статус, параметры файла, статистику и ошибку.
-
-- `void Start(GpuContext& gpu, std::mutex& captureMutex, const VideoRecordOptions& options)` запускает запись.
-- `VideoRecordStats Stop()` останавливает поток и возвращает итог. Деструктор также завершает запись.
-- `[[nodiscard]] VideoRecordStats Status() const` возвращает снимок статистики, `[[nodiscard]] bool IsRecording() const` читает только флаг под блокировкой без копирования строк.
-
----
-
-## `src/engine/mid/McpVideoRecorder.cpp`
-
-`void McpVideoRecorder::RecordLoop(std::stop_token stop, GpuContext& gpu, std::mutex& captureMutex, VideoRecordOptions options)` захватывает кадры, передаёт их Media Foundation и завершает MP4. `ScopedMf` и `ScopedAudioTap` управляют временем жизни ресурсов.
-
-- `void DownscaleRgbaToTopDownBgrx(const FramePixels& src, std::uint32_t scale, std::uint32_t dstW, std::uint32_t dstH, std::vector<std::uint8_t>& dst)` готовит пиксели.
-- `void InitSinkWriter(const std::wstring& pathW, std::uint32_t width, std::uint32_t height, std::uint32_t fps, std::uint32_t audioRate, std::uint32_t audioChannels, ComPtr<IMFSinkWriter>& outWriter, DWORD& outStreamIdx, bool& outHasAudio, DWORD& outAudioStreamIdx)` создаёт поток H.264 и при возможности добавляет AAC через `bool TryAddAacAudioStream(IMFSinkWriter* writer, std::uint32_t sampleRate, std::uint32_t channels, DWORD& outAudioStreamIdx) noexcept`.
-- `void WriteVideoFrame(IMFSinkWriter* writer, DWORD streamIdx, const std::vector<std::uint8_t>& bgrx, LONGLONG sampleTime100ns, LONGLONG duration100ns)` записывает кадр.
-- `void WriteAudioPcm(IMFSinkWriter* writer, DWORD audioStreamIdx, const std::vector<std::int16_t>& pcm, std::uint32_t sampleRate, std::uint32_t channels, std::uint64_t& audioFramesWritten)` записывает звук по счётчику аудиокадров.
+*(Реализация MCP-сервера, реестра инструментов, управления симуляцией, захвата кадров/видео и инспектора сцены в `src/engine/mid/mcp/` описана в [mcp.md](mcp.md).)*
 
 ---
 
@@ -649,6 +553,7 @@
 ### Класс `ParticleSystem`
 
 - `GCK_ENGINE_API explicit ParticleSystem(std::size_t maxParticles = 4096, std::uint32_t seed = 0x5EED1234u)` — предвыделяет буферы `particles_` и `renderData_` под `maxParticles` и инициализирует xorshift32-ГПСЧ.
+- `GCK_ENGINE_API void SetSeed(std::uint32_t seed) noexcept` — переинициализирует внутренний xorshift32-генератор (`0` заменяется на `0x5EED1234u`) для детерминированного повторения эффектов.
 - `GCK_ENGINE_API void Update(float deltaTime)` — проверяет конечность `deltaTime` и `rate`, обновляет эмиттеры, в одном проходе интегрирует физику (с экспоненциальным затуханием `std::exp(-drag * dt)`), удаляет истёкшие через swap-and-pop и заполняет `renderData_`.
 - `GCK_ENGINE_API void Emit(const ParticleSpawnDesc& desc)` — создаёт одну частицу со случайным разбросом из `desc` (если пул не заполнен).
 - `GCK_ENGINE_API void EmitBurst(const ParticleSpawnDesc& desc, std::uint32_t count)` — залповый выпуск до `count` частиц в пределах свободной ёмкости пула.

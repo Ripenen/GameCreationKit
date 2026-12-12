@@ -1,6 +1,7 @@
-#include "mid/McpSceneInspector.hpp"
+#include "mid/mcp/McpSceneInspector.hpp"
 
 #include "GameApi.hpp"
+#include "mid/mcp/McpToolRegistry.hpp"
 #include "mid/renderer3d/ObjectGeometry.hpp"
 
 #include <nlohmann/json.hpp>
@@ -127,22 +128,22 @@ void McpSceneRequest::AppendTools(Json& list) {
 
 std::shared_ptr<McpSceneRequest> McpSceneRequest::Parse(std::string_view name, const Json& args) {
     const auto spec = std::find_if(std::begin(tools), std::end(tools), [&](auto& t) { return name == t.name; });
-    if (spec == std::end(tools)) throw std::invalid_argument("Unknown tool");
+    if (spec == std::end(tools)) throw McpInvalidParamsError("Unknown tool");
     auto request = std::make_shared<McpSceneRequest>();
     auto& r = *request;
     r.tool = spec->tool;
     const auto& schema = Schema(r.tool);
     const auto& props = schema["properties"];
     for (const auto& key : schema["required"]) {
-        if (!args.contains(key.get_ref<const std::string&>())) throw std::invalid_argument("Missing required scene argument");
+        if (!args.contains(key.get_ref<const std::string&>())) throw McpInvalidParamsError("Missing required scene argument");
     }
     for (const auto& [key, val] : args.items()) {
-        if (!props.contains(key)) throw std::invalid_argument("Unknown scene argument");
+        if (!props.contains(key)) throw McpInvalidParamsError("Unknown scene argument");
         const auto& rule = props[key];
         if (rule["type"] == "integer") {
             if (!val.is_number_integer() || val.get<std::int64_t>() < rule["minimum"].get<std::int64_t>() ||
                 val.get<std::int64_t>() > rule["maximum"].get<std::int64_t>()) {
-                throw std::invalid_argument("Scene integer out of range");
+                throw McpInvalidParamsError("Scene integer out of range");
             }
             if (key == "id") r.id = val.get<std::uint64_t>();
             else if (key == "x") r.x = val.get<std::uint32_t>();
@@ -150,18 +151,18 @@ std::shared_ptr<McpSceneRequest> McpSceneRequest::Parse(std::string_view name, c
             else if (key == "offset") r.offset = val.get<std::uint32_t>();
             else r.limit = val.get<std::uint32_t>();
         } else if (rule["type"] == "boolean") {
-            if (!val.is_boolean()) throw std::invalid_argument("Expected a boolean");
+            if (!val.is_boolean()) throw McpInvalidParamsError("Expected a boolean");
             if (key == "visible") r.visible = val.get<bool>();
             else if (key == "enabled") r.enabled = val.get<bool>();
             else if (key == "preserveAspect") r.preserveAspect = val.get<bool>();
             else r.reset = val.get<bool>();
         } else if (key == "query") {
             if (!val.is_string() || val.get_ref<const std::string&>().empty() ||
-                val.get_ref<const std::string&>().size() > 256) throw std::invalid_argument("Expected query of 1..256 bytes");
+                val.get_ref<const std::string&>().size() > 256) throw McpInvalidParamsError("Expected query of 1..256 bytes");
             r.query = val.get<std::string>();
         } else {
             const auto v = ParseMcpVec3(val);
-            if (!v) throw std::invalid_argument("Expected finite [x,y,z]");
+            if (!v) throw McpInvalidParamsError("Expected finite [x,y,z]");
             if (key == "position") r.position = v;
             else if (key == "rotation") r.rotation = v;
             else r.scale = v;
@@ -169,7 +170,7 @@ std::shared_ptr<McpSceneRequest> McpSceneRequest::Parse(std::string_view name, c
     }
     const bool hasTransform = r.position || r.rotation || r.scale;
     if (r.tool == Tool::Transform && r.reset == hasTransform) {
-        throw std::invalid_argument("Supply transform fields or reset=true, exclusively");
+        throw McpInvalidParamsError("Supply transform fields or reset=true, exclusively");
     }
     if (r.tool != Tool::Lights) r.items.reserve(r.tool == Tool::List || r.tool == Tool::Find ? r.limit : 1);
     else r.lights.reserve(r.limit);
@@ -230,7 +231,7 @@ bool McpSceneInspector::Begin(SceneRenderer3D& renderer, const detail3d::Resourc
     return true;
 }
 
-void McpSceneInspector::EndFrame(float gpuMs) noexcept {
+void McpSceneInspector::EndFrame(float gpuMs, float simDt) noexcept {
     pending.reset();
     if (!rendered_ && renderer_) Detach(*renderer_);
     rendered_ = false;
@@ -239,10 +240,10 @@ void McpSceneInspector::EndFrame(float gpuMs) noexcept {
         else ++it;
     }
     const auto now = std::chrono::steady_clock::now();
-    const float dt = std::chrono::duration<float>(now - lastFrame_).count();
+    const float wallDt = std::chrono::duration<float>(now - lastFrame_).count();
     lastFrame_ = now;
-    perf_.Update(dt, gpuMs);
-    if (orbit_ && angle_) *angle_ = std::remainder(*angle_ + dt * 0.1f, 6.2831853f);
+    perf_.Update(wallDt, gpuMs);
+    if (orbit_ && angle_ && simDt > 0.0f) *angle_ = std::remainder(*angle_ + simDt * 0.1f, 6.2831853f);
 }
 
 void McpSceneInspector::Detach(SceneRenderer3D& renderer) noexcept {

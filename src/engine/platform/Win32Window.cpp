@@ -164,6 +164,14 @@ public:
         return cursorLocked_;
     }
 
+    void InjectKeyInput(Key key, bool down, bool isRepeat = false) override {
+        if (down) {
+            input_.OnKeyDown(key, isRepeat);
+        } else {
+            input_.OnKeyUp(key);
+        }
+    }
+
     void InjectMouseInput(const SyntheticMouseEvent& event) override {
         if (event.hasPosition) {
             input_.OnMouseMove(event.x, event.y);

@@ -1,4 +1,4 @@
-#include "mid/McpVideoRecorder.hpp"
+#include "mid/mcp/McpVideoRecorder.hpp"
 
 #include "low/GpuContext.hpp"
 #include "mid/Audio.hpp"

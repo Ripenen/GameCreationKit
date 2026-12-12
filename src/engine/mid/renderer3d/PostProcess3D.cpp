@@ -1,5 +1,7 @@
 #include "mid/renderer3d/PostProcess3D.hpp"
 
+#include "core/SimulationClock.hpp"
+
 #include <BloomDownsamplePS.hpp>
 #include <BloomPrefilterPS.hpp>
 #include <BloomUpsamplePS.hpp>
@@ -1080,8 +1082,9 @@ void PostProcess3D::ExecuteResolveAndBloom(nri::CommandBuffer& commands, std::ui
     activeAaMode_ = postProcess.aaMode;
     lastRunBloom_ = runBloom;
 
-    const float elapsedGrainSec = std::chrono::duration<float>(
-        std::chrono::steady_clock::now() - grainStartTime_).count();
+    const float elapsedGrainSec = IsSimulationClockActive()
+        ? static_cast<float>(SimulationElapsedSeconds())
+        : std::chrono::duration<float>(std::chrono::steady_clock::now() - grainStartTime_).count();
     const float grainFrame = std::floor(elapsedGrainSec * 24.0f);
     const float effectiveExposure = postProcess.exposure * std::exp2(postProcess.postExposure);
 
