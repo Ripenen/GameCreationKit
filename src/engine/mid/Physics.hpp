@@ -274,6 +274,21 @@ struct RagdollDesc {
     float angularDamping = 0.25f;
 };
 
+#ifndef NDEBUG
+struct DebugColliderShape {
+    enum class Type : std::uint8_t { Box, Sphere, Capsule, WireSegment };
+    Type type = Type::Box;
+    Vec3 position{0.0f, 0.0f, 0.0f};
+    Quat rotation = QuatIdentity();
+    // Box: halfExtents; Sphere: x=radius; Capsule: x=radius, y=halfCylinderHeight; WireSegment: endPoint.
+    Vec3 params{0.5f, 0.5f, 0.5f};
+    MotionType motionType = MotionType::Static;
+    ColliderLayer layer = ColliderLayer::Default;
+    bool isActive = true;
+    bool isCharacter = false;
+};
+#endif
+
 // RAII articulated physics ragdoll backed by JPH::Ragdoll + SwingTwistConstraint (PIMPL hides Jolt headers).
 // Must not outlive the Physics instance that created it.
 class PhysicsRagdoll final {
@@ -345,6 +360,12 @@ public:
 
     GCK_ENGINE_API std::uint32_t BodyCount() const noexcept;
     GCK_ENGINE_API std::uint32_t ActiveBodyCount() const noexcept;
+
+#ifndef NDEBUG
+    GCK_ENGINE_API void CollectDebugColliders(std::vector<DebugColliderShape>& outShapes,
+        Vec3 cameraPos, float maxDistance = 120.0f) const;
+    GCK_ENGINE_API static const Physics* ActiveDebugInstance() noexcept;
+#endif
 
 private:
     friend class PhysicsCharacter;

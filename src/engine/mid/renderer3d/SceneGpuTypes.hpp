@@ -50,7 +50,7 @@ struct alignas(16) GpuSceneConstants {
     Vec4 cascadeTexelSizes;               // xyz=world texel size for cascades 0..2, w=nearestTextureFilter (0/1)
     Vec4 cascadeInvSizes;                 // xyz=1/size for cascades 0..2, w=cascade0ZSpan (world meters for PCSS)
     Vec4 farShadowParams;                 // x=farTexelWorld, y=1/farSize, z=farMaxDistance, w=farEnabled (1 or 0)
-    Vec4 cloudColorAndPad;       // rgb=linear cloudColor, w=debugViewMode (0=Final, 1=Shadow, 2=SSAO, 3=Normals, 4=Depth)
+    Vec4 cloudColorAndPad;       // rgb=linear cloudColor, w=debugViewMode (0=Final, 1..14 debug views)
     Vec4 cloudShadowColorAndPad; // rgb=linear cloudShadowColor, w=vertexSnapGridX (0 = disabled)
     Vec4 fogColorAndWeight;      // rgb=linear fogColor, w=fogColorWeight
     Vec4 fogRangeAndHeight;      // x=fogEnd, y=fogMaxOpacity, z=fogHeightBase, w=fogHeightFalloff
@@ -66,9 +66,9 @@ struct alignas(16) GpuObjectData {
     Vec4 pbrParams;                       // x=metallic, y=roughness, z=ao, w=normalStrength
     Vec4 shadowParams;                    // x=receive, y=bias, z=normalBias, w=strength
     Vec4 materialExtra;                   // x=emissive, y=uvScale, z=slopeNormalStrength, w=reserved
-    std::uint32_t textureIndices[4];      // x=albedo, y=normal, z=orm, w=reserved
+    std::uint32_t textureIndices[4];      // x=albedo, y=normal, z=orm, w=debugLodPacked (lodIdx | (lodCount << 8))
     Vec4 slopeBlendParams;                // x=enabled (0/1), y=slopeUvScale, z=slopeStartCos, w=slopeEndCos
-    std::uint32_t slopeTextureIndices[4]; // x=slopeAlbedo, y=slopeNormal, zw=reserved
+    std::uint32_t slopeTextureIndices[4]; // x=slopeAlbedo, y=slopeNormal, z=debugObjectId, w=reserved
 };
 
 struct alignas(16) GpuLocalLight {

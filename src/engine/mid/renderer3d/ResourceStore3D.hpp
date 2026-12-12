@@ -52,6 +52,8 @@ struct GpuMesh {
     bool hasSkinning = false;
     Vec3 boundingCenter{0.0f, 0.0f, 0.0f};
     float boundingRadius = 1.0f;
+    Vec3 boundsMin{-0.5f, -0.5f, -0.5f};
+    Vec3 boundsMax{0.5f, 0.5f, 0.5f};
 };
 
 // Manages shared 3D vertex/index GPU pools and the material texture descriptor array

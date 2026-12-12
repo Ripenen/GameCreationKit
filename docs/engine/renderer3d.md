@@ -4,6 +4,29 @@
 
 ---
 
+## `src/engine/mid/renderer3d/DebugDraw3D.hpp`
+
+**Назначение:** Лёгкий Debug-рендерер векторных 3D-линий (`#ifndef NDEBUG`) для режимов `bounding_boxes`, `collision` и `skeleton` с персистентно замапленными покадровыми вершинными буферами (`DeferRelease`) и раздельными проходами с тестом глубины (`LESS_EQUAL` + depth bias) и X-ray (`ALWAYS`).  
+**Пространство имён:** `gck::detail3d`  
+**Ключевые типы / макросы:** `DebugLineVertex` (`position`, `color`), `DebugDraw3D`.
+
+### Класс `DebugDraw3D`
+
+- `DebugDraw3D(GpuContext& gpu, std::uint8_t msaaSamples)` / `~DebugDraw3D()`.
+- `void SetMsaaSamples(std::uint8_t msaaSamples)` — пересоздаёт пайплайны линий при смене MSAA с отложенным освобождением прежних PSO.
+- `void BeginFrame() noexcept` — очищает вершинные массивы без освобождения памяти.
+- `void AddLine(...)`, `AddDualDepthLine(...)`, `AddBox(...)`, `AddOrientedBox(...)`, `AddSphere(...)`, `AddCapsule(...)`, `AddJointMarker(...)`, `AddBone(...)` — построение примитивов отладки (для `bounding_boxes`/`collision` поддерживается двухпроходный dual-depth вывод: приглушённые X-ray линии за геометрией + яркие линии поверх).
+- `[[nodiscard]] bool Empty() const noexcept`, `void Draw(nri::CommandBuffer& commands, std::uint32_t frameSlot, const Mat4& viewProj)`.
+
+---
+
+## `src/engine/mid/renderer3d/DebugDraw3D.cpp`
+
+**Назначение:** Реализация `DebugDraw3D` (80-байтные root-константы без дескрипторных наборов, шейдеры `DebugLineVS`/`DebugLinePS`, геометрический рост покадровых upload-буферов).  
+**Пространство имён:** `gck::detail3d`
+
+---
+
 ## `src/engine/mid/renderer3d/GpuRingBuffer.hpp`
 
 **Назначение:** Header-only персистентно замапленные покадровые кольцевые GPU-буферы (`FramesInFlight` слотов) с отложенным освобождением через `GpuContext::DeferRelease` вместо `WaitIdle()`.  
@@ -20,7 +43,7 @@
 **Пространство имён:** `gck::detail3d`  
 **Ключевые типы / макросы:**
 - Константы конфигурации: `ShadowMapSize = 2048`, `CascadeCount = 3`, `FarShadowSlot = CascadeCount`, `ShadowMapCount = 4`, `ShadowCascadeSizes{2048u, 1024u, 512u, 1024u}`, `MsaaSamples = 4`, `HdrFormat = RGBA16_SFLOAT`, `LdrFormat = RGBA8_UNORM`, `ShadowFormat = D16_UNORM`, `BloomMipCount = 5`, `MaxMaterialTextures = 256`, `MaxLocalLights = 64`, `MaxLocalShadowSlices = 24`, `BrdfLutSize = 128`, `IrradianceCubeSize = 32`, `PrefilterCubeSize = 128`, `PrefilterMipCount = 5`, `DefaultAlbedoSlot = 0`, `DefaultNormalSlot = 1`, `DefaultOrmSlot = 2`.
-- GPU-структуры (`alignas(16)`): `GpuSceneConstants` (`720` байт), `GpuObjectData` (`240` байт), `GpuLocalLight` (`64` байта), `GpuSsaoConstants` (`96` байт), `GpuPostCompositeConstants` (`64` байта), `DrawRootConstants`, `IblBakeConstants`, `GpuParticleConstants`, `GpuParticleData` (`80` байт).
+- GPU-структуры (`alignas(16)`): `GpuSceneConstants` (`720` байт; `cloudColorAndPad.w` хранит `debugViewMode`), `GpuObjectData` (`240` байт; в Debug `textureIndices[3]` упаковывает `lodIdx | (lodCount << 8)`, а `slopeTextureIndices[2]` хранит `debugObjectId`), `GpuLocalLight` (`64` байта), `GpuSsaoConstants` (`96` байт), `GpuPostCompositeConstants` (`112` байт), `DrawRootConstants`, `IblBakeConstants`, `GpuParticleConstants`, `GpuParticleData` (`80` байт).
 - Дескриптор вершинного ввода: `Vertex3DAttributes` (`POSITION`, `NORMAL`, `TANGENT`, `TEXCOORD`), `Vertex3DStream`, `Vertex3DInput`.
 
 ---
@@ -119,7 +142,7 @@
 
 **Назначение:** Хранилище и менеджер пулов 3D-геометрии (единый вершинный/индексный буферы + буфер весов скиннинга поверх `RangeAllocator` и отложенного возврата диапазонов после `FramesInFlight` кадров) и массива до 256 текстур материалов с поколенческими дескрипторами, нативной загрузкой `.gtex` (BC7/BC5/BC4/BC1/RGBA8) и кэшированием по каноническому пути с подсчётом ссылок.  
 **Пространство имён:** `gck::detail3d`  
-**Ключевые типы / макросы:** `TextureCreateRequest`, `MeshUploadRequest`, `MeshLodRange`, `GpuMesh`, `ResourceStore3D`.
+**Ключевые типы / макросы:** `TextureCreateRequest`, `MeshUploadRequest`, `MeshLodRange`, `GpuMesh` (включая локальные `boundsMin`/`boundsMax` и сферу `boundingCenter`/`boundingRadius`), `ResourceStore3D`.
 
 ### Класс `ResourceStore3D`
 

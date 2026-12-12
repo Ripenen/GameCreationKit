@@ -11,7 +11,8 @@
 **Назначение:** Подсистема скелетной анимации поверх runtime-библиотеки `ozz_animation` (PIMPL, без `ozz_animation_offline`): загрузка `.gskel`/`.ganim`/`.ozz` из VFS, послойный и аддитивный блендинг с масками, cross-fade, Blend1D, события, сокеты, Two-Bone и Aim IK, параллельное обновление через `JobSystem`.  
 **Пространство имён:** `gck`  
 **Ключевые типы / макросы:**
-- `SkinnedPose` — 32-байтное расширение для `Object3D` (укладывается в 64-байтный SBO `ExtensionSet`): `{ const Mat4* skinMatrices; std::uint32_t jointCount; Vec3 boundingCenter; float boundingRadius; }`.
+- `SkinnedPose` — расширение для `Object3D` (32 байта в Release, 40 байт в Debug; укладывается в 64-байтный SBO `ExtensionSet`): `{ const Mat4* skinMatrices; std::uint32_t jointCount; Vec3 boundingCenter; float boundingRadius; /* #ifndef NDEBUG */ const Animator* debugAnimator; }`.
+- `#ifndef NDEBUG` `DebugBoneSegment` — `{ Vec3 parentPos; Vec3 childPos; bool isRoot; }` для визуализации костей скелета.
 - `AnimationEvent`, `FiredAnimationEvent` — описание события на временной шкале и сработавшего события слоя.
 - `AimIkConstraint`, `TwoBoneIkConstraint` — параметры процедурной пост-коррекции позы (Aim IK и Two-Bone IK).
 - `ExternalJointPose` — описание внешнего (физического/рэгдолл) положения и ориентации кости в пространстве модели (`jointIndex`, `position`, `rotation`).
@@ -90,6 +91,7 @@
 - `GCK_ENGINE_API Mat4 GetJointModelMatrix(std::int32_t jointIndex) const noexcept` — возвращает model-space матрицу кости.
 - `GCK_ENGINE_API Mat4 GetJointWorldMatrix(std::int32_t jointIndex, const Transform3D& rootTransform) const noexcept` — возвращает мировую матрицу кости относительно `rootTransform`.
 - `GCK_ENGINE_API Transform3D GetJointWorldTransform(std::int32_t jointIndex, const Transform3D& rootTransform) const noexcept` — извлекает декомпозированный `Transform3D` кости в мировых координатах.
+- `#ifndef NDEBUG` `GCK_ENGINE_API void CollectDebugSkeleton(const Transform3D& rootTransform, std::vector<DebugBoneSegment>& outBones) const` — собирает мировые отрезки костей и корневые маркеры для режима отладки `DebugViewMode::Skeleton`.
 
 ### Свободные функции
 
@@ -644,6 +646,7 @@
 - `GCK_ENGINE_API bool TryGetInterpolatedTransform(BodyId id, Vec3& outPosition, Quat& outRotation) const noexcept` — читает интерполированную мировую позу тела по `BodyId` без `Object3D` (используется `PhysicsSyncSystem`).
 - `GCK_ENGINE_API void SyncToObjects(std::span<Object3D> objects) const noexcept` — записывает интерполированные позы твёрдых тел в `Object3D::transform`.
 - `GCK_ENGINE_API std::uint32_t BodyCount() const noexcept` / `GCK_ENGINE_API std::uint32_t ActiveBodyCount() const noexcept` — общее число тел и число активных тел.
+- `#ifndef NDEBUG`: `DebugColliderShape` (`Box`/`Sphere`/`Capsule`/`WireSegment`), `GCK_ENGINE_API void CollectDebugColliders(std::vector<DebugColliderShape>& outShapes, Vec3 cameraPos, float maxDistance = 120.0f) const` (распаковывает Jolt-формы, составные коллайдеры, heightfield вокруг камеры и капсулы `PhysicsCharacter`) и `GCK_ENGINE_API static const Physics* ActiveDebugInstance() noexcept`.
 
 ---
 
@@ -698,7 +701,7 @@
 **Пространство имён:** `gck`  
 **Ключевые типы / макросы:**
 - `TextureCreateRequest3D` (`detail3d::TextureCreateRequest`), `MeshUploadRequest3D` (`detail3d::MeshUploadRequest`), `ViewmodelRenderSettings`, `TextureFilter3D` (`Linear = 0`, `Nearest = 1`), `RenderStats3D`.
-- `#ifndef NDEBUG` `DebugViewMode` (`Final`, `ShadowMask`, `Ssao`, `Normals`, `Depth`).
+- `#ifndef NDEBUG` `DebugViewMode` (`Final`, `ShadowMask`, `Ssao`, `Normals`, `Depth`, `Albedo`, `Roughness`, `LightingOnly`, `ShadowCascades`, `Overdraw`, `Lod`, `Collision`, `BoundingBoxes`, `Skeleton`, `ObjectId`).
 - `SceneRenderer3D` (константы: `ShadowMapSize`, `CascadeCount`, `ShadowMapCount`, `MsaaSamples`, `HdrFormat`, `BloomMipCount`, `MaxMaterialTextures`, `MaxLocalLights`, `MaxLocalShadowSlices`).
 
 ### Класс `SceneRenderer3D`
@@ -717,7 +720,7 @@
 - `void SetVertexSnapGrid(float gridX, float gridY) noexcept` / `float VertexSnapGridX() const noexcept` / `float VertexSnapGridY() const noexcept` — опциональная сетка квантования вершин в NDC (`0` = отключено).
 - `void SetTextureFilter(TextureFilter3D filter) noexcept` / `TextureFilter3D TextureFilter() const noexcept` — выбор фильтрации текстур материалов (`Linear` или `Nearest`).
 - `GCK_ENGINE_API void SetShadowQuality(ShadowQuality quality)` / `GetShadowQuality()` — смена разрешения каскадов CSM и Far Shadow Map.
-- `#ifndef NDEBUG`: `SetDebugWireframe(bool)`, `DebugWireframe()`, `SetDebugView(DebugViewMode)`, `DebugView()` — отладочный каркас и режимы визуализации буферов.
+- `#ifndef NDEBUG`: `SetDebugWireframe(bool)`, `DebugWireframe()`, `SetDebugView(DebugViewMode)`, `DebugView()`, `SetDebugPhysics(const Physics*)`, `DebugPhysics()` — отладочный каркас, 15 режимов визуализации (`albedo`, `roughness`, `lighting_only`, `shadow_cascades`, `overdraw`, `lod`, `collision`, `bounding_boxes`, `skeleton`, `object_id` и др.) и опциональная явная привязка мира физики для режима `Collision` (с фолбэком на `Physics::ActiveDebugInstance()`).
 - `GCK_ENGINE_API void RenderOffscreenPasses(...)` — выполняет compute-скиннинг, inline IBL-перепекание, CSM + Far Shadow Map, MSAA Depth Pre-pass, SSAO, Temporal Shadow Filtering, HDR PBR + Skybox + `IHdrRenderPass3D` (`DrawHdr`) + частицы, проход viewmodel (включая `DrawViewmodelHdr` и независимую отрисовку viewmodel-частиц с `fogMaxOpacity = 0`) и Resolve + Bloom + AA pre-passes (с обязательной записью LDR при активном `presentPass_`).
 - `GCK_ENGINE_API void Draw(nri::CommandBuffer& commands, nri::Format colorFormat)` — вызывает пользовательский `IPresentPass3D::DrawPresent` (если установлен) либо выводит итоговую композицию пост-обработки в swapchain.
 
@@ -734,7 +737,7 @@
 - Приватные методы `SceneRenderer3D`:
   - `Initialize()` — проверка аппаратной поддержки MSAA, создание pipeline layout, единого общего пула дескрипторов и подсистем (`ShadowSystem3D`, `ShadowMap3D`, `TemporalShadowPass`, `IblBaker`, `ResourceStore3D`, `PostProcess3D`, `ParticleRenderer3D`).
   - `SyncFrameDescriptorSet(std::uint32_t frameSlot)` — обновление дескрипторов кадра только при реальной смене ресурсов/буферов.
-  - `CreateShadowPipeline()`, `CreateMsaaPipelines()` — создание PSO (`shadow`, `depthPrepass`, `main`, `skybox`, `wireframe`).
+  - `CreateShadowPipeline()`, `CreateMsaaPipelines()` — создание PSO (`shadow`, `depthPrepass`, `main`, `skybox`, в Debug также `wireframe` и аддитивный `overdraw`). В Debug-режимах `BoundingBoxes`/`Collision`/`Skeleton` лениво создаётся `DebugDraw3D` для отрисовки оверлеев поверх сцены.
 
 ---
 

@@ -25,7 +25,11 @@
 #include <vector>
 
 namespace gck {
+class Physics;
+struct DebugBoneSegment;
+struct DebugColliderShape;
 namespace detail3d {
+class DebugDraw3D;
 class IblBaker;
 class LocalShadowMap3D;
 class ParticleRenderer3D;
@@ -70,6 +74,16 @@ enum class DebugViewMode : std::uint8_t {
     Ssao = 2,
     Normals = 3,
     Depth = 4,
+    Albedo = 5,
+    Roughness = 6,
+    LightingOnly = 7,
+    ShadowCascades = 8,
+    Overdraw = 9,
+    Lod = 10,
+    Collision = 11,
+    BoundingBoxes = 12,
+    Skeleton = 13,
+    ObjectId = 14,
 };
 #endif
 
@@ -172,6 +186,9 @@ public:
     bool DebugWireframe() const noexcept { return debugWireframe_; }
     void SetDebugView(DebugViewMode mode) noexcept { debugView_ = mode; }
     DebugViewMode DebugView() const noexcept { return debugView_; }
+    // Optional physics world binding for DebugViewMode::Collision (falls back to Physics::ActiveDebugInstance()).
+    void SetDebugPhysics(const Physics* physics) noexcept { debugPhysics_ = physics; }
+    const Physics* DebugPhysics() const noexcept { return debugPhysics_; }
 #endif
 
     // Executes all offscreen 3D rendering passes before the swap chain render pass:
@@ -256,8 +273,15 @@ private:
     NriPipeline skyboxPipeline_;
 #ifndef NDEBUG
     NriPipeline wireframePipeline_;
+    NriPipeline overdrawPipeline_;
+    std::unique_ptr<detail3d::DebugDraw3D> debugDraw_;
+    std::unique_ptr<detail3d::DebugDraw3D> viewmodelDebugDraw_;
+    const Physics* debugPhysics_ = nullptr;
     bool debugWireframe_ = false;
     DebugViewMode debugView_ = DebugViewMode::Final;
+    std::vector<DebugColliderShape> debugColliders_;
+    std::vector<DebugBoneSegment> debugBones_;
+    std::vector<const void*> seenDebugAnimators_;
 #endif
 
     // Persistently mapped frame buffers

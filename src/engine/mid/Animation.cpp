@@ -1316,6 +1316,9 @@ SkinnedPose Animator::BuildSkinnedPose(float boundsPadding) const noexcept {
         .jointCount = static_cast<std::uint32_t>(impl_->skinMatrices.size()),
         .boundingCenter = impl_->boundingCenter,
         .boundingRadius = impl_->boundingRadius + std::max(0.0f, boundsPadding),
+#ifndef NDEBUG
+        .debugAnimator = this,
+#endif
     };
 }
 
@@ -1339,6 +1342,40 @@ Transform3D Animator::GetJointWorldTransform(std::int32_t jointIndex,
     }
     return FromOzzTransform(t);
 }
+
+#ifndef NDEBUG
+void Animator::CollectDebugSkeleton(const Transform3D& rootTransform, std::vector<DebugBoneSegment>& outBones) const {
+    if (!impl_ || !impl_->skeleton) {
+        return;
+    }
+    const ozz::animation::Skeleton* ozzSkel = impl_->skeleton->Internal().skeleton.get();
+    if (!ozzSkel) {
+        return;
+    }
+    const int numJoints = ozzSkel->num_joints();
+    if (numJoints <= 0 || static_cast<std::size_t>(numJoints) > impl_->modelMatrices.size()) {
+        return;
+    }
+
+    const Mat4 rootWorld = rootTransform.WorldMatrix();
+    const auto parents = ozzSkel->joint_parents();
+    const auto extractWorldPos = [&](int jointIdx) noexcept -> Vec3 {
+        const Mat4 m = FromOzzFloat4x4(impl_->modelMatrices[static_cast<std::size_t>(jointIdx)]);
+        const Vec4 p = rootWorld * Vec4{m.cols[3].x, m.cols[3].y, m.cols[3].z, 1.0f};
+        return {p.x, p.y, p.z};
+    };
+
+    for (int j = 0; j < numJoints; ++j) {
+        const Vec3 childPos = extractWorldPos(j);
+        const int parent = parents[static_cast<std::size_t>(j)];
+        if (parent >= 0 && parent < numJoints) {
+            outBones.push_back({extractWorldPos(parent), childPos, false});
+        } else {
+            outBones.push_back({childPos, childPos, true});
+        }
+    }
+}
+#endif
 
 void UpdateAnimatorsParallel(JobSystem& jobs, std::span<Animator*> animators, float dt) {
     if (animators.empty()) {

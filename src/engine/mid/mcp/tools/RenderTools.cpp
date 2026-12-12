@@ -9,104 +9,311 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace gck::detail_mcp {
 namespace {
 
 using Json = nlohmann::json;
 
-McpToolResult HandleCaptureFrame(McpToolContext& ctx, const Json& args, std::stop_token stop) {
-    std::optional<CropRect> region;
-    std::uint32_t scale = 1u;
-    std::optional<std::string> debugViewName;
+struct ParsedViewSpec {
+    std::string canonicalName;
+    bool wireframe = false;
+    DebugViewMode mode = DebugViewMode::Final;
+};
 
-    for (const auto& [argKey, argVal] : args.items()) {
-        if (argKey == "region") {
-            if (!argVal.is_object() || argVal.size() != 4 || !argVal.contains("x") || !argVal.contains("y") ||
-                !argVal.contains("width") || !argVal.contains("height") ||
-                !argVal["x"].is_number_integer() || !argVal["y"].is_number_integer() ||
-                !argVal["width"].is_number_integer() || !argVal["height"].is_number_integer()) {
-                throw McpInvalidParamsError("Invalid 'region' for capture_frame");
-            }
-            const auto rx = argVal["x"].get<std::int64_t>();
-            const auto ry = argVal["y"].get<std::int64_t>();
-            const auto rw = argVal["width"].get<std::int64_t>();
-            const auto rh = argVal["height"].get<std::int64_t>();
-            constexpr auto kMaxU32 = static_cast<std::int64_t>(std::numeric_limits<std::uint32_t>::max());
-            if (rx < 0 || ry < 0 || rw < 1 || rh < 1 || rx > kMaxU32 || ry > kMaxU32 || rw > kMaxU32 || rh > kMaxU32) {
-                throw McpInvalidParamsError("capture_frame 'region' bounds out of range");
-            }
-            region = CropRect{
-                static_cast<std::uint32_t>(rx),
-                static_cast<std::uint32_t>(ry),
-                static_cast<std::uint32_t>(rw),
-                static_cast<std::uint32_t>(rh),
-            };
-        } else if (argKey == "scale") {
-            scale = static_cast<std::uint32_t>(ParseIntInRange(argVal, 1, 4,
-                "capture_frame 'scale' must be an integer", "capture_frame 'scale' must be in 1..4"));
-        } else if (argKey == "debug_view") {
-            debugViewName = ToLowerAscii(ParseString(argVal, "capture_frame 'debug_view' must be a string"));
-            if (*debugViewName != "final" && *debugViewName != "wireframe" &&
-                !ParseDebugView(*debugViewName).has_value()) {
-                throw McpInvalidParamsError("Unsupported 'debug_view' mode");
-            }
-        } else {
-            throw McpInvalidParamsError("Unexpected argument for capture_frame");
-        }
+CropRect ParseCropRect(const Json& argVal, const char* toolName) {
+    if (!argVal.is_object() || argVal.size() != 4 || !argVal.contains("x") || !argVal.contains("y") ||
+        !argVal.contains("width") || !argVal.contains("height") ||
+        !argVal["x"].is_number_integer() || !argVal["y"].is_number_integer() ||
+        !argVal["width"].is_number_integer() || !argVal["height"].is_number_integer()) {
+        throw McpInvalidParamsError(std::string("Invalid 'region' for ") + toolName);
     }
+    const auto rx = argVal["x"].get<std::int64_t>();
+    const auto ry = argVal["y"].get<std::int64_t>();
+    const auto rw = argVal["width"].get<std::int64_t>();
+    const auto rh = argVal["height"].get<std::int64_t>();
+    constexpr auto kMaxU32 = static_cast<std::int64_t>(std::numeric_limits<std::uint32_t>::max());
+    if (rx < 0 || ry < 0 || rw < 1 || rh < 1 || rx > kMaxU32 || ry > kMaxU32 || rw > kMaxU32 || rh > kMaxU32) {
+        throw McpInvalidParamsError(std::string(toolName) + " 'region' bounds out of range");
+    }
+    return {
+        static_cast<std::uint32_t>(rx),
+        static_cast<std::uint32_t>(ry),
+        static_cast<std::uint32_t>(rw),
+        static_cast<std::uint32_t>(rh),
+    };
+}
 
-    struct DebugOverrideGuard {
-        McpToolContext& ctx;
-        std::stop_token stop;
-        bool active = false;
-        bool prevWireframe = false;
-        DebugViewMode prevView = DebugViewMode::Final;
+ParsedViewSpec ParseViewSpec(const Json& val, const char* errMsg) {
+    const std::string lower = ToLowerAscii(ParseString(val, errMsg));
+    if (lower == "wireframe") {
+        return {.canonicalName = "wireframe", .wireframe = true, .mode = DebugViewMode::Final};
+    }
+    const auto parsed = ParseDebugView(lower);
+    if (!parsed) {
+        throw McpInvalidParamsError("Unsupported 'debug_view' mode: " + lower);
+    }
+    return {.canonicalName = DebugViewToStr(*parsed), .wireframe = false, .mode = *parsed};
+}
 
-        ~DebugOverrideGuard() {
-            if (!active) {
-                return;
-            }
-            try {
-                McpSettingsCommand restore{};
-                restore.wireframe = prevWireframe;
-                restore.debugView = prevView;
-                ctx.queue.RunOnMainThread(stop, [&restore](EngineContextView engine, IGame& game) {
-                    game.ApplyMcpSettings(engine, restore);
-                });
-            } catch (...) {
-            }
-        }
-    } guard{ctx, stop};
+struct DebugOverrideGuard {
+    McpToolContext& ctx;
+    std::stop_token stop;
+    bool active = false;
+    bool prevWireframe = false;
+    DebugViewMode prevView = DebugViewMode::Final;
 
-    if (debugViewName) {
-        ctx.queue.RunOnMainThread(stop, [&guard, &debugViewName](EngineContextView engine, IGame& game) {
+    void SaveCurrent() {
+        ctx.queue.RunOnMainThread(stop, [this](EngineContextView engine, IGame& game) {
             McpGameState current{};
-            if (!game.QueryMcpState(engine, current) && !guard.ctx.scene.ReadState(engine.window, current)) {
+            if (!game.QueryMcpState(engine, current) && !ctx.scene.ReadState(engine.window, current)) {
                 throw std::runtime_error("Cannot restore debug view without scene state");
             }
-            guard.prevWireframe = current.wireframe;
-            guard.prevView = current.debugView;
-            guard.active = true;
+            prevWireframe = current.wireframe;
+            prevView = current.debugView;
+            active = true;
+        });
+    }
+
+    void Apply(const ParsedViewSpec& spec) {
+        ctx.queue.RunOnMainThread(stop, [&spec](EngineContextView engine, IGame& game) {
             McpSettingsCommand overrideCmd{};
-            if (*debugViewName == "wireframe") {
-                overrideCmd.wireframe = true;
-                overrideCmd.debugView = DebugViewMode::Final;
-            } else {
-                overrideCmd.wireframe = false;
-                overrideCmd.debugView = ParseDebugView(*debugViewName);
-            }
+            overrideCmd.wireframe = spec.wireframe;
+            overrideCmd.debugView = spec.mode;
             game.ApplyMcpSettings(engine, overrideCmd);
         });
         ctx.queue.WaitRenderedFrames(stop, 2u);
     }
 
+    ~DebugOverrideGuard() {
+        if (!active) {
+            return;
+        }
+        try {
+            McpSettingsCommand restore{};
+            restore.wireframe = prevWireframe;
+            restore.debugView = prevView;
+            ctx.queue.RunOnMainThread(stop, [&restore](EngineContextView engine, IGame& game) {
+                game.ApplyMcpSettings(engine, restore);
+            });
+        } catch (...) {
+        }
+    }
+};
+
+void WriteBinaryFile(const std::filesystem::path& filePath, std::span<const std::uint8_t> bytes) {
+    std::ofstream out(filePath, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        throw std::runtime_error("Could not open output file: " + filePath.string());
+    }
+    out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    if (!out) {
+        throw std::runtime_error("Could not write output file: " + filePath.string());
+    }
+}
+
+McpToolResult HandleCaptureFrame(McpToolContext& ctx, const Json& args, std::stop_token stop) {
+    std::optional<CropRect> region;
+    std::uint32_t scale = 1u;
+    std::optional<ParsedViewSpec> debugViewSpec;
+
+    for (const auto& [argKey, argVal] : args.items()) {
+        if (argKey == "region") {
+            region = ParseCropRect(argVal, "capture_frame");
+        } else if (argKey == "scale") {
+            scale = static_cast<std::uint32_t>(ParseIntInRange(argVal, 1, 4,
+                "capture_frame 'scale' must be an integer", "capture_frame 'scale' must be in 1..4"));
+        } else if (argKey == "debug_view") {
+            debugViewSpec = ParseViewSpec(argVal, "capture_frame 'debug_view' must be a string");
+        } else {
+            throw McpInvalidParamsError("Unexpected argument for capture_frame");
+        }
+    }
+
+    DebugOverrideGuard guard{ctx, stop};
+    if (debugViewSpec) {
+        guard.SaveCurrent();
+        guard.Apply(*debugViewSpec);
+    }
+
     std::string image = ctx.capture.CapturePngBase64(stop, region, scale, ctx.video.IsRecording());
     return McpToolResult::ImagePngBase64(std::move(image));
+}
+
+McpToolResult HandleCaptureDebugSet(McpToolContext& ctx, const Json& args, std::stop_token stop) {
+    static const std::vector<std::string> kDefaultViews{
+        "final", "albedo", "normals", "roughness", "lighting_only", "depth",
+    };
+
+    std::vector<ParsedViewSpec> views;
+    std::optional<CropRect> region;
+    std::uint32_t scale = 1u;
+    std::string layout = "separate";
+    std::uint32_t columns = 0u;
+    std::string outputDir;
+    bool freezeSimulation = true;
+
+    for (const auto& [argKey, argVal] : args.items()) {
+        if (argKey == "views") {
+            if (!argVal.is_array() || argVal.empty() || argVal.size() > 16u) {
+                throw McpInvalidParamsError("capture_debug_set 'views' must be an array of 1..16 view names");
+            }
+            views.reserve(argVal.size());
+            for (const auto& item : argVal) {
+                views.push_back(ParseViewSpec(item, "capture_debug_set 'views' entries must be strings"));
+            }
+        } else if (argKey == "region") {
+            region = ParseCropRect(argVal, "capture_debug_set");
+        } else if (argKey == "scale") {
+            scale = static_cast<std::uint32_t>(ParseIntInRange(argVal, 1, 4,
+                "capture_debug_set 'scale' must be an integer", "capture_debug_set 'scale' must be in 1..4"));
+        } else if (argKey == "layout") {
+            layout = ToLowerAscii(ParseString(argVal, "capture_debug_set 'layout' must be a string"));
+            if (layout != "separate" && layout != "grid") {
+                throw McpInvalidParamsError("capture_debug_set 'layout' must be 'separate' or 'grid'");
+            }
+        } else if (argKey == "columns") {
+            columns = static_cast<std::uint32_t>(ParseIntInRange(argVal, 1, 8,
+                "capture_debug_set 'columns' must be an integer", "capture_debug_set 'columns' must be in 1..8"));
+        } else if (argKey == "output_dir") {
+            outputDir = ParseString(argVal, "capture_debug_set 'output_dir' must be a string");
+        } else if (argKey == "freeze_simulation") {
+            freezeSimulation = ParseBool(argVal, "capture_debug_set 'freeze_simulation' must be a boolean");
+        } else {
+            throw McpInvalidParamsError("Unexpected argument for capture_debug_set");
+        }
+    }
+
+    if (views.empty()) {
+        views.reserve(kDefaultViews.size());
+        for (const std::string& v : kDefaultViews) {
+            views.push_back(ParseViewSpec(Json(v), "Invalid default debug view"));
+        }
+    }
+
+    std::filesystem::path saveRoot;
+    if (!outputDir.empty()) {
+        saveRoot = std::filesystem::path(outputDir);
+        std::filesystem::create_directories(saveRoot);
+    }
+
+    struct FreezeGuard {
+        McpSimulationControl& sim;
+        bool active = false;
+        DeterministicScopeState saved{};
+
+        ~FreezeGuard() {
+            if (active) {
+                sim.LeaveDeterministicScope(saved);
+            }
+        }
+    } freezeGuard{ctx.sim};
+
+    if (freezeSimulation) {
+        freezeGuard.saved = ctx.sim.EnterDeterministicScope(std::nullopt);
+        freezeGuard.active = true;
+    }
+
+    DebugOverrideGuard overrideGuard{ctx, stop};
+    overrideGuard.SaveCurrent();
+
+    const bool recording = ctx.video.IsRecording();
+    Json viewNames = Json::array();
+    Json savedFiles = Json::array();
+    Json imageBlocks = Json::array();
+    std::uint32_t outW = 0u;
+    std::uint32_t outH = 0u;
+
+    if (layout == "separate") {
+        for (std::size_t i = 0; i < views.size(); ++i) {
+            if (stop.stop_requested()) {
+                throw std::runtime_error("MCP server stopped during capture_debug_set");
+            }
+            const ParsedViewSpec& spec = views[i];
+            overrideGuard.Apply(spec);
+            const auto pngBytes = ctx.capture.CapturePngBytes(stop, region, scale, recording, &outW, &outH);
+            viewNames.push_back(spec.canonicalName);
+
+            if (!saveRoot.empty()) {
+                const std::filesystem::path dst = saveRoot / (std::to_string(i) + "_" + spec.canonicalName + ".png");
+                WriteBinaryFile(dst, pngBytes);
+                savedFiles.push_back(dst.string());
+            }
+            imageBlocks.push_back({
+                {"type", "image"},
+                {"mimeType", "image/png"},
+                {"data", McpFrameCapture::Base64Encode(pngBytes)},
+            });
+        }
+    } else {
+        std::vector<RawRgbaImage> tiles;
+        std::vector<std::string> labels;
+        tiles.reserve(views.size());
+        labels.reserve(views.size());
+        for (const ParsedViewSpec& spec : views) {
+            if (stop.stop_requested()) {
+                throw std::runtime_error("MCP server stopped during capture_debug_set");
+            }
+            overrideGuard.Apply(spec);
+            tiles.push_back(ctx.capture.CaptureRawRgba(stop, region, scale, recording));
+            labels.push_back(spec.canonicalName);
+            viewNames.push_back(spec.canonicalName);
+        }
+        const RawRgbaImage sheet = McpFrameCapture::ComposeContactSheet(tiles, labels, columns);
+        outW = sheet.width;
+        outH = sheet.height;
+        const FramePixels sheetPixels{
+            .rgba = sheet.rgba.data(),
+            .width = sheet.width,
+            .height = sheet.height,
+            .rowPitch = sheet.width * 4u,
+        };
+        const auto pngBytes = McpFrameCapture::EncodePngBytes(sheetPixels, 1u);
+        if (!saveRoot.empty()) {
+            const std::filesystem::path dst = saveRoot / "debug_grid.png";
+            WriteBinaryFile(dst, pngBytes);
+            savedFiles.push_back(dst.string());
+        }
+        imageBlocks.push_back({
+            {"type", "image"},
+            {"mimeType", "image/png"},
+            {"data", McpFrameCapture::Base64Encode(pngBytes)},
+        });
+    }
+
+    const McpSimulationSnapshot snap = ctx.sim.Snapshot();
+    Json summary = {
+        {"layout", layout},
+        {"views", std::move(viewNames)},
+        {"frozen", freezeSimulation},
+        {"simFrame", snap.simFrame},
+        {"simTimeSeconds", snap.simTimeSeconds},
+        {"width", outW},
+        {"height", outH},
+        {"imageCount", imageBlocks.size()},
+    };
+    if (!savedFiles.empty()) {
+        summary["savedFiles"] = std::move(savedFiles);
+    }
+
+    McpToolResult out{};
+    Json content = Json::array();
+    content.push_back({{"type", "text"}, {"text", summary.dump()}});
+    for (auto& img : imageBlocks) {
+        content.push_back(std::move(img));
+    }
+    out.payload = {
+        {"content", std::move(content)},
+        {"structuredContent", std::move(summary)},
+    };
+    return out;
 }
 
 McpToolResult HandleSetSettings(McpToolContext& ctx, const Json& args, std::stop_token stop) {
@@ -268,6 +475,20 @@ McpToolResult HandleRecordVideo(McpToolContext& ctx, const Json& args) {
 } // namespace
 
 void RegisterRenderTools(McpToolRegistry& registry, McpToolContext& ctx) {
+    const Json regionSchema = {
+        {"type", "object"},
+        {"properties", {
+            {"x", {{"type", "integer"}, {"minimum", 0}}},
+            {"y", {{"type", "integer"}, {"minimum", 0}}},
+            {"width", {{"type", "integer"}, {"minimum", 1}}},
+            {"height", {{"type", "integer"}, {"minimum", 1}}},
+        }},
+        {"required", Json::array({"x", "y", "width", "height"})},
+        {"additionalProperties", false},
+    };
+    const Json allDebugViewsWithWireframe = DebugViewNamesJson(true);
+    const Json allDebugViews = DebugViewNamesJson(false);
+
     registry.RegisterWorkerTool(
         McpToolSpec{
             .name = "capture_frame",
@@ -275,22 +496,9 @@ void RegisterRenderTools(McpToolRegistry& registry, McpToolContext& ctx) {
             .inputSchema = {
                 {"type", "object"},
                 {"properties", {
-                    {"region", {
-                        {"type", "object"},
-                        {"properties", {
-                            {"x", {{"type", "integer"}, {"minimum", 0}}},
-                            {"y", {{"type", "integer"}, {"minimum", 0}}},
-                            {"width", {{"type", "integer"}, {"minimum", 1}}},
-                            {"height", {{"type", "integer"}, {"minimum", 1}}},
-                        }},
-                        {"required", Json::array({"x", "y", "width", "height"})},
-                        {"additionalProperties", false},
-                    }},
+                    {"region", regionSchema},
                     {"scale", {{"type", "integer"}, {"minimum", 1}, {"maximum", 4}, {"default", 1}}},
-                    {"debug_view", {
-                        {"type", "string"},
-                        {"enum", Json::array({"final", "wireframe", "shadow_mask", "ssao", "normals", "depth"})},
-                    }},
+                    {"debug_view", {{"type", "string"}, {"enum", allDebugViewsWithWireframe}}},
                 }},
                 {"additionalProperties", false},
             },
@@ -298,6 +506,35 @@ void RegisterRenderTools(McpToolRegistry& registry, McpToolContext& ctx) {
         },
         [&ctx](const Json& args, std::stop_token stop) {
             return HandleCaptureFrame(ctx, args, stop);
+        });
+
+    registry.RegisterWorkerTool(
+        McpToolSpec{
+            .name = "capture_debug_set",
+            .description = "Capture multiple graphics debug views of the exact same frozen simulation frame (separate PNGs or labeled grid contact sheet, optional disk save)",
+            .inputSchema = {
+                {"type", "object"},
+                {"properties", {
+                    {"views", {
+                        {"type", "array"},
+                        {"items", {{"type", "string"}, {"enum", allDebugViewsWithWireframe}}},
+                        {"minItems", 1},
+                        {"maxItems", 16},
+                        {"default", Json::array({"final", "albedo", "normals", "roughness", "lighting_only", "depth"})},
+                    }},
+                    {"region", regionSchema},
+                    {"scale", {{"type", "integer"}, {"minimum", 1}, {"maximum", 4}, {"default", 1}}},
+                    {"layout", {{"type", "string"}, {"enum", Json::array({"separate", "grid"})}, {"default", "separate"}}},
+                    {"columns", {{"type", "integer"}, {"minimum", 1}, {"maximum", 8}}},
+                    {"output_dir", {{"type", "string"}, {"description", "Optional directory path to save captured PNG files"}}},
+                    {"freeze_simulation", {{"type", "boolean"}, {"default", true}}},
+                }},
+                {"additionalProperties", false},
+            },
+            .readOnly = true,
+        },
+        [&ctx](const Json& args, std::stop_token stop) {
+            return HandleCaptureDebugSet(ctx, args, stop);
         });
 
     registry.RegisterWorkerTool(
@@ -316,7 +553,7 @@ void RegisterRenderTools(McpToolRegistry& registry, McpToolContext& ctx) {
                     {"ssao", {{"type", "boolean"}}},
                     {"bloom", {{"type", "boolean"}}},
                     {"wireframe", {{"type", "boolean"}}},
-                    {"debugView", {{"type", "string"}, {"enum", Json::array({"final", "shadow_mask", "ssao", "normals", "depth"})}}},
+                    {"debugView", {{"type", "string"}, {"enum", allDebugViews}}},
                     {"showPerfWindow", {{"type", "boolean"}}},
                     {"cursorLocked", {{"type", "boolean"}}},
                     {"saveToDisk", {{"type", "boolean"}, {"default", false}}},

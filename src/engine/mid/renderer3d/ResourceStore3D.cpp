@@ -59,6 +59,8 @@ struct PreparedMeshBatchItem {
     bool hasSkinning = false;
     Vec3 center{0.0f, 0.0f, 0.0f};
     float boundingRadius = 1.0f;
+    Vec3 boundsMin{-0.5f, -0.5f, -0.5f};
+    Vec3 boundsMax{0.5f, 0.5f, 0.5f};
 };
 
 } // namespace
@@ -334,6 +336,8 @@ std::vector<MeshHandle> ResourceStore3D::RegisterMeshesWithLods(std::span<const 
             maxPos.y = std::max(maxPos.y, v.position.y);
             maxPos.z = std::max(maxPos.z, v.position.z);
         }
+        item.boundsMin = minPos;
+        item.boundsMax = maxPos;
         item.center = (minPos + maxPos) * 0.5f;
         float maxRadiusSq = 0.0f;
         for (const Vertex3D& v : data.vertices) {
@@ -461,6 +465,8 @@ std::vector<MeshHandle> ResourceStore3D::RegisterMeshesWithLods(std::span<const 
                 item.hasSkinning,
                 item.center,
                 item.boundingRadius,
+                item.boundsMin,
+                item.boundsMax,
             };
             slot.occupied = true;
             handles.push_back(MeshHandle{slotIndex, slot.generation});

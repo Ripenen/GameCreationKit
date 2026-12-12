@@ -109,9 +109,17 @@ struct PhysicsCharacter::Impl final {
         updateSettings.mWalkStairsStepUp = JPH::Vec3(0.0f, std::max(desc.maxStepHeight, 0.0f), 0.0f);
         updateSettings.mWalkStairsMinStepForward = 0.02f;
         updateSettings.mWalkStairsStepForwardTest = 0.18f;
+#ifndef NDEBUG
+        physics.debugCharacters.push_back(character.GetPtr());
+#endif
     }
 
     ~Impl() {
+#ifndef NDEBUG
+        if (character) {
+            std::erase(physics.debugCharacters, character.GetPtr());
+        }
+#endif
         if (character) {
             character->SetListener(nullptr);
         }

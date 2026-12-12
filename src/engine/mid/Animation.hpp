@@ -13,16 +13,28 @@
 
 namespace gck {
 
+class Animator;
 class JobSystem;
 
-// Compact extension attached to Object3D (32 bytes, fits in ExtensionSet inline SBO)
+// Compact extension attached to Object3D (32 bytes in Release, 40 bytes in Debug; fits in ExtensionSet inline SBO)
 // to bind an Animator's frame skinning matrix palette for GPU compute skinning.
 struct SkinnedPose {
     const Mat4* skinMatrices = nullptr;
     std::uint32_t jointCount = 0;
     Vec3 boundingCenter{0.0f, 0.0f, 0.0f};
     float boundingRadius = 0.0f;
+#ifndef NDEBUG
+    const Animator* debugAnimator = nullptr;
+#endif
 };
+
+#ifndef NDEBUG
+struct DebugBoneSegment {
+    Vec3 parentPos{0.0f, 0.0f, 0.0f};
+    Vec3 childPos{0.0f, 0.0f, 0.0f};
+    bool isRoot = false;
+};
+#endif
 
 struct AnimationEvent {
     float timeSeconds = 0.0f;
@@ -212,6 +224,10 @@ public:
         const Transform3D& rootTransform) const noexcept;
     GCK_ENGINE_API Transform3D GetJointWorldTransform(std::int32_t jointIndex,
         const Transform3D& rootTransform) const noexcept;
+#ifndef NDEBUG
+    GCK_ENGINE_API void CollectDebugSkeleton(const Transform3D& rootTransform,
+        std::vector<DebugBoneSegment>& outBones) const;
+#endif
 
 private:
     struct Impl;

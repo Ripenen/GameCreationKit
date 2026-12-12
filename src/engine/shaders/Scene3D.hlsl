@@ -85,13 +85,28 @@ VertexOutput VertexMain(VertexInput input) {
 float4 PixelMain(VertexOutput input) : SV_Target0 {
     ObjectData obj = objects[input.objectIdx];
     if (obj.baseColorAndLit.a < 0.5) {
+#if defined(GCK_DEBUG_VIEW) && GCK_DEBUG_VIEW
+        uint unlitDebugMode = (uint)round(cloudColorAndPad.w);
+        if (unlitDebugMode > 0u && unlitDebugMode != 7u) {
+            SurfaceData sUnlit = EvaluateSurface(input, obj);
+            return float4(EvaluateDebugView(unlitDebugMode, sUnlit, input.worldPos, obj), 1.0);
+        }
+#endif
         return EvaluateUnlit(input, obj);
     }
 
     SurfaceData s = EvaluateSurface(input, obj);
 #if defined(GCK_DEBUG_VIEW) && GCK_DEBUG_VIEW
-    if (cloudColorAndPad.w > 0.5) {
-        return float4(EvaluateDebugView(s), 1.0);
+    uint debugMode = (uint)round(cloudColorAndPad.w);
+    if (debugMode > 0u && debugMode != 7u) {
+        return float4(EvaluateDebugView(debugMode, s, input.worldPos, obj), 1.0);
+    }
+    if (debugMode == 7u) {
+        // Lighting-only clay view: full direct + local lights + shadows + IBL on neutral diffuse surface.
+        s.albedo = float3(0.5, 0.5, 0.5);
+        s.metallic = 0.0;
+        s.F0 = float3(0.04, 0.04, 0.04);
+        s.emissive = 0.0;
     }
 #endif
 
@@ -172,4 +187,9 @@ float4 WireframeVertexMain(VertexInput input) : SV_Position {
 
 float4 WireframePixelMain() : SV_Target0 {
     return float4(1.4, 0.72, 0.18, 1.0);
+}
+
+float4 OverdrawPixelMain() : SV_Target0 {
+    // Additive heat unit per rendered fragment (1x dark red -> 4x orange -> 10x+ bright yellow-white).
+    return float4(0.14, 0.045, 0.015, 1.0);
 }

@@ -185,6 +185,174 @@ BodyId AddShapeBody(JPH::PhysicsSystem& system, const Transform3D& transform, co
     return BodyId{joltId.GetIndexAndSequenceNumber()};
 }
 
+#ifndef NDEBUG
+std::mutex gDebugPhysicsMutex;
+std::vector<const Physics*> gDebugPhysicsInstances;
+
+ColliderLayer FromJoltObjectLayer(JPH::ObjectLayer layer) noexcept {
+    if (layer == ObjectLayers::Sensor) return ColliderLayer::Sensor;
+    if (layer == ObjectLayers::CharacterOnly) return ColliderLayer::CharacterOnly;
+    if (layer == ObjectLayers::Ragdoll) return ColliderLayer::Ragdoll;
+    return ColliderLayer::Default;
+}
+
+void EmitJoltShapeDebug(const JPH::Shape* shape, Vec3 worldPos, Quat worldRot, Vec3 scale,
+    MotionType motionType, ColliderLayer layer, bool isActive, bool isCharacter,
+    Vec3 cameraPos, std::vector<DebugColliderShape>& outShapes) {
+    if (!shape) {
+        return;
+    }
+    const Quat q = QuatNormalize(worldRot);
+    const JPH::EShapeSubType sub = shape->GetSubType();
+    if (sub == JPH::EShapeSubType::Box) {
+        const auto* box = static_cast<const JPH::BoxShape*>(shape);
+        const Vec3 he = FromJolt(box->GetHalfExtent());
+        outShapes.push_back({
+            .type = DebugColliderShape::Type::Box,
+            .position = worldPos,
+            .rotation = q,
+            .params = {he.x * std::abs(scale.x), he.y * std::abs(scale.y), he.z * std::abs(scale.z)},
+            .motionType = motionType,
+            .layer = layer,
+            .isActive = isActive,
+            .isCharacter = isCharacter,
+        });
+    } else if (sub == JPH::EShapeSubType::Sphere) {
+        const auto* sph = static_cast<const JPH::SphereShape*>(shape);
+        const float maxScale = std::max({std::abs(scale.x), std::abs(scale.y), std::abs(scale.z)});
+        outShapes.push_back({
+            .type = DebugColliderShape::Type::Sphere,
+            .position = worldPos,
+            .rotation = q,
+            .params = {sph->GetRadius() * maxScale, 0.0f, 0.0f},
+            .motionType = motionType,
+            .layer = layer,
+            .isActive = isActive,
+            .isCharacter = isCharacter,
+        });
+    } else if (sub == JPH::EShapeSubType::Capsule) {
+        const auto* cap = static_cast<const JPH::CapsuleShape*>(shape);
+        const float radialScale = std::max(std::abs(scale.x), std::abs(scale.z));
+        outShapes.push_back({
+            .type = DebugColliderShape::Type::Capsule,
+            .position = worldPos,
+            .rotation = q,
+            .params = {cap->GetRadius() * radialScale, cap->GetHalfHeightOfCylinder() * std::abs(scale.y), 0.0f},
+            .motionType = motionType,
+            .layer = layer,
+            .isActive = isActive,
+            .isCharacter = isCharacter,
+        });
+    } else if (sub == JPH::EShapeSubType::RotatedTranslated) {
+        const auto* rt = static_cast<const JPH::RotatedTranslatedShape*>(shape);
+        const Vec3 localPos = FromJolt(rt->GetPosition());
+        const Vec3 scaledPos{localPos.x * scale.x, localPos.y * scale.y, localPos.z * scale.z};
+        const Vec3 childPos = worldPos + QuatRotate(q, scaledPos);
+        const Quat childRot = QuatNormalize(q * FromJolt(rt->GetRotation()));
+        EmitJoltShapeDebug(rt->GetInnerShape(), childPos, childRot, scale,
+            motionType, layer, isActive, isCharacter, cameraPos, outShapes);
+    } else if (sub == JPH::EShapeSubType::OffsetCenterOfMass) {
+        const auto* com = static_cast<const JPH::OffsetCenterOfMassShape*>(shape);
+        EmitJoltShapeDebug(com->GetInnerShape(), worldPos, q, scale,
+            motionType, layer, isActive, isCharacter, cameraPos, outShapes);
+    } else if (sub == JPH::EShapeSubType::Scaled) {
+        const auto* sc = static_cast<const JPH::ScaledShape*>(shape);
+        const Vec3 s = FromJolt(sc->GetScale());
+        EmitJoltShapeDebug(sc->GetInnerShape(), worldPos, q, {scale.x * s.x, scale.y * s.y, scale.z * s.z},
+            motionType, layer, isActive, isCharacter, cameraPos, outShapes);
+    } else if (sub == JPH::EShapeSubType::StaticCompound || sub == JPH::EShapeSubType::MutableCompound) {
+        const auto* comp = static_cast<const JPH::CompoundShape*>(shape);
+        for (const auto& subShape : comp->GetSubShapes()) {
+            if (!subShape.mShape) continue;
+            const JPH::Quat subRotJ = subShape.GetRotation();
+            const JPH::Vec3 subOriginJ = subShape.GetPositionCOM() - subRotJ * subShape.mShape->GetCenterOfMass();
+            const Vec3 subOrigin = FromJolt(subOriginJ);
+            const Vec3 scaledOrigin{subOrigin.x * scale.x, subOrigin.y * scale.y, subOrigin.z * scale.z};
+            const Vec3 childPos = worldPos + QuatRotate(q, scaledOrigin);
+            const Quat childRot = QuatNormalize(q * FromJolt(subRotJ));
+            EmitJoltShapeDebug(subShape.mShape.GetPtr(), childPos, childRot, scale,
+                motionType, layer, isActive, isCharacter, cameraPos, outShapes);
+        }
+    } else if (sub == JPH::EShapeSubType::HeightField) {
+        const auto* hf = static_cast<const JPH::HeightFieldShape*>(shape);
+        const JPH::uint count = hf->GetSampleCount();
+        if (count < 2u) {
+            return;
+        }
+        const JPH::Mat44 xform = JPH::Mat44::sRotationTranslation(ToJolt(q), ToJolt(worldPos));
+        const JPH::Vec3 p00 = xform * hf->GetPosition(0u, 0u);
+        const JPH::Vec3 p11 = xform * hf->GetPosition(count - 1u, count - 1u);
+        const float spanX = std::max(std::abs(p11.GetX() - p00.GetX()), 1.0f);
+        const float spanZ = std::max(std::abs(p11.GetZ() - p00.GetZ()), 1.0f);
+        const float cellX = spanX / static_cast<float>(count - 1u);
+        const float cellZ = spanZ / static_cast<float>(count - 1u);
+        constexpr float kRadius = 28.0f;
+        const JPH::uint stride = std::max<JPH::uint>(1u, static_cast<JPH::uint>(std::ceil(2.0f / std::max(cellX, 0.1f))));
+
+        const int centerIx = static_cast<int>((cameraPos.x - p00.GetX()) / std::max(cellX, 1e-4f));
+        const int centerIz = static_cast<int>((cameraPos.z - p00.GetZ()) / std::max(cellZ, 1e-4f));
+        const int radIx = static_cast<int>(kRadius / std::max(cellX, 1e-4f)) + static_cast<int>(stride);
+        const int radIz = static_cast<int>(kRadius / std::max(cellZ, 1e-4f)) + static_cast<int>(stride);
+        const int minX = std::max(0, centerIx - radIx);
+        const int maxX = std::min(static_cast<int>(count - 1u), centerIx + radIx);
+        const int minZ = std::max(0, centerIz - radIz);
+        const int maxZ = std::min(static_cast<int>(count - 1u), centerIz + radIz);
+
+        for (int z = minZ; z <= maxZ; z += static_cast<int>(stride)) {
+            for (int x = minX; x <= maxX; x += static_cast<int>(stride)) {
+                const auto ux = static_cast<JPH::uint>(x);
+                const auto uz = static_cast<JPH::uint>(z);
+                if (hf->IsNoCollision(ux, uz)) continue;
+                const Vec3 a = FromJolt(xform * hf->GetPosition(ux, uz));
+                if (x + static_cast<int>(stride) <= maxX) {
+                    const auto nx = static_cast<JPH::uint>(x + static_cast<int>(stride));
+                    if (!hf->IsNoCollision(nx, uz)) {
+                        outShapes.push_back({
+                            .type = DebugColliderShape::Type::WireSegment,
+                            .position = a,
+                            .params = FromJolt(xform * hf->GetPosition(nx, uz)),
+                            .motionType = motionType,
+                            .layer = layer,
+                            .isActive = isActive,
+                            .isCharacter = false,
+                        });
+                    }
+                }
+                if (z + static_cast<int>(stride) <= maxZ) {
+                    const auto nz = static_cast<JPH::uint>(z + static_cast<int>(stride));
+                    if (!hf->IsNoCollision(ux, nz)) {
+                        outShapes.push_back({
+                            .type = DebugColliderShape::Type::WireSegment,
+                            .position = a,
+                            .params = FromJolt(xform * hf->GetPosition(ux, nz)),
+                            .motionType = motionType,
+                            .layer = layer,
+                            .isActive = isActive,
+                            .isCharacter = false,
+                        });
+                    }
+                }
+            }
+        }
+    } else {
+        const JPH::AABox bounds = shape->GetWorldSpaceBounds(
+            JPH::RMat44::sRotationTranslation(ToJolt(q), ToJolt(worldPos)), ToJolt(scale));
+        const Vec3 bMin = FromJolt(bounds.mMin);
+        const Vec3 bMax = FromJolt(bounds.mMax);
+        outShapes.push_back({
+            .type = DebugColliderShape::Type::Box,
+            .position = (bMin + bMax) * 0.5f,
+            .rotation = QuatIdentity(),
+            .params = (bMax - bMin) * 0.5f,
+            .motionType = motionType,
+            .layer = layer,
+            .isActive = isActive,
+            .isCharacter = isCharacter,
+        });
+    }
+}
+#endif
+
 } // namespace
 
 Physics::Impl::Impl(const PhysicsSettings& settings)
@@ -341,9 +509,23 @@ void Physics::Impl::PhysicsContactListener::OnContactAdded(const JPH::Body& inBo
     }
 }
 
-Physics::Physics(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+Physics::Physics(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {
+#ifndef NDEBUG
+    {
+        const std::lock_guard<std::mutex> lock(gDebugPhysicsMutex);
+        gDebugPhysicsInstances.push_back(this);
+    }
+#endif
+}
 
-Physics::~Physics() = default;
+Physics::~Physics() {
+#ifndef NDEBUG
+    {
+        const std::lock_guard<std::mutex> lock(gDebugPhysicsMutex);
+        std::erase(gDebugPhysicsInstances, this);
+    }
+#endif
+}
 
 std::unique_ptr<Physics> Physics::Create(const PhysicsSettings& settings) {
     return std::unique_ptr<Physics>(new Physics(std::make_unique<Impl>(settings)));
@@ -745,5 +927,60 @@ std::uint32_t Physics::BodyCount() const noexcept {
 std::uint32_t Physics::ActiveBodyCount() const noexcept {
     return static_cast<std::uint32_t>(impl_->physicsSystem.GetNumActiveBodies(JPH::EBodyType::RigidBody));
 }
+
+#ifndef NDEBUG
+const Physics* Physics::ActiveDebugInstance() noexcept {
+    const std::lock_guard<std::mutex> lock(gDebugPhysicsMutex);
+    return gDebugPhysicsInstances.empty() ? nullptr : gDebugPhysicsInstances.back();
+}
+
+void Physics::CollectDebugColliders(std::vector<DebugColliderShape>& outShapes, Vec3 cameraPos,
+    float maxDistance) const {
+    outShapes.clear();
+    const float maxDistSq = maxDistance * maxDistance;
+
+    impl_->debugBodyIdsScratch.clear();
+    impl_->physicsSystem.GetBodies(impl_->debugBodyIdsScratch);
+    const JPH::BodyLockInterface& lockInterface = impl_->physicsSystem.GetBodyLockInterface();
+
+    for (const JPH::BodyID bodyId : impl_->debugBodyIdsScratch) {
+        const JPH::BodyLockRead lock(lockInterface, bodyId);
+        if (!lock.Succeeded()) {
+            continue;
+        }
+        const JPH::Body& body = lock.GetBody();
+        const JPH::Shape* shape = body.GetShape();
+        if (!shape) {
+            continue;
+        }
+        const Vec3 pos = FromJolt(body.GetPosition());
+        const bool isHeightField = (shape->GetSubType() == JPH::EShapeSubType::HeightField);
+        if (!isHeightField) {
+            const JPH::AABox bounds = body.GetWorldSpaceBounds();
+            const Vec3 center = FromJolt(bounds.GetCenter());
+            const Vec3 ext = FromJolt(bounds.GetExtent());
+            const float radius = Length(ext);
+            const float dist = Length(center - cameraPos) - radius;
+            if (dist > maxDistance && LengthSq(pos - cameraPos) > maxDistSq) {
+                continue;
+            }
+        }
+        EmitJoltShapeDebug(shape, pos, FromJolt(body.GetRotation()), {1.0f, 1.0f, 1.0f},
+            FromJoltMotionType(body.GetMotionType()), FromJoltObjectLayer(body.GetObjectLayer()),
+            body.IsActive(), false, cameraPos, outShapes);
+    }
+
+    for (const JPH::CharacterVirtual* ch : impl_->debugCharacters) {
+        if (!ch) continue;
+        const JPH::Shape* shape = ch->GetShape();
+        if (!shape) continue;
+        const Vec3 pos = FromJolt(ch->GetPosition());
+        if (LengthSq(pos - cameraPos) <= maxDistSq) {
+            EmitJoltShapeDebug(shape, pos, FromJolt(ch->GetRotation()), {1.0f, 1.0f, 1.0f},
+                MotionType::Kinematic, ColliderLayer::CharacterOnly, true, true, cameraPos, outShapes);
+        }
+    }
+}
+#endif
 
 } // namespace gck

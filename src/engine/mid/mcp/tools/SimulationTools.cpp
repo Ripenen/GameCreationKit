@@ -570,22 +570,31 @@ McpToolResult HandleRunSequence(McpToolContext& ctx, const Json& args, std::stop
                 ++completedSteps;
                 if (res.payload.contains("structuredContent")) {
                     report["result"] = res.payload["structuredContent"];
-                } else if (res.payload.contains("content") && res.payload["content"].is_array()) {
+                }
+                if (res.payload.contains("content") && res.payload["content"].is_array()) {
                     Json textParts = Json::array();
+                    Json imageIndices = Json::array();
                     for (const auto& block : res.payload["content"]) {
                         if (!block.is_object()) continue;
                         const std::string type = block.value("type", std::string{});
                         if (type == "image") {
-                            report["imageIndex"] = attachedImages.size();
+                            imageIndices.push_back(attachedImages.size());
                             attachedImages.push_back(block);
-                        } else if (type == "text") {
+                        } else if (type == "text" && !res.payload.contains("structuredContent")) {
                             textParts.push_back(block.value("text", std::string{}));
                         }
                     }
-                    if (textParts.size() == 1u) {
-                        report["result"] = std::move(textParts[0]);
-                    } else if (!textParts.empty()) {
-                        report["result"] = std::move(textParts);
+                    if (imageIndices.size() == 1u) {
+                        report["imageIndex"] = imageIndices[0];
+                    } else if (imageIndices.size() > 1u) {
+                        report["imageIndices"] = std::move(imageIndices);
+                    }
+                    if (!res.payload.contains("structuredContent")) {
+                        if (textParts.size() == 1u) {
+                            report["result"] = std::move(textParts[0]);
+                        } else if (!textParts.empty()) {
+                            report["result"] = std::move(textParts);
+                        }
                     }
                 }
             }

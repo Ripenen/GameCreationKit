@@ -24,7 +24,7 @@ cbuffer SceneConstants : register(b0, space0) {
     float4 cascadeTexelSizes;        // xyz = world-space texel size for cascades 0..2, w = nearestTextureFilter (0/1)
     float4 cascadeInvSizes;          // xyz = 1/size for cascades 0..2, w = cascade0ZSpan (world meters for PCSS)
     float4 farShadowParams;          // x = farTexelWorld, y = 1/farSize, z = farMaxDistance, w = farEnabled
-    float4 cloudColorAndPad;         // rgb = linear cloudColor, w = debugViewMode (0=Final, 1=Shadow, 2=SSAO, 3=Normals, 4=Depth)
+    float4 cloudColorAndPad;         // rgb = linear cloudColor, w = debugViewMode (0=Final, 1..14 debug views)
     float4 cloudShadowColorAndPad;   // rgb = linear cloudShadowColor, w = vertexSnapGridX (0 = disabled)
     float4 fogColorAndWeight;        // rgb = linear fogColor, w = fogColorWeight
     float4 fogRangeAndHeight;        // x = fogEnd, y = fogMaxOpacity, z = fogHeightBase, w = fogHeightFalloff
@@ -38,9 +38,9 @@ struct ObjectData {
     float4 pbrParams;          // x = metallic, y = roughness, z = ao, w = normalStrength
     float4 shadowParams;       // x = receiveShadow (1.0 or 0.0), y = depthBias, z = normalBias, w = strength
     float4 materialExtra;      // x = emissive, y = uvScale, z = slopeNormalStrength, w = reserved
-    uint4 textureIndices;      // x = albedoIdx, y = normalIdx, z = ormIdx, w = reserved
+    uint4 textureIndices;      // x = albedoIdx, y = normalIdx, z = ormIdx, w = debugLodPacked (lodIdx | (lodCount << 8))
     float4 slopeBlendParams;   // x = enabled (0/1), y = slopeUvScale, z = slopeStartCos, w = slopeEndCos
-    uint4 slopeTextureIndices; // x = slopeAlbedoIdx, y = slopeNormalIdx, zw = reserved
+    uint4 slopeTextureIndices; // x = slopeAlbedoIdx, y = slopeNormalIdx, z = debugObjectId, w = reserved
 };
 
 struct GpuLocalLight {
@@ -512,8 +512,30 @@ SurfaceData EvaluateSurface(VertexOutput input, ObjectData obj) {
 }
 
 #if defined(GCK_DEBUG_VIEW) && GCK_DEBUG_VIEW
-float3 EvaluateDebugView(SurfaceData s) {
-    uint mode = (uint)round(cloudColorAndPad.w);
+float3 DebugHsvToRgb(float h, float s, float v) {
+    float3 p = abs(frac(h.xxx + float3(0.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0);
+    return v * lerp(float3(1.0, 1.0, 1.0), saturate(p - 1.0), s);
+}
+
+float3 DebugHashObjectColor(uint id) {
+    uint h = id * 0x9E3779B1u + 0x85EBCA77u;
+    h ^= h >> 16u;
+    h *= 0x85EBCA6Bu;
+    h ^= h >> 13u;
+    h *= 0xC2B2AE35u;
+    h ^= h >> 16u;
+    float hue = frac((float)(h & 0xFFFFu) * (1.0 / 65536.0));
+    float sat = 0.68 + 0.27 * frac((float)((h >> 16u) & 0xFFu) * (1.0 / 256.0));
+    float val = 0.58 + 0.34 * frac((float)((h >> 24u) & 0xFFu) * (1.0 / 256.0));
+    return DebugHsvToRgb(hue, sat, val);
+}
+
+float3 EvaluateDebugView(uint mode, SurfaceData s, float3 worldPos, ObjectData obj) {
+    if (mode == 5u) {
+        // Albedo is already in linear space; return directly to preserve true material/texture color.
+        return max(s.albedo, 0.0);
+    }
+
     float3 vis = float3(1.0, 0.0, 1.0);
     if (mode == 1u) {
         vis = s.shadowVisibility.xxx;
@@ -523,6 +545,41 @@ float3 EvaluateDebugView(SurfaceData s) {
         vis = s.N * 0.5 + 0.5;
     } else if (mode == 4u) {
         vis = saturate(s.dist / 180.0).xxx;
+    } else if (mode == 6u) {
+        vis = s.roughness.xxx;
+    } else if (mode == 8u) {
+        float viewDepth = -mul(view, float4(worldPos, 1.0)).z;
+        float3 bandColor = float3(0.28, 0.28, 0.32);
+        if (cascadeSplits.z > 0.0) {
+            if (viewDepth < cascadeSplits.x) {
+                bandColor = float3(0.16, 0.88, 0.26); // Cascade 0: green
+            } else if (viewDepth < cascadeSplits.y) {
+                bandColor = float3(0.96, 0.86, 0.16); // Cascade 1: yellow
+            } else if (viewDepth < cascadeSplits.z) {
+                bandColor = float3(0.96, 0.32, 0.12); // Cascade 2: orange-red
+            } else if (farShadowParams.w > 0.5 && viewDepth < farShadowParams.z) {
+                bandColor = float3(0.20, 0.54, 0.98); // Far shadow: blue
+            } else {
+                bandColor = float3(0.48, 0.36, 0.52); // Beyond shadow range: muted violet
+            }
+        }
+        float shade = 0.45 + 0.55 * saturate(dot(s.N, s.L)) * (0.35 + 0.65 * s.shadowVisibility);
+        vis = bandColor * shade;
+    } else if (mode == 10u) {
+        uint packed = obj.textureIndices.w;
+        uint lodIdx = packed & 0xFFu;
+        uint lodCount = (packed >> 8u) & 0xFFu;
+        float3 lodColor = float3(0.32, 0.56, 0.86); // Single-LOD mesh: cool blue
+        if (lodCount > 1u) {
+            if (lodIdx == 0u) lodColor = float3(0.16, 0.88, 0.28);      // LOD0: green
+            else if (lodIdx == 1u) lodColor = float3(0.96, 0.86, 0.16); // LOD1: yellow
+            else if (lodIdx == 2u) lodColor = float3(0.98, 0.48, 0.10); // LOD2: orange
+            else lodColor = float3(0.96, 0.14, 0.14);                   // LOD3+: red
+        }
+        float shade = 0.42 + 0.58 * saturate(dot(s.N, normalize(float3(0.35, 0.85, 0.40))));
+        vis = lodColor * shade;
+    } else if (mode == 14u) {
+        vis = DebugHashObjectColor(obj.slopeTextureIndices.z);
     }
     return pow(saturate(vis), 2.2);
 }

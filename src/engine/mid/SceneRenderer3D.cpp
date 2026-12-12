@@ -6,6 +6,10 @@
 #include "mid/mcp/McpSceneInspector.hpp"
 #endif
 #include "mid/Shadow.hpp"
+#ifndef NDEBUG
+#include "mid/Physics.hpp"
+#include "mid/renderer3d/DebugDraw3D.hpp"
+#endif
 #include "mid/renderer3d/IblBaker.hpp"
 #include "mid/renderer3d/LocalShadowMap3D.hpp"
 #include "mid/renderer3d/ParticleRenderer3D.hpp"
@@ -23,6 +27,7 @@
 #include <Scene3DSkyboxVS.hpp>
 #include <Scene3DVS.hpp>
 #ifndef NDEBUG
+#include <Scene3DOverdrawPS.hpp>
 #include <Scene3DWireframePS.hpp>
 #include <Scene3DWireframeVS.hpp>
 #endif
@@ -446,6 +451,42 @@ void SceneRenderer3D::CreateMsaaPipelines() {
         CheckNri(core.CreateGraphicsPipeline(gpu_.Device(), desc, wireframePipeline_.Out(core)),
             "Create 3D wireframe HDR pipeline");
     }
+    {
+        const nri::ShaderDesc shaders[] = {
+            {nri::StageBits::VERTEX_SHADER, Scene3DDepthVS, sizeof(Scene3DDepthVS)},
+            {nri::StageBits::FRAGMENT_SHADER, Scene3DOverdrawPS, sizeof(Scene3DOverdrawPS)},
+        };
+        const nri::ColorAttachmentDesc additiveHdr{
+            .format = HdrFormat,
+            .colorBlend = {.srcFactor = nri::BlendFactor::ONE, .dstFactor = nri::BlendFactor::ONE,
+                .op = nri::BlendOp::ADD},
+            .alphaBlend = {.srcFactor = nri::BlendFactor::ONE, .dstFactor = nri::BlendFactor::ONE,
+                .op = nri::BlendOp::ADD},
+            .colorWriteMask = nri::ColorWriteBits::RGBA,
+            .blendEnabled = true,
+        };
+        const nri::GraphicsPipelineDesc desc{
+            .pipelineLayout = mainLayout_.Get(),
+            .vertexInput = &Vertex3DInput,
+            .inputAssembly = {.topology = nri::Topology::TRIANGLE_LIST},
+            .rasterization = {
+                .fillMode = nri::FillMode::SOLID,
+                .cullMode = nri::CullMode::BACK,
+                .frontCounterClockwise = true,
+            },
+            .multisample = multisample,
+            .outputMerger = {
+                .colors = &additiveHdr,
+                .colorNum = 1,
+                .depth = {.compareOp = nri::CompareOp::ALWAYS, .write = false},
+                .depthStencilFormat = GpuContext::DepthFormat,
+            },
+            .shaders = shaders,
+            .shaderNum = 2,
+        };
+        CheckNri(core.CreateGraphicsPipeline(gpu_.Device(), desc, overdrawPipeline_.Out(core)),
+            "Create 3D overdraw HDR pipeline");
+    }
 #endif
 }
 
@@ -459,6 +500,14 @@ void SceneRenderer3D::SetMsaaMode(MsaaMode mode) {
     postProcessPass_->SetMsaaSamples(samples);
     particlePass_->SetMsaaSamples(samples);
     viewmodelParticlePass_->SetMsaaSamples(samples);
+#ifndef NDEBUG
+    if (debugDraw_) {
+        debugDraw_->SetMsaaSamples(samples);
+    }
+    if (viewmodelDebugDraw_) {
+        viewmodelDebugDraw_->SetMsaaSamples(samples);
+    }
+#endif
     for (IHdrRenderPass3D* pass : customHdrPasses_) {
         pass->OnMsaaChanged(samples);
     }
@@ -634,6 +683,56 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
     if (skinningPass_) {
         skinningPass_->ResetFrame();
     }
+#ifndef NDEBUG
+    if (debugDraw_) {
+        debugDraw_->BeginFrame();
+    }
+    if (viewmodelDebugDraw_) {
+        viewmodelDebugDraw_->BeginFrame();
+    }
+    const bool collectBounds = (debugView_ == DebugViewMode::BoundingBoxes);
+    const bool collectCollision = (debugView_ == DebugViewMode::Collision);
+    const bool collectSkeleton = (debugView_ == DebugViewMode::Skeleton);
+    if ((collectBounds || collectCollision || collectSkeleton) && !debugDraw_) {
+        debugDraw_ = std::make_unique<DebugDraw3D>(gpu_, msaaSamples_);
+    }
+    if (collectSkeleton) {
+        seenDebugAnimators_.clear();
+    }
+    const auto packDebugObjectMeta = [](GpuObjectData& dst, const Object3D& obj, std::uint32_t objIdx,
+        std::uint32_t lodIdx, std::uint32_t lodCount) noexcept {
+        dst.textureIndices[3] = (lodIdx & 0xFFu) | ((lodCount & 0xFFu) << 8u);
+#ifdef GCK_ENABLE_MCP
+        const std::uint32_t debugObjId = static_cast<std::uint32_t>(
+            obj.mcpId.value ? (obj.mcpId.value ^ (obj.mcpId.value >> 32u)) : (objIdx + 1u));
+#else
+        (void)obj;
+        const std::uint32_t debugObjId = objIdx + 1u;
+#endif
+        dst.slopeTextureIndices[2] = debugObjId;
+    };
+    const auto emitDebugSkeleton = [&](DebugDraw3D& targetDraw, const SkinnedPose& skin, const Transform3D& xform,
+        float rootSize, float jointSize) {
+        if (!skin.debugAnimator) {
+            return;
+        }
+        if (std::find(seenDebugAnimators_.begin(), seenDebugAnimators_.end(), skin.debugAnimator) !=
+            seenDebugAnimators_.end()) {
+            return;
+        }
+        seenDebugAnimators_.push_back(skin.debugAnimator);
+        debugBones_.clear();
+        skin.debugAnimator->CollectDebugSkeleton(xform, debugBones_);
+        for (const DebugBoneSegment& bone : debugBones_) {
+            if (bone.isRoot) {
+                targetDraw.AddJointMarker(bone.childPos, rootSize, {1.25f, 0.25f, 1.25f, 1.0f});
+            } else {
+                targetDraw.AddBone(bone.parentPos, bone.childPos, {0.20f, 1.15f, 1.25f, 1.0f});
+                targetDraw.AddJointMarker(bone.childPos, jointSize, {1.30f, 1.10f, 0.20f, 1.0f});
+            }
+        }
+    };
+#endif
     frameRendered_ = false;
     lastStats_ = {};
     preparedFrameSlot_ = gpu_.FrameSlot();
@@ -932,6 +1031,17 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
             cameraRefs_.push_back(
                 {drawBaseVertex, camLod.baseIndex, camLod.indexCount, objIdx, centerDistSq, useSkinning});
             renderedTriangles += camLod.indexCount / 3u;
+
+#ifndef NDEBUG
+            packDebugObjectMeta(mappedObjects[objIdx], obj, objIdx, lodIdx, mesh->lodCount);
+            if (collectBounds) {
+                debugDraw_->AddBox(world, mesh->boundsMin, mesh->boundsMax, {0.15f, 1.05f, 0.30f, 1.0f}, true);
+                debugDraw_->AddSphere(worldCenter, worldRadius, {0.15f, 0.85f, 1.10f, 0.70f}, 16, true);
+            }
+            if (collectSkeleton && skin) {
+                emitDebugSkeleton(*debugDraw_, *skin, transform, 0.06f, 0.025f);
+            }
+#endif
         }
         const bool receiveShadow = shadow ? shadow->receive : false;
         for (std::uint32_t c = 0; c < ShadowMapCount; ++c) {
@@ -1017,6 +1127,15 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
             }
             const std::uint32_t objIdx = activeObjectCount++;
             mappedObjects[objIdx] = packObjectData(obj, world, normalMat, mat, shadow);
+#ifndef NDEBUG
+            packDebugObjectMeta(mappedObjects[objIdx], obj, objIdx, 0u, mesh->lodCount);
+            if (collectSkeleton && skin) {
+                if (!viewmodelDebugDraw_) {
+                    viewmodelDebugDraw_ = std::make_unique<DebugDraw3D>(gpu_, msaaSamples_);
+                }
+                emitDebugSkeleton(*viewmodelDebugDraw_, *skin, obj.transform, 0.03f, 0.015f);
+            }
+#endif
 
             ++visibleCount;
             const detail3d::MeshLodRange& vmLod = mesh->lods[0];
@@ -1181,7 +1300,53 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
             atmosphere_.cloudScale,
         };
 #ifndef NDEBUG
-        const float debugViewFloat = static_cast<float>(debugView_);
+        const bool isOverlayDebugMode =
+            debugView_ == DebugViewMode::Collision ||
+            debugView_ == DebugViewMode::BoundingBoxes ||
+            debugView_ == DebugViewMode::Skeleton;
+        const bool isOverdrawMode = (debugView_ == DebugViewMode::Overdraw);
+        const float debugViewFloat = (isOverlayDebugMode || isOverdrawMode)
+            ? 0.0f
+            : static_cast<float>(debugView_);
+
+        if (collectCollision) {
+            if (const Physics* phys = debugPhysics_ ? debugPhysics_ : Physics::ActiveDebugInstance()) {
+                phys->CollectDebugColliders(debugColliders_, camera.position, 120.0f);
+                for (const DebugColliderShape& col : debugColliders_) {
+                    Vec4 color{0.18f, 1.05f, 0.32f, 1.0f}; // Static default: green
+                    if (col.isCharacter) {
+                        color = {0.10f, 1.05f, 1.25f, 1.0f}; // Character virtual capsule: cyan
+                    } else if (col.layer == ColliderLayer::Sensor) {
+                        color = {1.15f, 0.20f, 1.15f, 1.0f}; // Sensor: magenta
+                    } else if (col.layer == ColliderLayer::Ragdoll) {
+                        color = {1.20f, 0.28f, 0.22f, 1.0f}; // Ragdoll: coral red
+                    } else if (col.layer == ColliderLayer::CharacterOnly) {
+                        color = {1.20f, 0.55f, 0.12f, 1.0f}; // CharacterOnly: orange
+                    } else if (col.motionType == MotionType::Dynamic) {
+                        color = col.isActive
+                            ? Vec4{1.20f, 1.00f, 0.12f, 1.0f}   // Dynamic active: yellow
+                            : Vec4{0.68f, 0.58f, 0.28f, 1.0f};  // Dynamic sleeping: muted amber
+                    } else if (col.motionType == MotionType::Kinematic) {
+                        color = {0.18f, 0.90f, 1.15f, 1.0f};    // Kinematic: cyan
+                    }
+
+                    switch (col.type) {
+                    case DebugColliderShape::Type::Box:
+                        debugDraw_->AddOrientedBox(col.position, col.params, col.rotation, color, true);
+                        break;
+                    case DebugColliderShape::Type::Sphere:
+                        debugDraw_->AddSphere(col.position, col.params.x, color, 16, true);
+                        break;
+                    case DebugColliderShape::Type::Capsule:
+                        debugDraw_->AddCapsule(col.position, col.params.y, col.params.x, col.rotation, color, 12, true);
+                        break;
+                    case DebugColliderShape::Type::WireSegment:
+                        debugDraw_->AddDualDepthLine(col.position, col.params, color, 0.12f);
+                        break;
+                    }
+                }
+            }
+        }
 #else
         constexpr float debugViewFloat = 0.0f;
 #endif
@@ -1469,12 +1634,23 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
         core.CmdSetDescriptorSet(commands, {.setIndex = 1, .descriptorSet = materialTextureSet_});
 
         if (!cameraBatches_.empty()) {
+#ifndef NDEBUG
+            core.CmdSetPipeline(commands,
+                debugView_ == DebugViewMode::Overdraw ? *overdrawPipeline_ : *mainPipeline_);
+#else
             core.CmdSetPipeline(commands, *mainPipeline_);
+#endif
             drawBatches(cameraBatches_, 0u);
         }
 
-        core.CmdSetPipeline(commands, *skyboxPipeline_);
-        core.CmdDraw(commands, {.vertexNum = 3, .instanceNum = 1});
+#ifndef NDEBUG
+        const bool drawSkybox = (debugView_ != DebugViewMode::Overdraw && debugView_ != DebugViewMode::ObjectId);
+        if (drawSkybox)
+#endif
+        {
+            core.CmdSetPipeline(commands, *skyboxPipeline_);
+            core.CmdDraw(commands, {.vertexNum = 3, .instanceNum = 1});
+        }
 
 #ifndef NDEBUG
         if (debugWireframe_ && !cameraBatches_.empty()) {
@@ -1489,7 +1665,19 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
             }
             core.CmdSetDescriptorPool(commands, *pool_);
         }
-        particlePass_->Draw(commands, preparedFrameSlot_);
+#ifndef NDEBUG
+        const bool drawParticles = (debugView_ != DebugViewMode::Overdraw && debugView_ != DebugViewMode::ObjectId);
+        if (drawParticles)
+#endif
+        {
+            particlePass_->Draw(commands, preparedFrameSlot_);
+        }
+
+#ifndef NDEBUG
+        if (debugDraw_ && !debugDraw_->Empty()) {
+            debugDraw_->Draw(commands, preparedFrameSlot_, viewProj);
+        }
+#endif
 
         core.CmdEndRendering(commands);
     }
@@ -1560,7 +1748,12 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
                 core.CmdSetDescriptorSet(commands,
                     {.setIndex = 0, .descriptorSet = viewmodelMainSets_[preparedFrameSlot_]});
                 core.CmdSetDescriptorSet(commands, {.setIndex = 1, .descriptorSet = materialTextureSet_});
+#ifndef NDEBUG
+                core.CmdSetPipeline(commands,
+                    debugView_ == DebugViewMode::Overdraw ? *overdrawPipeline_ : *mainPipeline_);
+#else
                 core.CmdSetPipeline(commands, *mainPipeline_);
+#endif
                 drawBatches(viewmodelBatches_, 0u);
 
 #ifndef NDEBUG
@@ -1581,6 +1774,11 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
                 core.CmdSetDescriptorPool(commands, *pool_);
             }
             viewmodelParticlePass_->Draw(commands, preparedFrameSlot_);
+#ifndef NDEBUG
+            if (viewmodelDebugDraw_ && !viewmodelDebugDraw_->Empty()) {
+                viewmodelDebugDraw_->Draw(commands, preparedFrameSlot_, vmViewProj);
+            }
+#endif
 
             core.CmdEndRendering(commands);
         }

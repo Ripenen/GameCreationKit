@@ -140,21 +140,23 @@
 
 ## `src/engine/mid/mcp/McpFrameCapture.hpp`
 
-**Назначение:** Захват кадра из `GpuContext` с опциональной обрезкой (`CropRect`), целочисленным масштабированием `1×..4×` и кодированием в Base64 PNG через Windows Imaging Component.  
+**Назначение:** Захват кадра из `GpuContext` с опциональной обрезкой (`CropRect`), целочисленным масштабированием `1×..4×`, кодированием в PNG/Base64 через WIC и сборкой маркированного contact sheet (`ComposeContactSheet`) для `capture_debug_set`.  
 **Пространство имён:** `gck::detail_mcp`  
-**Ключевые типы / макросы:** `CropRect`, `McpFrameCapture`.
+**Ключевые типы / макросы:** `CropRect`, `RawRgbaImage`, `McpFrameCapture`.
 
 ### Класс `McpFrameCapture`
 
 - `explicit McpFrameCapture(GpuContext& gpu) noexcept`.
-- `[[nodiscard]] std::string CapturePngBase64(std::stop_token stop, std::optional<CropRect> region, std::uint32_t scale, bool concurrentVideoRecording)` — при активной записи видео копирует выбранный прямоугольник в `scratchRows_` и освобождает `captureMutex_` до кодирования PNG; вне записи кодирует напрямую из GPU readback.
+- `[[nodiscard]] std::vector<std::uint8_t> CapturePngBytes(...)` и `[[nodiscard]] std::string CapturePngBase64(...)` — при активной записи видео копирует выбранный прямоугольник в `scratchRows_` и освобождает `captureMutex_` до кодирования PNG; вне записи кодирует напрямую из GPU readback.
+- `[[nodiscard]] RawRgbaImage CaptureRawRgba(...)` — захват обрезанных и масштабированных RGBA8-пикселей в память CPU.
+- `[[nodiscard]] static std::vector<std::uint8_t> EncodePngBytes(const FramePixels& pixels, std::uint32_t scale)`, `[[nodiscard]] static std::string Base64Encode(std::span<const std::uint8_t> bytes)`, `[[nodiscard]] static RawRgbaImage ComposeContactSheet(std::span<const RawRgbaImage> tiles, std::span<const std::string> labels, std::uint32_t columns = 0)` — кодирование PNG/Base64 и склейка сетки с растровыми подписями режимов 5×7.
 - `[[nodiscard]] std::mutex& CaptureMutex() noexcept`.
 
 ---
 
 ## `src/engine/mid/mcp/McpFrameCapture.cpp`
 
-**Назначение:** Реализация `McpFrameCapture` (`ComApartment`, `EncodePngBase64` в 24bpp BGR PNG через WIC + `CryptBinaryToStringA`).  
+**Назначение:** Реализация `McpFrameCapture` (`ComApartment`, `EncodePngBytes` в 24bpp BGR PNG через WIC, `Base64Encode` через `CryptBinaryToStringA` и `ComposeContactSheet` с встроенным растровым шрифтом 5×7).  
 **Пространство имён:** `gck::detail_mcp`
 
 ---
@@ -210,7 +212,7 @@
 
 ## `src/engine/mid/mcp/McpJsonHelpers.hpp`
 
-**Назначение:** Общие inline-хелперы парсинга и валидации JSON-аргументов (`ToLowerAscii`, `ParseKeyName`, `DebugViewToStr`, `ParseDebugView`, `ParseFiniteFloat`, `ParseFiniteDouble`, `ParseFixedDt`, `ParseIntInRange`, `ParseBool`, `ParseString`, `SimulationSnapshotToJson`, `JsonRpcError`).  
+**Назначение:** Общие inline-хелперы парсинга и валидации JSON-аргументов (`ToLowerAscii`, `ParseKeyName`, `DebugViewToStr`, `ParseDebugView`, `DebugViewNamesJson`, `ParseFiniteFloat`, `ParseFiniteDouble`, `ParseFixedDt`, `ParseIntInRange`, `ParseBool`, `ParseString`, `SimulationSnapshotToJson`, `JsonRpcError`).  
 **Пространство имён:** `gck::detail_mcp`
 
 ---
@@ -245,7 +247,7 @@
 
 ## `src/engine/mid/mcp/tools/RenderTools.cpp`
 
-**Назначение:** Регистрация инструментов рендера и записи: `capture_frame` (crop, scale 1–4, временный `debug_view` с RAII-восстановлением), `set_settings`, `set_sun`, `record_video` (`start`/`stop`/`status`).  
+**Назначение:** Регистрация инструментов рендера и записи: `capture_frame` (crop, scale 1–4, временный `debug_view` с RAII-восстановлением), `capture_debug_set` (пакетный захват нескольких представлений одного замороженного кадра симуляции в режиме `separate` или маркированного `grid` contact sheet с опциональным `output_dir`), `set_settings` (поддерживает все 15 `DebugViewMode`), `set_sun`, `record_video` (`start`/`stop`/`status`).  
 **Пространство имён:** `gck::detail_mcp`
 
 ---

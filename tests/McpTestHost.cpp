@@ -1,5 +1,6 @@
 #include "GameApi.hpp"
 #include "core/Random.hpp"
+#include "mid/Physics.hpp"
 #include "mid/SceneRenderer3D.hpp"
 #ifdef GCK_ENABLE_MCP
 #include "mid/mcp/McpToolRegistry.hpp"
@@ -16,6 +17,8 @@ namespace {
 
 class TestGame final : public gck::IGame {
     std::unique_ptr<gck::SceneRenderer3D> renderer;
+    std::unique_ptr<gck::Physics> physics;
+    std::unique_ptr<gck::PhysicsCharacter> character;
     std::vector<gck::Object3D> objects;
     gck::Camera3D camera{};
     gck::LocalLight lamp{};
@@ -48,13 +51,32 @@ class TestGame final : public gck::IGame {
         lamp.position = {1, 2, 2};
         lamp.range = 10;
         lamp.intensity = 4;
-        objects.emplace_back(renderer->RegisterMesh(gck::BuildCubeMesh()), gck::Transform3D{},
-            gck::Material::Create("Test stone"));
+
+        const gck::Mesh3DData cube = gck::BuildCubeMesh();
+        const gck::MeshLodLevel lod1{.indices = cube.indices, .minScreenSize = 0.0f};
+        const gck::MeshHandle mesh = renderer->RegisterMeshWithLods(cube, std::span<const gck::MeshLodLevel>(&lod1, 1), 0.5f);
+
+        auto mat = gck::Material::Create("Test stone", {0.72f, 0.36f, 0.24f});
+        mat->AddExtension<gck::Illumination>(gck::Illumination{.metallic = 0.0f, .roughness = 0.65f});
+        objects.emplace_back(mesh, gck::Transform3D{}, mat);
 #ifdef GCK_ENABLE_MCP
         objects.front().mcpSource = std::make_shared<gck::McpObjectSource>("Block", "models/block.gmdl");
 #endif
         objects.push_back(objects.front());
         objects.back().transform.position.x = 2;
+
+        physics = gck::Physics::Create();
+        physics->AddBox(objects[0], gck::BoxColliderDesc{
+            .halfExtents = {0.5f, 0.5f, 0.5f},
+            .motionType = gck::MotionType::Static,
+        });
+        physics->AddSphere(objects[1].transform, gck::SphereColliderDesc{
+            .radius = 0.5f,
+            .motionType = gck::MotionType::Dynamic,
+        });
+        character = physics->CreateCharacter(gck::CharacterPhysicsDesc{
+            .position = {0.0f, -0.9f, 0.0f},
+        });
     }
 
     void Update(gck::EngineContextView engine, float dt) override {
@@ -159,7 +181,11 @@ class TestGame final : public gck::IGame {
         renderer->Draw(commands, format);
     }
 
-    void Shutdown() noexcept override { renderer.reset(); }
+    void Shutdown() noexcept override {
+        character.reset();
+        physics.reset();
+        renderer.reset();
+    }
 };
 
 } // namespace

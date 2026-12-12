@@ -90,12 +90,22 @@ inline std::optional<Key> ParseKeyName(std::string_view key) noexcept {
 
 inline const char* DebugViewToStr(DebugViewMode d) noexcept {
     switch (d) {
-    case DebugViewMode::ShadowMask: return "shadow_mask";
-    case DebugViewMode::Ssao: return "ssao";
-    case DebugViewMode::Normals: return "normals";
-    case DebugViewMode::Depth: return "depth";
+    case DebugViewMode::ShadowMask:     return "shadow_mask";
+    case DebugViewMode::Ssao:           return "ssao";
+    case DebugViewMode::Normals:        return "normals";
+    case DebugViewMode::Depth:          return "depth";
+    case DebugViewMode::Albedo:         return "albedo";
+    case DebugViewMode::Roughness:      return "roughness";
+    case DebugViewMode::LightingOnly:   return "lighting_only";
+    case DebugViewMode::ShadowCascades: return "shadow_cascades";
+    case DebugViewMode::Overdraw:       return "overdraw";
+    case DebugViewMode::Lod:            return "lod";
+    case DebugViewMode::Collision:      return "collision";
+    case DebugViewMode::BoundingBoxes:  return "bounding_boxes";
+    case DebugViewMode::Skeleton:       return "skeleton";
+    case DebugViewMode::ObjectId:       return "object_id";
     case DebugViewMode::Final:
-    default: return "final";
+    default:                            return "final";
     }
 }
 
@@ -106,7 +116,29 @@ inline std::optional<DebugViewMode> ParseDebugView(std::string_view s) {
     if (l == "ssao") return DebugViewMode::Ssao;
     if (l == "normals" || l == "normal") return DebugViewMode::Normals;
     if (l == "depth") return DebugViewMode::Depth;
+    if (l == "albedo") return DebugViewMode::Albedo;
+    if (l == "roughness") return DebugViewMode::Roughness;
+    if (l == "lighting_only" || l == "lighting") return DebugViewMode::LightingOnly;
+    if (l == "shadow_cascades" || l == "cascades") return DebugViewMode::ShadowCascades;
+    if (l == "overdraw") return DebugViewMode::Overdraw;
+    if (l == "lod") return DebugViewMode::Lod;
+    if (l == "collision" || l == "colliders") return DebugViewMode::Collision;
+    if (l == "bounding_boxes" || l == "bounds" || l == "aabb") return DebugViewMode::BoundingBoxes;
+    if (l == "skeleton" || l == "bones") return DebugViewMode::Skeleton;
+    if (l == "object_id" || l == "id") return DebugViewMode::ObjectId;
     return std::nullopt;
+}
+
+inline nlohmann::json DebugViewNamesJson(bool includeWireframe) {
+    nlohmann::json arr = nlohmann::json::array({
+        "final", "shadow_mask", "ssao", "normals", "depth",
+        "albedo", "roughness", "lighting_only", "shadow_cascades",
+        "overdraw", "lod", "collision", "bounding_boxes", "skeleton", "object_id",
+    });
+    if (includeWireframe) {
+        arr.push_back("wireframe");
+    }
+    return arr;
 }
 
 inline float ParseFiniteFloat(const nlohmann::json& val, const char* errMsg) {

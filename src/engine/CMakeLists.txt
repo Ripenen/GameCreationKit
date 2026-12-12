@@ -31,6 +31,7 @@ add_library(Engine SHARED
     mid/SceneRenderer3D.cpp
     mid/renderer3d/IblBaker.cpp
     mid/renderer3d/LocalShadowMap3D.cpp
+    "$<$<CONFIG:Debug>:mid/renderer3d/DebugDraw3D.cpp>"
     mid/renderer3d/ParticleRenderer3D.cpp
     mid/renderer3d/PostProcess3D.cpp
     mid/renderer3d/ResourceStore3D.cpp

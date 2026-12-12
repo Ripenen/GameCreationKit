@@ -28,6 +28,7 @@
 #include <Jolt/Physics/Collision/Shape/HeightFieldShape.h>
 #include <Jolt/Physics/Collision/Shape/OffsetCenterOfMassShape.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
+#include <Jolt/Physics/Collision/Shape/ScaledShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
 #include <Jolt/Physics/Constraints/HingeConstraint.h>
@@ -286,6 +287,10 @@ struct Physics::Impl final {
     std::mutex collisionMutex;
     std::vector<PhysicsVehicle::Impl*> vehicles;
     std::vector<PhysicsRagdoll::Impl*> ragdolls;
+#ifndef NDEBUG
+    std::vector<const JPH::CharacterVirtual*> debugCharacters;
+    mutable JPH::BodyIDVector debugBodyIdsScratch;
+#endif
     JPH::CollisionGroup::GroupID nextRagdollGroupId = 1u;
 };
 

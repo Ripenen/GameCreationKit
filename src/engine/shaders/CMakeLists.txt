@@ -19,6 +19,7 @@ set(gck_ssao_shader "${CMAKE_CURRENT_SOURCE_DIR}/Ssao.hlsl")
 set(gck_temporal_shadow_shader "${CMAKE_CURRENT_SOURCE_DIR}/TemporalShadow.hlsl")
 set(gck_particle_shader "${CMAKE_CURRENT_SOURCE_DIR}/Particle.hlsl")
 set(gck_ui_shader "${CMAKE_CURRENT_SOURCE_DIR}/Ui.hlsl")
+set(gck_debug_line_shader "${CMAKE_CURRENT_SOURCE_DIR}/DebugLine.hlsl")
 set(gck_common_shader_deps
     "${CMAKE_CURRENT_SOURCE_DIR}/CommonMath.hlsli"
     "${CMAKE_CURRENT_SOURCE_DIR}/FogCommon.hlsli"
@@ -184,6 +185,9 @@ add_custom_command(
         "${gck_config_shader_dir}/TextWireframePS.hpp"
         "${gck_config_shader_dir}/Scene3DWireframeVS.hpp"
         "${gck_config_shader_dir}/Scene3DWireframePS.hpp"
+        "${gck_config_shader_dir}/Scene3DOverdrawPS.hpp"
+        "${gck_config_shader_dir}/DebugLineVS.hpp"
+        "${gck_config_shader_dir}/DebugLinePS.hpp"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${gck_config_shader_dir}"
     COMMAND "$<IF:$<CONFIG:Debug>,${GCK_DXC},${CMAKE_COMMAND}>"
         "$<IF:$<CONFIG:Debug>,-Qstrip_reflect;-Qstrip_debug;-T;ps_6_0;-E;WireframePixelMain;-Vn;SpriteWireframePS;-Fh;${gck_config_shader_dir}/SpriteWireframePS.hpp;${gck_sprite_shader},-E;touch;${gck_config_shader_dir}/SpriteWireframePS.hpp>"
@@ -193,7 +197,13 @@ add_custom_command(
         "$<IF:$<CONFIG:Debug>,-I;${CMAKE_CURRENT_SOURCE_DIR};-Qstrip_reflect;-Qstrip_debug;-T;vs_6_0;-E;WireframeVertexMain;-Vn;Scene3DWireframeVS;-Fh;${gck_config_shader_dir}/Scene3DWireframeVS.hpp;${gck_scene3d_shader},-E;touch;${gck_config_shader_dir}/Scene3DWireframeVS.hpp>"
     COMMAND "$<IF:$<CONFIG:Debug>,${GCK_DXC},${CMAKE_COMMAND}>"
         "$<IF:$<CONFIG:Debug>,-I;${CMAKE_CURRENT_SOURCE_DIR};-Qstrip_reflect;-Qstrip_debug;-T;ps_6_0;-E;WireframePixelMain;-Vn;Scene3DWireframePS;-Fh;${gck_config_shader_dir}/Scene3DWireframePS.hpp;${gck_scene3d_shader},-E;touch;${gck_config_shader_dir}/Scene3DWireframePS.hpp>"
-    DEPENDS "${gck_sprite_shader}" "${gck_text_shader}" "${gck_scene3d_shader}" "${gck_scene3d_common}" ${gck_common_shader_deps}
+    COMMAND "$<IF:$<CONFIG:Debug>,${GCK_DXC},${CMAKE_COMMAND}>"
+        "$<IF:$<CONFIG:Debug>,-I;${CMAKE_CURRENT_SOURCE_DIR};-Qstrip_reflect;-Qstrip_debug;-T;ps_6_0;-E;OverdrawPixelMain;-Vn;Scene3DOverdrawPS;-Fh;${gck_config_shader_dir}/Scene3DOverdrawPS.hpp;${gck_scene3d_shader},-E;touch;${gck_config_shader_dir}/Scene3DOverdrawPS.hpp>"
+    COMMAND "$<IF:$<CONFIG:Debug>,${GCK_DXC},${CMAKE_COMMAND}>"
+        "$<IF:$<CONFIG:Debug>,-Qstrip_reflect;-Qstrip_debug;-T;vs_6_0;-E;VertexMain;-Vn;DebugLineVS;-Fh;${gck_config_shader_dir}/DebugLineVS.hpp;${gck_debug_line_shader},-E;touch;${gck_config_shader_dir}/DebugLineVS.hpp>"
+    COMMAND "$<IF:$<CONFIG:Debug>,${GCK_DXC},${CMAKE_COMMAND}>"
+        "$<IF:$<CONFIG:Debug>,-Qstrip_reflect;-Qstrip_debug;-T;ps_6_0;-E;PixelMain;-Vn;DebugLinePS;-Fh;${gck_config_shader_dir}/DebugLinePS.hpp;${gck_debug_line_shader},-E;touch;${gck_config_shader_dir}/DebugLinePS.hpp>"
+    DEPENDS "${gck_sprite_shader}" "${gck_text_shader}" "${gck_scene3d_shader}" "${gck_scene3d_common}" "${gck_debug_line_shader}" ${gck_common_shader_deps}
     COMMAND_EXPAND_LISTS
     VERBATIM
 )
@@ -205,6 +215,9 @@ add_custom_target(EngineShadersBuild
         "${gck_config_shader_dir}/TextWireframePS.hpp"
         "${gck_config_shader_dir}/Scene3DWireframeVS.hpp"
         "${gck_config_shader_dir}/Scene3DWireframePS.hpp"
+        "${gck_config_shader_dir}/Scene3DOverdrawPS.hpp"
+        "${gck_config_shader_dir}/DebugLineVS.hpp"
+        "${gck_config_shader_dir}/DebugLinePS.hpp"
 )
 
 add_library(EngineShaders INTERFACE)

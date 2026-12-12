@@ -40,9 +40,9 @@ def verify(host):
     rpc("initialize", protocolVersion="2025-11-25")
     tools = rpc("tools/list")["result"]["tools"]
     tool_names = {tool["name"] for tool in tools}
-    assert len(tool_names) == len(tools) == 28, (len(tools), sorted(tool_names))
+    assert len(tool_names) == len(tools) == 29, (len(tools), sorted(tool_names))
     for expected in (
-        "capture_frame", "press_key", "hold_key", "mouse_input",
+        "capture_frame", "capture_debug_set", "press_key", "hold_key", "mouse_input",
         "pause", "resume", "step_frames", "wait_frames",
         "set_time_scale", "set_random_seed", "wait_until", "run_sequence",
         "get_stats", "set_camera", "set_settings", "set_sun", "record_video",
@@ -99,6 +99,87 @@ def verify(host):
     crop(debug_view="depth")
     settings = call("get_stats")["settings"]
     assert settings["wireframe"] and not settings["ssao"] and settings["debugView"] == "final"
+
+    # --- Full graphics debug modes & capture_debug_set ---
+    call("set_settings", wireframe=False, debugView="final")
+    all_views = [
+        "final", "albedo", "roughness", "lighting_only", "shadow_cascades",
+        "overdraw", "lod", "object_id", "collision", "bounding_boxes",
+        "skeleton", "wireframe", "normals", "depth", "ssao", "shadow_mask",
+    ]
+    debug_region = dict(x=x - 48, y=y - 48, width=96, height=96)
+    u_pre_dbg = call("get_game_state")["updateCount"]
+    dbg_raw = call_raw("capture_debug_set", views=all_views, region=debug_region, scale=1, layout="separate")
+    u_post_dbg = call("get_game_state")["updateCount"]
+    dbg_summary = dbg_raw["structuredContent"]
+    assert dbg_summary["frozen"] and dbg_summary["layout"] == "separate"
+    assert dbg_summary["views"] == all_views and dbg_summary["imageCount"] == len(all_views)
+    assert len(dbg_raw["content"]) == 1 + len(all_views)
+    # Simulation must remain frozen while capturing all 16 views, then restore unpaused state.
+    assert u_post_dbg - u_pre_dbg <= 2, (u_pre_dbg, u_post_dbg)
+    assert not call("get_stats")["simulation"]["paused"]
+
+    view_pngs = {}
+    for idx, vname in enumerate(all_views):
+        png_bytes = base64.b64decode(dbg_raw["content"][1 + idx]["data"])
+        assert png_bytes[:8] == b"\x89PNG\r\n\x1a\n" and struct.unpack(">II", png_bytes[16:24]) == (96, 96)
+        view_pngs[vname] = png_bytes
+
+    # Core shader and overlay views must produce visually distinct captures.
+    assert view_pngs["albedo"] != view_pngs["lighting_only"]
+    assert view_pngs["albedo"] != view_pngs["normals"]
+    assert view_pngs["roughness"] != view_pngs["depth"]
+    assert view_pngs["overdraw"] != view_pngs["final"]
+    assert view_pngs["object_id"] != view_pngs["final"]
+    assert view_pngs["lod"] != view_pngs["final"]
+    assert view_pngs["bounding_boxes"] != view_pngs["final"]
+    assert view_pngs["collision"] != view_pngs["final"]
+    assert view_pngs["wireframe"] != view_pngs["final"]
+
+    # Grid contact sheet + disk save verification
+    with tempfile.TemporaryDirectory() as tmp:
+        grid_views = ["final", "albedo", "normals", "roughness", "lod", "collision"]
+        grid_raw = call_raw(
+            "capture_debug_set",
+            views=grid_views,
+            region=debug_region,
+            scale=1,
+            layout="grid",
+            columns=3,
+            output_dir=tmp,
+        )
+        grid_summary = grid_raw["structuredContent"]
+        assert grid_summary["layout"] == "grid" and grid_summary["imageCount"] == 1
+        assert len(grid_raw["content"]) == 2
+        grid_png = base64.b64decode(grid_raw["content"][1]["data"])
+        # 3 cols x 2 rows of 96x96 with 2px gaps -> (292, 194)
+        assert grid_png[:8] == b"\x89PNG\r\n\x1a\n" and struct.unpack(">II", grid_png[16:24]) == (292, 194)
+        saved_grid = Path(grid_summary["savedFiles"][0])
+        assert saved_grid.exists() and saved_grid.read_bytes() == grid_png
+
+        sep_raw = call_raw(
+            "capture_debug_set",
+            views=["final", "object_id"],
+            region=debug_region,
+            layout="separate",
+            output_dir=tmp,
+        )
+        assert len(sep_raw["structuredContent"]["savedFiles"]) == 2
+        for fp in sep_raw["structuredContent"]["savedFiles"]:
+            assert Path(fp).exists() and Path(fp).stat().st_size > 0
+
+    # capture_debug_set inside run_sequence forwards images cleanly
+    seq_dbg = call_raw(
+        "run_sequence",
+        steps=[
+            {"capture_debug_set": {"views": ["albedo", "overdraw"], "region": debug_region, "layout": "separate"}},
+        ],
+    )
+    assert len(seq_dbg["content"]) == 3
+    assert seq_dbg["structuredContent"]["steps"][0]["imageIndices"] == [0, 1]
+
+    # Restore wireframe=True for downstream assertions
+    call("set_settings", wireframe=True)
 
     # --- Custom game tools & validation ---
     assert call("load_level", level="Hallway")["level"] == "Hallway"
@@ -229,7 +310,11 @@ def verify(host):
                        ("hold_key", {"key": "W", "frames": 0}),
                        ("wait_until", {"path": "render.totalObjects"}),
                        ("run_sequence", {"steps": []}),
-                       ("run_sequence", {"steps": [{"run_sequence": {"steps": [{"pause": True}]}}]})]:
+                       ("run_sequence", {"steps": [{"run_sequence": {"steps": [{"pause": True}]}}]}),
+                       ("capture_debug_set", {"views": []}),
+                       ("capture_debug_set", {"views": ["nonexistent_mode"]}),
+                       ("capture_debug_set", {"layout": "invalid"}),
+                       ("capture_debug_set", {"columns": 0})]:
         assert rpc("tools/call", name=tool, arguments=args)["error"]["code"] == -32602, (tool, args)
 
     for tool, args in [("get_object", {"id": 999999}), ("set_camera", {"mode": "vehicle"}),
