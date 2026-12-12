@@ -32,6 +32,9 @@ class IPresentPass3D {
 public:
     virtual ~IPresentPass3D() = default;
 
+    // Human-readable pass name reported by GPU pass profilers under GCK_ENABLE_MCP.
+    [[nodiscard]] virtual const char* DebugName() const noexcept { return "Custom Present Pass"; }
+
     virtual void DrawPresent(nri::CommandBuffer& commands, const PresentPassContext& ctx) = 0;
 };
 

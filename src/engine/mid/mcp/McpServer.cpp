@@ -4,6 +4,7 @@
 #include "mid/mcp/McpFrameCapture.hpp"
 #include "mid/mcp/McpJsonHelpers.hpp"
 #include "mid/mcp/McpMainThreadQueue.hpp"
+#include "mid/mcp/McpProfiler.hpp"
 #include "mid/mcp/McpSceneInspector.hpp"
 #include "mid/mcp/McpSimulationControl.hpp"
 #include "mid/mcp/McpToolContext.hpp"
@@ -38,8 +39,9 @@ struct McpServer::Impl {
         : window(static_cast<HWND>(windowHandle)),
           queue(windowHandle),
           sim(queue),
+          profiler(gpuRef),
           capture(gpuRef),
-          ctx(gpuRef, queue, sim, capture, videoRecorder, scene, registry) {}
+          ctx(gpuRef, queue, sim, profiler, capture, videoRecorder, scene, registry) {}
 
     Json HandleRequest(std::string_view line, std::stop_token stop, bool& initialized) {
         const auto request = Json::parse(line, nullptr, false);
@@ -131,6 +133,7 @@ struct McpServer::Impl {
     HWND window = nullptr;
     detail_mcp::McpMainThreadQueue queue;
     detail_mcp::McpSimulationControl sim;
+    detail_mcp::McpProfilerSession profiler;
     detail_mcp::McpFrameCapture capture;
     McpVideoRecorder videoRecorder;
     McpSceneInspector scene;
@@ -180,6 +183,7 @@ McpServer::~McpServer() {
     }
     impl_->queue.Shutdown();
     impl_->sim.Shutdown();
+    impl_->profiler.Shutdown();
 
     if (impl_->worker.joinable()) {
         impl_->worker.request_stop();
@@ -196,22 +200,49 @@ McpToolRegistry& McpServer::Registry() noexcept {
     return impl_->registry;
 }
 
+bool McpServer::IsProfilingActive() const noexcept {
+    return impl_ && impl_->connected && impl_->profiler.IsActive();
+}
+
 McpFramePlan McpServer::BeginFrame(EngineContextView engine, IGame& game, float wallDt) {
     if (!impl_ || !impl_->connected) {
         return {.runUpdate = true, .simDt = wallDt};
     }
     impl_->queue.ProcessMainThread(engine, game);
+    impl_->profiler.PrepareFrameOnMainThread();
     return impl_->sim.BeginFrame(engine, wallDt);
 }
 
-void McpServer::EndFrame(bool ranUpdate, float simDt) noexcept {
+void McpServer::EndFrame(EngineContextView engine, IGame& game, bool ranUpdate, float simDt,
+    double frameWallMs, double gameUpdateMs, double renderAndPresentMs) noexcept {
     if (!impl_ || !impl_->connected) {
         return;
+    }
+    impl_->sim.EndFrame(ranUpdate, simDt);
+    if (impl_->profiler.IsActive()) {
+        std::optional<RenderStats3D> renderStats = impl_->scene.LastRenderStats();
+        if (!renderStats) {
+            try {
+                McpGameState state{};
+                if (game.QueryMcpState(engine, state)) {
+                    renderStats = state.render;
+                }
+            } catch (...) {
+            }
+        }
+        impl_->profiler.EndFrameOnMainThread(
+            {
+                .frameWallMs = frameWallMs,
+                .gameUpdateMs = gameUpdateMs,
+                .renderAndPresentMs = renderAndPresentMs,
+                .ranUpdate = ranUpdate,
+            },
+            renderStats,
+            impl_->sim);
     }
     if (McpSceneInspector::current == &impl_->scene) {
         impl_->scene.EndFrame(impl_->ctx.gpu.LastGpuFrameTimeMs(), ranUpdate ? simDt : 0.0f);
     }
-    impl_->sim.EndFrame(ranUpdate, simDt);
     impl_->queue.NotifyFramePresented();
 }
 

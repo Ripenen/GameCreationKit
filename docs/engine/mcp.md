@@ -2,7 +2,7 @@
 
 Модульный отладочный и тестовый MCP JSON-RPC 2.0 сервер (компилируется исключительно в Debug при `GCK_ENABLE_MCP=ON`).
 
-Подсистема разделена на транспорт, реестр инструментов с поддержкой игровых расширений, очередь главного потока, контроллер детерминированной симуляции, захват кадров, запись видео, инспектор 3D-сцены и шесть модулей встроенных инструментов в `src/engine/mid/mcp/tools/`.
+Подсистема разделена на транспорт, реестр инструментов с поддержкой игровых расширений, очередь главного потока, интервальный GPU/CPU-профилировщик (`McpProfiler`), контроллер детерминированной симуляции, захват кадров, запись видео, инспектор 3D-сцены и шесть модулей встроенных инструментов в `src/engine/mid/mcp/tools/`.
 
 ---
 
@@ -50,10 +50,11 @@
 ### Класс `McpServer`
 
 - `GCK_ENGINE_API McpServer(GpuContext& gpu, void* windowHandle, IGame& game)` — регистрирует встроенные инструменты движка, вызывает `game.RegisterMcpTools(registry)` и при подключённых stdio-каналах запускает фоновый рабочий поток `std::jthread`.
-- `GCK_ENGINE_API ~McpServer()` — сигнализирует остановку очереди/симуляции, отменяет синхронный `ReadFile` через `McpStdioTransport::CancelBlockingIo`, дожидается завершения потока и останавливает запись видео.
+- `GCK_ENGINE_API ~McpServer()` — сигнализирует остановку очереди/симуляции/профилировщика, отменяет синхронный `ReadFile` через `McpStdioTransport::CancelBlockingIo`, дожидается завершения потока и останавливает запись видео.
 - `[[nodiscard]] GCK_ENGINE_API McpToolRegistry& Registry() noexcept` — доступ к реестру инструментов.
-- `[[nodiscard]] GCK_ENGINE_API McpFramePlan BeginFrame(EngineContextView engine, IGame& game, float wallDt)` — при активном подключении выполняет до одной задачи главного потока и формирует план кадра (`runUpdate`, `simDt`, детерминированные клавиши); без подключения мгновенно возвращает `{true, wallDt}` без блокировок.
-- `GCK_ENGINE_API void EndFrame(bool ranUpdate, float simDt) noexcept` — обновляет `McpSceneInspector::EndFrame`, продвигает счётчики симуляции/удержаний и сигнализирует завершение отрендеренного кадра.
+- `[[nodiscard]] GCK_ENGINE_API bool IsProfilingActive() const noexcept` — быстрая lock-free проверка активности интервального профилирования (`profile_frames`).
+- `[[nodiscard]] GCK_ENGINE_API McpFramePlan BeginFrame(EngineContextView engine, IGame& game, float wallDt)` — при активном подключении выполняет до одной задачи главного потока, подготавливает `McpProfilerSession::PrepareFrameOnMainThread` и формирует план кадра (`runUpdate`, `simDt`, детерминированные клавиши); без подключения мгновенно возвращает `{true, wallDt}` без блокировок.
+- `GCK_ENGINE_API void EndFrame(EngineContextView engine, IGame& game, bool ranUpdate, float simDt, double frameWallMs = 0.0, double gameUpdateMs = 0.0, double renderAndPresentMs = 0.0) noexcept` — продвигает счётчики симуляции/удержаний, передаёт замеры кадра и `RenderStats3D` в активный `McpProfilerSession`, обновляет `McpSceneInspector::EndFrame` и сигнализирует завершение отрендеренного кадра.
 
 ---
 
@@ -64,7 +65,7 @@
 
 ### Ключевые внутренние сущности
 
-- `struct McpServer::Impl` — объединяет `McpMainThreadQueue`, `McpSimulationControl`, `McpFrameCapture`, `McpVideoRecorder`, `McpSceneInspector`, `McpToolRegistry`, `McpToolContext` и метод `nlohmann::json HandleRequest(std::string_view line, std::stop_token stop, bool& initialized)`.
+- `struct McpServer::Impl` — объединяет `McpMainThreadQueue`, `McpSimulationControl`, `McpProfilerSession`, `McpFrameCapture`, `McpVideoRecorder`, `McpSceneInspector`, `McpToolRegistry`, `McpToolContext` и метод `nlohmann::json HandleRequest(std::string_view line, std::stop_token stop, bool& initialized)`.
 
 ---
 
@@ -111,11 +112,38 @@
 
 ---
 
+## `src/engine/mid/mcp/McpProfiler.hpp`
+
+**Назначение:** Интервальный GPU/CPU-профилировщик для `profile_frames` и публичные RAII-обёртки для разметки пользовательских GPU-проходов и CPU-секций (вне `GCK_ENABLE_MCP` раскрываются в пустые inline-заглушки без накладных расходов).  
+**Пространство имён:** `gck`, `gck::detail_mcp`  
+**Ключевые типы / макросы:**
+- `ScopedGpuProfileScope` — RAII-метка GPU timestamp-прохода (`ScopedGpuProfileScope(GpuContext& gpu, nri::CommandBuffer& commands, const char* name) noexcept`, `GCK_ENGINE_API` при `GCK_ENABLE_MCP`); вложенные области автоматически вычитаются из родительской.
+- `ScopedCpuProfileScope` — RAII-метка пользовательской CPU-секции (`explicit ScopedCpuProfileScope(const char* name) noexcept`, `GCK_ENGINE_API` при `GCK_ENABLE_MCP`); вне активного профилирования выполняет одну проверку `thread_local bool`.
+- `#ifdef GCK_ENABLE_MCP` (`gck::detail_mcp`): `ScopedPhysicsCpuTimer` (внутренний таймер `Physics::Step`), `ProfileConfig` (`frames`, `warmupFrames`, `gpuPasses`), `FrameCpuTimingInput`, `McpProfilerSession` (PIMPL).
+
+### Класс `McpProfilerSession` (`#ifdef GCK_ENABLE_MCP`)
+
+- `explicit McpProfilerSession(GpuContext& gpu)` / `~McpProfilerSession()`.
+- `[[nodiscard]] bool IsActive() const noexcept` — быстрая lock-free проверка активности сессии.
+- `void StartOnMainThread(const ProfileConfig& config)` — предварительно выделяет буферы сэмплов и включает `GpuContext::SetGpuProfiling(true, config.gpuPasses)`.
+- `void PrepareFrameOnMainThread() noexcept` / `void EndFrameOnMainThread(const FrameCpuTimingInput& cpuTiming, const std::optional<RenderStats3D>& renderStats, const McpSimulationControl& simControl) noexcept` — покадровый сбор CPU/GPU-таймингов, пользовательских CPU-скоупов и `RenderStats3D` без кучных аллокаций на горячем пути; на финальном кадре вызывает `GpuContext::FlushGpuProfileTimings` для точного 1-к-1 сопоставления кадров в полёте и снимает RAM/VRAM-снимок.
+- `[[nodiscard]] nlohmann::json WaitAndBuildReport(std::stop_token stop)` — ждёт завершения на рабочем потоке с 10-секундным прогресс-таймаутом и собирает отчёт (P50/P95/P99/avg/min/max, `fps`, `cpuBreakdownMs`, отсортированные `gpuPasses`, `memory`, `render`, `simulation`).
+- `void Cancel() noexcept`, `void Shutdown() noexcept`.
+
+---
+
+## `src/engine/mid/mcp/McpProfiler.cpp`
+
+**Назначение:** Реализация `ScopedGpuProfileScope`, `ScopedCpuProfileScope`, `ScopedPhysicsCpuTimer` и `McpProfilerSession` (`SampleMemoryUsage` через `K32GetProcessMemoryInfo` и `nri::HelperInterface::QueryVideoMemoryInfo`, линейно-интерполированные перцентили `PercentileSorted`, агрегация по именованным GPU/CPU-сериям).  
+**Пространство имён:** `gck`, `gck::detail_mcp`
+
+---
+
 ## `src/engine/mid/mcp/McpSimulationControl.hpp`
 
 **Назначение:** Контроллер времени симуляции и покадрового ввода для автоматизированного тестирования: `pause`/`resume`, `step_frames`, `timeScale`, `fixedDt`, покадровые `hold_key`/`press_key` и детерминированная область `run_sequence`.  
 **Пространство имён:** `gck`, `gck::detail_mcp`  
-**Ключевые типы / макросы:** `McpFramePlan` (`runUpdate`, `simDt`), `McpSimulationSnapshot`, `DeterministicScopeState`, `McpSimulationControl` (`DefaultFixedDt = 1/60s`).
+**Ключевые типы / макросы:** `McpFramePlan` (`runUpdate`, `simDt`), `McpSimulationSnapshot`, `DeterministicScopeState`, `ProfileSimulationScope`, `McpSimulationControl` (`DefaultFixedDt = 1/60s`).
 
 ### Класс `McpSimulationControl`
 
@@ -127,6 +155,7 @@
 - `McpSimulationSnapshot WaitSimulationFrames(std::stop_token stop, std::uint32_t count, std::optional<float> fixedDtOverride = std::nullopt)` — ждёт `count` живых кадров либо автоматически шагает на паузе.
 - `void SetPersistentKey(Key key, bool down) noexcept`, `void QueueTapKey(Key key) noexcept`, `McpSimulationSnapshot HoldKey(std::stop_token stop, Key key, std::uint32_t frames, std::optional<float> fixedDtOverride = std::nullopt)` — детерминированный клавиатурный ввод с защитой от потери фокуса и RAII-отпусканием при отмене.
 - `DeterministicScopeState EnterDeterministicScope(std::optional<float> fixedDtOverride)` / `void LeaveDeterministicScope(const DeterministicScopeState& saved) noexcept` — замораживает симуляцию между шагами `run_sequence` и восстанавливает исходное состояние по завершении (если внутри последовательности явно не вызывались `pause`/`resume`/`set_time_scale`).
+- `ProfileSimulationScope EnterProfileRun(std::uint32_t totalFrames, std::optional<float> fixedDtOverride)` / `void LeaveProfileRun(const ProfileSimulationScope& scope, bool cancelled) noexcept` — управляет пошаговым прогоном `profile_frames` на паузе или временным `fixed_dt` в живом режиме с восстановлением состояния при завершении или отмене.
 - `[[nodiscard]] McpSimulationSnapshot Snapshot() const`, `void Shutdown() noexcept`.
 
 ---
@@ -192,7 +221,7 @@
 
 - `std::optional<Vec3> ParseMcpVec3(const nlohmann::json& arr)` — проверка трёх конечных чисел.
 - `McpSceneRequest`: `static void AppendTools(nlohmann::json& tools)`, `static std::shared_ptr<McpSceneRequest> Parse(std::string_view name, const nlohmann::json& args)`, `nlohmann::json Result() const`.
-- `McpSceneInspector`: `static thread_local McpSceneInspector* current`, `bool Begin(...)`, `void EndFrame(float gpuMs, float simDt) noexcept` (вращение солнца по `simDt`, метрики `PerfMonitor` по wall-clock), `void Detach(SceneRenderer3D& renderer) noexcept`, `static McpSceneInspector& Active()`, `bool ReadState(Window& window, McpGameState& state) const`, `void SetCamera(...)`, `void SetSettings(...)`, `void SetSun(...)`, `const Edit* Find(std::uint64_t id) noexcept`.
+- `McpSceneInspector`: `static thread_local McpSceneInspector* current`, `bool Begin(...)`, `void EndFrame(float gpuMs, float simDt) noexcept` (вращение солнца по `simDt`, метрики `PerfMonitor` по wall-clock), `void Detach(SceneRenderer3D& renderer) noexcept`, `static McpSceneInspector& Active()`, `bool ReadState(Window& window, McpGameState& state) const`, `std::optional<RenderStats3D> LastRenderStats() const noexcept`, `void SetCamera(...)`, `void SetSettings(...)`, `void SetSun(...)`, `const Edit* Find(std::uint64_t id) noexcept`.
 
 ---
 
@@ -205,7 +234,7 @@
 
 ## `src/engine/mid/mcp/McpToolContext.hpp`
 
-**Назначение:** Агрегат ссылок на внутренние сервисы MCP (`gpu`, `queue`, `sim`, `capture`, `video`, `scene`, `registry`), передаваемый встроенным модулям инструментов.  
+**Назначение:** Агрегат ссылок на внутренние сервисы MCP (`gpu`, `queue`, `sim`, `profiler`, `capture`, `video`, `scene`, `registry`), передаваемый встроенным модулям инструментов.  
 **Пространство имён:** `gck::detail_mcp`
 
 ---
@@ -254,7 +283,7 @@
 
 ## `src/engine/mid/mcp/tools/ProfilerTools.cpp`
 
-**Назначение:** Регистрация инструмента `get_stats` (телеметрия `perf`, `render`, `settings`, `camera`, `sun`, `simulation` и игровые поля `player`/`vehicle` при их наличии).  
+**Назначение:** Регистрация инструментов профилирования: `get_stats` (мгновенный снимок `perf`, `render`, `settings`, `camera`, `sun`, `simulation` и игровых полей `player`/`vehicle`) и `profile_frames` (интервальный сбор за `1..3600` кадров после `0..1200` кадров прогрева с опциональными `gpu_passes` и `fixed_dt`: распределения `avg`/`min`/`max`/`p50`/`p95`/`p99` для `frameTimeMs`, `cpuWorkMs`, `gpuFrameMs`, `presentWaitMs` и `cpuBreakdownMs`, пошаговые GPU-проходы включая `IHdrRenderPass3D`/`IPresentPass3D::DebugName()`, пользовательские CPU-скоупы, RAM/VRAM и сводка `render` с `culledObjects`, `totalDrawCalls`, `skinnedVertices`).  
 **Пространство имён:** `gck::detail_mcp`
 
 ---

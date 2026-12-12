@@ -66,18 +66,34 @@ int RunEngine(IGame& game, const wchar_t* windowTitle) {
         }
 
         const auto now = Clock::now();
-        const float wallDt = std::min(std::chrono::duration<float>(now - lastTime).count(), 0.05f);
+        const double rawWallMs = std::chrono::duration<double, std::milli>(now - lastTime).count();
+        const float wallDt = std::min(static_cast<float>(rawWallMs * 0.001), 0.05f);
         lastTime = now;
 
 #ifdef GCK_ENABLE_MCP
         const McpFramePlan frame = mcp.BeginFrame(engine, game, wallDt);
+        const bool profiling = mcp.IsProfilingActive();
+        double gameUpdateMs = 0.0;
         if (frame.runUpdate) {
             AdvanceSimulationClock(frame.simDt);
-            game.Update(engine, frame.simDt);
+            if (profiling) {
+                const auto t0 = Clock::now();
+                game.Update(engine, frame.simDt);
+                gameUpdateMs = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            } else {
+                game.Update(engine, frame.simDt);
+            }
         }
 
-        gpu->RenderAndPresent(size, draw, prePass, false);
-        mcp.EndFrame(frame.runUpdate, frame.simDt);
+        double renderAndPresentMs = 0.0;
+        if (profiling) {
+            const auto t0 = Clock::now();
+            gpu->RenderAndPresent(size, draw, prePass, false);
+            renderAndPresentMs = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        } else {
+            gpu->RenderAndPresent(size, draw, prePass, false);
+        }
+        mcp.EndFrame(engine, game, frame.runUpdate, frame.simDt, rawWallMs, gameUpdateMs, renderAndPresentMs);
 #else
         AdvanceSimulationClock(wallDt);
         game.Update(engine, wallDt);

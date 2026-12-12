@@ -92,7 +92,8 @@
 - `TextureUploadSlice` — описание загрузки 2D-среза/мипа текстуры через staging-буфер (поддерживает несжатые форматы и 4×4 BCn через опциональный `std::uint32_t rowCount = 0`, автоматически вычисляемый по `nriGetFormatProps` при значении `0`).
 - `BufferUploadSlice` — описание загрузки региона GPU-буфера с барьерами `before`/`after`.
 - `FramePixels` — `{ const std::uint8_t* rgba; std::uint32_t width; std::uint32_t height; std::uint32_t rowPitch; }` (объявлен безусловно для стабильности ABI).
-- `GpuContext` — PIMPL-класс контекста (`FramesInFlight = 2`, `DepthFormat = nri::Format::D32_SFLOAT`, `PrePassCommands`, `DrawCommands`).
+- `#ifdef GCK_ENABLE_MCP`: `GpuPassTiming` (`{ const char* name; float durationMs; }`), `GpuResolvedProfileFrame` (`InvalidTag`, `profileTag`, `gpuFrameMs`, `hasGpuFrameMs`, `hasPassTimings`, `std::span<const GpuPassTiming> passes`), `GpuRenderCpuTimings` (`prePassMs`, `drawOverlayMs`, `recordAndSubmitMs`, `presentWaitMs`).
+- `GpuContext` — PIMPL-класс контекста (`FramesInFlight = 2`, `DepthFormat = nri::Format::D32_SFLOAT`, `PrePassCommands`, `DrawCommands`, при `GCK_ENABLE_MCP` также `InvalidGpuProfilePass`).
 
 ### Свободные функции
 
@@ -119,6 +120,11 @@
 - `GCK_ENGINE_API void RenderAndPresent(WindowSize size, const DrawCommands& draw, const PrePassCommands& prePass = {}, bool clearColor = true)` — обновляет swapchain (включая обработку `OUT_OF_DATE` и защиту от нулевых размеров), ждёт освобождения слота кадра, освобождает отложенные ресурсы прошлых кадров, читает GPU-таймстамп, записывает `prePass` + `draw` и вызывает `QueuePresent`.
 - `GCK_ENGINE_API void DeferRelease(NriBuffer&& buffer)` / `DeferRelease(NriTexture&&)` / `DeferRelease(NriDescriptor&&)` / `DeferRelease(NriPipeline&&)` — откладывает уничтожение NRI-ресурсов до завершения `FramesInFlight` последующих кадров без вызова `WaitIdle()`.
 - `GCK_ENGINE_API void CaptureFrame(std::stop_token stop, const std::function<void(const FramePixels&)>& readPixels)` — запрашивает readback следующего кадра swapchain, дожидается готовности по fence (до 2 с) и передаёт отображённый буфер пикселей в `readPixels` (при выключенном `GCK_ENABLE_MCP` ничего не делает).
+- `#ifdef GCK_ENABLE_MCP`:
+  - `GCK_ENGINE_API void SetGpuProfiling(bool enabled, bool recordPasses)` / `GCK_ENGINE_API bool IsGpuPassProfilingEnabled() const noexcept` — включает/выключает замеры CPU-фаз рендера и лениво создаваемый пул timestamp-запросов для пошагового GPU-профилирования (`MaxGpuProfilePasses = 64` на кадр).
+  - `GCK_ENGINE_API std::uint32_t BeginGpuProfilePass(nri::CommandBuffer& commands, const char* name) noexcept` / `GCK_ENGINE_API void EndGpuProfilePass(nri::CommandBuffer& commands, std::uint32_t passIndex) noexcept` — открывает/закрывает GPU timestamp-область на активном `commandBuffer` (вложенные области автоматически вычитаются из родительской для получения исключительного времени).
+  - `GCK_ENGINE_API void SetNextFrameProfileTag(std::uint64_t tag) noexcept` / `GCK_ENGINE_API GpuResolvedProfileFrame LastResolvedProfileFrame() const noexcept` / `GCK_ENGINE_API GpuRenderCpuTimings LastRenderCpuTimings() const noexcept` — привязка тэга кадра к GPU-результатам (с учётом латентности `FramesInFlight`) и чтение CPU-разбивки `RenderAndPresent`.
+  - `GCK_ENGINE_API void FlushGpuProfileTimings(const std::function<void(const GpuResolvedProfileFrame&)>& onResolved)` — выполняет `WaitIdle()` по завершении профилирования и выдаёт в хронологическом порядке оставшиеся в полёте кадры.
 
 ---
 
@@ -135,5 +141,6 @@
   - `void CreateTargets(WindowSize size)` / `void DestroyTargets()` — управление triple-buffered `nri::SwapChain` (`VSYNC`, `BT709_G22_8BIT`) и `COLOR_ATTACHMENT` view.
   - `void EnsureUploadStagingCapacity(std::uint64_t requiredBytes)` — расширяет `HOST_UPLOAD` staging-буфер с округлением к следующей степени двойки (минимум 256 КБ).
   - `void FlushDeferredReleases(std::uint64_t completedFrame)` — уничтожает отложенные NRI-ресурсы после завершения соответствующих кадров GPU.
-  - `void RecordFrame(nri::CommandBuffer& commandBuffer, std::uint32_t imageIndex, const DrawCommands& draw, const PrePassCommands& prePass, bool clearColor)` — записывает `prePass`, барьеры `PRESENT ↔ COLOR_ATTACHMENT`, основной проход `draw`, MCP-захват и GPU timestamp queries.
+  - `void RecordFrame(nri::CommandBuffer& commandBuffer, std::uint32_t imageIndex, const DrawCommands& draw, const PrePassCommands& prePass, bool clearColor)` — записывает `prePass`, барьеры `PRESENT ↔ COLOR_ATTACHMENT`, основной проход `draw` (при `GCK_ENABLE_MCP` оборачивает `draw` в GPU-область `"UI"` и при активном профилировании замеряет CPU-длительности `prePass`/`draw`), MCP-захват и GPU timestamp queries (кадра и проходов).
+  - `#ifdef GCK_ENABLE_MCP` `void EnsurePassTimestampResources()`, `std::uint32_t BeginGpuProfilePass(...) noexcept`, `void EndGpuProfilePass(...) noexcept`, `void ResolveFrameSlotTimings(std::uint32_t slot) noexcept` — ленивый пул timestamp-запросов проходов, стек вложенных областей (`MaxGpuProfileDepth = 16`), расчёт исключительных длительностей и объединение одноимённых проходов в пределах кадра без кучных аллокаций.
   - `#ifdef GCK_ENABLE_MCP` `void RecordCapture(nri::CommandBuffer& commandBuffer, nri::TextureBarrierDesc& colorBarrier)` — переводит swapchain-текстуру в `COPY_SOURCE` и записывает `CmdReadbackTextureToBuffer` в `HOST_READBACK` буфер.

@@ -84,6 +84,7 @@ if(GCK_ENABLE_MCP AND (CMAKE_CONFIGURATION_TYPES OR gck_build_type STREQUAL "DEB
         "$<$<CONFIG:Debug>:mid/mcp/McpTransport.cpp>"
         "$<$<CONFIG:Debug>:mid/mcp/McpToolRegistry.cpp>"
         "$<$<CONFIG:Debug>:mid/mcp/McpMainThreadQueue.cpp>"
+        "$<$<CONFIG:Debug>:mid/mcp/McpProfiler.cpp>"
         "$<$<CONFIG:Debug>:mid/mcp/McpSimulationControl.cpp>"
         "$<$<CONFIG:Debug>:mid/mcp/McpFrameCapture.cpp>"
         "$<$<CONFIG:Debug>:mid/mcp/McpVideoRecorder.cpp>"

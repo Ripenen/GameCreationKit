@@ -2,6 +2,7 @@
 
 #include "core/Math3D.hpp"
 #include "mid/renderer3d/ObjectGeometry.hpp"
+#include "mid/mcp/McpProfiler.hpp"
 #ifdef GCK_ENABLE_MCP
 #include "mid/mcp/McpSceneInspector.hpp"
 #endif
@@ -744,6 +745,7 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
     core.CmdSetDescriptorPool(commands, *pool_);
 
     if (iblDirty_ || !ibl_->IsInitialized()) {
+        const ScopedGpuProfileScope gpuScope(gpu_, commands, "IBL Bake");
         const bool alreadyInitialized = ibl_->IsInitialized();
         ibl_->RecordBake(commands, atmosphere_, !alreadyInitialized);
         iblDirty_ = false;
@@ -1434,7 +1436,12 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
     // Pass 0: GPU Compute Skinning (runs once per frame for all geometry passes)
     // =========================================================================
     if (skinningPass_) {
-        skinningPass_->UploadAndDispatch(commands, preparedFrameSlot_, *resources_);
+        if (skinningPass_->DispatchedMeshCount() > 0u) {
+            const ScopedGpuProfileScope gpuScope(gpu_, commands, "Compute Skinning");
+            skinningPass_->UploadAndDispatch(commands, preparedFrameSlot_, *resources_);
+        } else {
+            skinningPass_->UploadAndDispatch(commands, preparedFrameSlot_, *resources_);
+        }
     }
 
     const nri::VertexBufferDesc staticVb{.buffer = resources_->VertexBuffer(), .offset = 0, .stride = sizeof(Vertex3D)};
@@ -1471,6 +1478,7 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
     // Pass 1: 3-Cascade CSM + Cached Far Shadow Map (D16_UNORM Depth-Only)
     // =========================================================================
     if (shadowsEnabled && shadowState.updateMask != 0u) {
+        const ScopedGpuProfileScope gpuScope(gpu_, commands, "Shadow Maps");
         shadowMap_->BeginCascades(commands, shadowState.updateMask);
         for (std::uint32_t c = 0; c < ShadowMapCount; ++c) {
             if ((shadowState.updateMask & (1u << c)) == 0u) {
@@ -1494,6 +1502,7 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
     // Pass 1b: Dynamic Local Light Shadow Maps (Spot 1 slice / Point 6 faces)
     // =========================================================================
     if (shadowsEnabled && activeLocalShadowSlices > 0u) {
+        const ScopedGpuProfileScope gpuScope(gpu_, commands, "Local Shadows");
         localShadowMap_->BeginSlices(commands, activeLocalShadowSlices);
         for (std::uint32_t s = 0; s < activeLocalShadowSlices; ++s) {
             localShadowMap_->BeginSlicePass(commands, s);
@@ -1514,6 +1523,7 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
     // Pass 2: MSAA Depth Pre-pass (Early-Z + SSAO)
     // =========================================================================
     {
+        const ScopedGpuProfileScope gpuScope(gpu_, commands, "Depth Pre-pass");
         postProcessPass_->TransitionDepthForPrepass(commands);
 
         nri::RenderingDesc depthPass{};
@@ -1548,12 +1558,16 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
     // =========================================================================
     // Pass 3: Half-Res SSAO + Separable Bilateral Blur (skipped when disabled)
     // =========================================================================
-    postProcessPass_->ExecuteSsao(commands, preparedFrameSlot_, proj, ssao_);
+    if (ssao_.enabled) {
+        const ScopedGpuProfileScope gpuScope(gpu_, commands, "SSAO");
+        postProcessPass_->ExecuteSsao(commands, preparedFrameSlot_, proj, ssao_);
+    }
 
     // =========================================================================
     // Pass 3b: Full-Res Screen-Space Temporal Shadow Filtering (Raw + Resolve)
     // =========================================================================
     if (shadowsEnabled) {
+        const ScopedGpuProfileScope gpuScope(gpu_, commands, "Temporal Shadows");
         postProcessPass_->EnsureDepthInShaderRead(commands);
         TemporalShadowInput tsInput{};
         tsInput.view = view;
@@ -1594,6 +1608,7 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
     }
 
     if (presentPass_) {
+        const ScopedGpuProfileScope gpuScope(gpu_, commands, "Post-processing");
         postProcessPass_->CapturePresentDepth(commands, preparedFrameSlot_, proj, false);
     }
 
@@ -1601,6 +1616,7 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
     // Pass 4: HDR MSAA PBR + LocalLights + SSAO + Skybox (+ Debug Wireframe)
     // =========================================================================
     {
+        const ScopedGpuProfileScope geometryScope(gpu_, commands, "Geometry");
         postProcessPass_->TransitionForHdrPass(commands);
 
         nri::AttachmentDesc hdrColor{};
@@ -1654,6 +1670,7 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
 
 #ifndef NDEBUG
         if (debugWireframe_ && !cameraBatches_.empty()) {
+            const ScopedGpuProfileScope dbgScope(gpu_, commands, "Debug Overlay");
             core.CmdSetPipeline(commands, *wireframePipeline_);
             drawBatches(cameraBatches_, 0u);
         }
@@ -1661,6 +1678,7 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
 
         if (!customHdrPasses_.empty()) {
             for (IHdrRenderPass3D* pass : customHdrPasses_) {
+                const ScopedGpuProfileScope customScope(gpu_, commands, pass->DebugName());
                 pass->DrawHdr(commands, hdrCtx);
             }
             core.CmdSetDescriptorPool(commands, *pool_);
@@ -1670,11 +1688,17 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
         if (drawParticles)
 #endif
         {
-            particlePass_->Draw(commands, preparedFrameSlot_);
+            if (particlePass_->ActiveCount() > 0u) {
+                const ScopedGpuProfileScope partScope(gpu_, commands, "Particles");
+                particlePass_->Draw(commands, preparedFrameSlot_);
+            } else {
+                particlePass_->Draw(commands, preparedFrameSlot_);
+            }
         }
 
 #ifndef NDEBUG
         if (debugDraw_ && !debugDraw_->Empty()) {
+            const ScopedGpuProfileScope dbgScope(gpu_, commands, "Debug Overlay");
             debugDraw_->Draw(commands, preparedFrameSlot_, viewProj);
         }
 #endif
@@ -1686,6 +1710,7 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
     // Pass 4b & 4c: Dedicated First-Person Viewmodel Depth Pre-pass + HDR Pass
     // =========================================================================
     if (hasViewmodelRender) {
+        const ScopedGpuProfileScope vmScope(gpu_, commands, "Viewmodel");
         const nri::Viewport vp{
             .width = static_cast<float>(viewport.width),
             .height = static_cast<float>(viewport.height),
@@ -1769,13 +1794,20 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
                 vmHdrCtx.proj = vmProj;
                 vmHdrCtx.viewProj = vmViewProj;
                 for (IHdrRenderPass3D* pass : customHdrPasses_) {
+                    const ScopedGpuProfileScope customScope(gpu_, commands, pass->DebugName());
                     pass->DrawViewmodelHdr(commands, vmHdrCtx);
                 }
                 core.CmdSetDescriptorPool(commands, *pool_);
             }
-            viewmodelParticlePass_->Draw(commands, preparedFrameSlot_);
+            if (viewmodelParticlePass_->ActiveCount() > 0u) {
+                const ScopedGpuProfileScope partScope(gpu_, commands, "Particles");
+                viewmodelParticlePass_->Draw(commands, preparedFrameSlot_);
+            } else {
+                viewmodelParticlePass_->Draw(commands, preparedFrameSlot_);
+            }
 #ifndef NDEBUG
             if (viewmodelDebugDraw_ && !viewmodelDebugDraw_->Empty()) {
+                const ScopedGpuProfileScope dbgScope(gpu_, commands, "Debug Overlay");
                 viewmodelDebugDraw_->Draw(commands, preparedFrameSlot_, vmViewProj);
             }
 #endif
@@ -1784,6 +1816,7 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
         }
 
         if (presentPass_ && hasVmBatches) {
+            const ScopedGpuProfileScope postScope(gpu_, commands, "Post-processing");
             postProcessPass_->CapturePresentDepth(commands, preparedFrameSlot_, vmProj, true);
         }
     }
@@ -1791,7 +1824,10 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
     // =========================================================================
     // Pass 5, 6, 7: Optional Karis Resolve + Bloom + ToneMap
     // =========================================================================
-    postProcessPass_->ExecuteResolveAndBloom(commands, preparedFrameSlot_, postProcess_, presentPass_ != nullptr);
+    {
+        const ScopedGpuProfileScope postScope(gpu_, commands, "Post-processing");
+        postProcessPass_->ExecuteResolveAndBloom(commands, preparedFrameSlot_, postProcess_, presentPass_ != nullptr);
+    }
     frameRendered_ = true;
 }
 
@@ -1800,6 +1836,7 @@ void SceneRenderer3D::Draw(nri::CommandBuffer& commands, nri::Format colorFormat
         return;
     }
     if (presentPass_) {
+        const ScopedGpuProfileScope presentScope(gpu_, commands, presentPass_->DebugName());
         const PresentPassContext presentCtx{
             .frameSlot = preparedFrameSlot_,
             .offscreenSize = postProcessPass_->OffscreenSize(),
@@ -1817,6 +1854,7 @@ void SceneRenderer3D::Draw(nri::CommandBuffer& commands, nri::Format colorFormat
         presentPass_->DrawPresent(commands, presentCtx);
         return;
     }
+    const ScopedGpuProfileScope postScope(gpu_, commands, "Post-processing");
     gpu_.Core().CmdSetDescriptorPool(commands, *pool_);
     postProcessPass_->DrawComposite(commands, preparedFrameSlot_, colorFormat);
 }

@@ -45,6 +45,13 @@ struct DeterministicScopeState {
     std::uint64_t fixedDtEpoch = 0;
 };
 
+struct ProfileSimulationScope {
+    bool steppedWhilePaused = false;
+    bool overriddenFixedDt = false;
+    std::optional<float> prevFixedDt;
+    std::uint64_t fixedDtEpoch = 0;
+};
+
 // Manages simulation pause/resume, fixed timestep, time scale, deterministic key holds/taps,
 // and exact simulation-frame stepping under GCK_ENABLE_MCP.
 class McpSimulationControl final {
@@ -83,6 +90,10 @@ public:
     // Deterministic scope used by run_sequence to freeze simulation between steps.
     DeterministicScopeState EnterDeterministicScope(std::optional<float> fixedDtOverride);
     void LeaveDeterministicScope(const DeterministicScopeState& saved) noexcept;
+
+    // Frame stepping / fixed-dt scope used by profile_frames (supports both live and paused modes).
+    ProfileSimulationScope EnterProfileRun(std::uint32_t totalFrames, std::optional<float> fixedDtOverride);
+    void LeaveProfileRun(const ProfileSimulationScope& scope, bool cancelled) noexcept;
 
     [[nodiscard]] McpSimulationSnapshot Snapshot() const;
     void Shutdown() noexcept;

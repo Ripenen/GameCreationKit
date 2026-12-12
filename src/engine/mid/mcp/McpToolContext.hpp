@@ -4,6 +4,7 @@
 
 #include "mid/mcp/McpFrameCapture.hpp"
 #include "mid/mcp/McpMainThreadQueue.hpp"
+#include "mid/mcp/McpProfiler.hpp"
 #include "mid/mcp/McpSceneInspector.hpp"
 #include "mid/mcp/McpSimulationControl.hpp"
 #include "mid/mcp/McpToolRegistry.hpp"
@@ -19,14 +20,15 @@ namespace gck::detail_mcp {
 class McpToolContext final {
 public:
     McpToolContext(GpuContext& gpuRef, McpMainThreadQueue& queueRef, McpSimulationControl& simRef,
-        McpFrameCapture& captureRef, McpVideoRecorder& videoRef, McpSceneInspector& sceneRef,
-        McpToolRegistry& registryRef) noexcept
-        : gpu(gpuRef), queue(queueRef), sim(simRef), capture(captureRef),
+        McpProfilerSession& profilerRef, McpFrameCapture& captureRef, McpVideoRecorder& videoRef,
+        McpSceneInspector& sceneRef, McpToolRegistry& registryRef) noexcept
+        : gpu(gpuRef), queue(queueRef), sim(simRef), profiler(profilerRef), capture(captureRef),
           video(videoRef), scene(sceneRef), registry(registryRef) {}
 
     GpuContext& gpu;
     McpMainThreadQueue& queue;
     McpSimulationControl& sim;
+    McpProfilerSession& profiler;
     McpFrameCapture& capture;
     McpVideoRecorder& video;
     McpSceneInspector& scene;

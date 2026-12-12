@@ -329,7 +329,7 @@
 **Пространство имён:** `gck`  
 **Ключевые типы / макросы:**
 - `HdrPassContext` — контекст кадра (`frameSlot`, `viewport`, `camera`, `view`, `proj`, `viewProj`, `viewmodelProj`, `viewmodelViewProj`, `light`, `atmosphere`, `hasViewmodel`).
-- `IHdrRenderPass3D` — абстрактный интерфейс с методами `OnMsaaChanged(std::uint8_t)`, `PrepareFrame(const HdrPassContext&)`, `DrawHdr(nri::CommandBuffer&, const HdrPassContext&)`, `DrawViewmodelHdr(nri::CommandBuffer&, const HdrPassContext&)` (опциональный коллбэк для viewmodel-слоя).
+- `IHdrRenderPass3D` — абстрактный интерфейс с методами `virtual const char* DebugName() const noexcept` (по умолчанию `"Custom HDR Pass"`, имя для GPU-профилировщика под `GCK_ENABLE_MCP`), `OnMsaaChanged(std::uint8_t)`, `PrepareFrame(const HdrPassContext&)`, `DrawHdr(nri::CommandBuffer&, const HdrPassContext&)`, `DrawViewmodelHdr(nri::CommandBuffer&, const HdrPassContext&)` (опциональный коллбэк для viewmodel-слоя).
 
 ---
 
@@ -659,7 +659,7 @@
 
 ## `src/engine/mid/Physics.cpp`
 
-**Назначение:** Реализация ядра `Physics` поверх Jolt Physics v5.7.0 (`JoltRuntimeLease`, `TempAllocatorImplWithMallocFallback`, твёрдые тела с проверкой `BodyId` и повёрнутым `colliderOffset`, проверка `EPhysicsUpdateError`, контакты шасси/сфер, raycast и интерполяция активных тел без обновления спящих).  
+**Назначение:** Реализация ядра `Physics` поверх Jolt Physics v5.7.0 (`JoltRuntimeLease`, `TempAllocatorImplWithMallocFallback`, твёрдые тела с проверкой `BodyId` и повёрнутым `colliderOffset`, проверка `EPhysicsUpdateError`, контакты шасси/сфер, raycast и интерполяция активных тел без обновления спящих). При `GCK_ENABLE_MCP` `Physics::Step` инструментирован легковесным `detail_mcp::ScopedPhysicsCpuTimer` для учёта времени физики в `profile_frames`.  
 **Пространство имён:** `gck`
 
 ---
@@ -691,7 +691,7 @@
 **Пространство имён:** `gck`  
 **Ключевые типы / макросы:**
 - `PresentPassContext` — контекст вывода (`frameSlot`, `offscreenSize`, `colorFormat`, `ldrSrv`, `ldrTexture`, `linearDepthSrv`, `view`, `invView`, `proj`, `viewmodelProj`, `light`, `atmosphere`).
-- `IPresentPass3D` — абстрактный интерфейс с методом `virtual void DrawPresent(nri::CommandBuffer& commands, const PresentPassContext& ctx) = 0`.
+- `IPresentPass3D` — абстрактный интерфейс с методами `virtual const char* DebugName() const noexcept` (по умолчанию `"Custom Present Pass"`, имя для GPU-профилировщика под `GCK_ENABLE_MCP`) и `virtual void DrawPresent(nri::CommandBuffer& commands, const PresentPassContext& ctx) = 0`.
 
 ---
 
@@ -733,7 +733,7 @@
 
 ### Ключевые внутренние функции и вспомогательные сущности
 
-- `BuildObjectGeometry` из `renderer3d/ObjectGeometry.hpp` обслуживает объекты сцены и viewmodel. При `GCK_ENABLE_MCP` первый рендер сцены в кадре вызывает `McpSceneInspector::Begin`. Временная трансформация участвует в отсечении и тенях, подсветка меняет данные одного экземпляра в существующем GPU-буфере.
+- `BuildObjectGeometry` из `renderer3d/ObjectGeometry.hpp` обслуживает объекты сцены и viewmodel. При `GCK_ENABLE_MCP` первый рендер сцены в кадре вызывает `McpSceneInspector::Begin`, а все GPU-проходы (`IBL Bake`, `Compute Skinning`, `Shadow Maps`, `Local Shadows`, `Depth Pre-pass`, `SSAO`, `Temporal Shadows`, `Geometry`, `IHdrRenderPass3D::DebugName()`, `Particles`, `Debug Overlay`, `Viewmodel`, `Post-processing`, `IPresentPass3D::DebugName()`) инструментированы через `ScopedGpuProfileScope` (zero-cost no-op без `GCK_ENABLE_MCP`). Временная трансформация участвует в отсечении и тенях, подсветка меняет данные одного экземпляра в существующем GPU-буфере.
 - Приватные методы `SceneRenderer3D`:
   - `Initialize()` — проверка аппаратной поддержки MSAA, создание pipeline layout, единого общего пула дескрипторов и подсистем (`ShadowSystem3D`, `ShadowMap3D`, `TemporalShadowPass`, `IblBaker`, `ResourceStore3D`, `PostProcess3D`, `ParticleRenderer3D`).
   - `SyncFrameDescriptorSet(std::uint32_t frameSlot)` — обновление дескрипторов кадра только при реальной смене ресурсов/буферов.

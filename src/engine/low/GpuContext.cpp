@@ -19,6 +19,20 @@ namespace {
 
 constexpr nri::Color32f ClearColor{0.025f, 0.06f, 0.11f, 1.0f};
 
+#ifdef GCK_ENABLE_MCP
+constexpr std::uint32_t MaxGpuProfilePasses = 64;
+constexpr std::uint32_t MaxGpuProfileDepth = 16;
+constexpr std::uint32_t PassQueriesPerFrame = MaxGpuProfilePasses * 2u;
+
+struct RecordedGpuPass {
+    const char* name = "";
+    std::uint32_t beginQuery = 0;
+    std::uint32_t endQuery = 0;
+    std::int32_t parentIndex = -1;
+    bool closed = false;
+};
+#endif
+
 struct TextureStagingPlan {
     std::uint32_t sliceIndex = 0;
     std::uint64_t offset = 0;
@@ -39,6 +53,13 @@ struct FrameResources {
     NriCommandAllocator allocator;
     NriCommandBuffer commandBuffer;
     bool hasTimestampResult = false;
+#ifdef GCK_ENABLE_MCP
+    std::uint64_t profileTag = GpuResolvedProfileFrame::InvalidTag;
+    std::array<RecordedGpuPass, MaxGpuProfilePasses> recordedPasses{};
+    std::uint32_t recordedPassCount = 0;
+    std::uint32_t passQueryCursor = 0;
+    bool hasPassTimestampResult = false;
+#endif
 };
 
 struct DeferredReleaseBatch {
@@ -121,6 +142,14 @@ struct GpuContext::Impl final {
         }
         timestampReadback.Reset();
         timestampPool.Reset();
+#ifdef GCK_ENABLE_MCP
+        if (passTimestampMapped && passTimestampReadback) {
+            core.UnmapBuffer(*passTimestampReadback);
+            passTimestampMapped = nullptr;
+        }
+        passTimestampReadback.Reset();
+        passTimestampPool.Reset();
+#endif
         readback.Reset();
         DestroyTargets();
         uploadStaging.Reset();
@@ -244,13 +273,51 @@ struct GpuContext::Impl final {
 
     void RecordFrame(nri::CommandBuffer& commandBuffer, std::uint32_t imageIndex, const DrawCommands& draw,
         const PrePassCommands& prePass, bool clearColor) {
+#ifdef GCK_ENABLE_MCP
+        using Clock = std::chrono::steady_clock;
+        auto& frame = frames[frameSlot];
+        frame.profileTag = nextFrameProfileTag;
+        nextFrameProfileTag = GpuResolvedProfileFrame::InvalidTag;
+        frame.recordedPassCount = 0;
+        frame.passQueryCursor = 0;
+        frame.hasPassTimestampResult = false;
+        passStackDepth = 0;
+        lastPrePassCpuMs = 0.0;
+        lastDrawOverlayCpuMs = 0.0;
+
+        if (gpuPassProfilingEnabled && passTimestampPool) {
+            core.CmdResetQueries(commandBuffer, *passTimestampPool, frameSlot * PassQueriesPerFrame,
+                PassQueriesPerFrame);
+            activeRecordCommandBuffer = &commandBuffer;
+            gpuPassProfilingRecording = true;
+        }
+        const struct RecordPassGuard {
+            Impl& self;
+            ~RecordPassGuard() noexcept {
+                self.gpuPassProfilingRecording = false;
+                self.activeRecordCommandBuffer = nullptr;
+                self.passStackDepth = 0;
+            }
+        } recordPassGuard{*this};
+#endif
+
         if (timestampPool) {
             core.CmdResetQueries(commandBuffer, *timestampPool, frameSlot * 2u, 2u);
             core.CmdEndQuery(commandBuffer, *timestampPool, frameSlot * 2u + 0u);
         }
 
         if (prePass) {
+#ifdef GCK_ENABLE_MCP
+            if (gpuProfilingEnabled) {
+                const auto t0 = Clock::now();
+                prePass(commandBuffer, size);
+                lastPrePassCpuMs = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            } else {
+                prePass(commandBuffer, size);
+            }
+#else
             prePass(commandBuffer, size);
+#endif
         }
 
         constexpr nri::AccessLayoutStage present{
@@ -294,7 +361,31 @@ struct GpuContext::Impl final {
         core.CmdSetViewports(commandBuffer, &viewport, 1);
         core.CmdSetScissors(commandBuffer, &scissor, 1);
 
+#ifdef GCK_ENABLE_MCP
+        {
+            const std::uint32_t uiPass = BeginGpuProfilePass(commandBuffer, "UI");
+            const struct UiPassEndGuard {
+                Impl& self;
+                nri::CommandBuffer& cmd;
+                std::uint32_t idx;
+                ~UiPassEndGuard() noexcept {
+                    if (idx != InvalidGpuProfilePass) {
+                        self.EndGpuProfilePass(cmd, idx);
+                    }
+                }
+            } uiPassGuard{*this, commandBuffer, uiPass};
+
+            if (gpuProfilingEnabled) {
+                const auto t0 = Clock::now();
+                draw(commandBuffer, size, colorFormat);
+                lastDrawOverlayCpuMs = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            } else {
+                draw(commandBuffer, size, colorFormat);
+            }
+        }
+#else
         draw(commandBuffer, size, colorFormat);
+#endif
         core.CmdEndRendering(commandBuffer);
 
         colorBarrier.before = colorWrite;
@@ -312,7 +403,186 @@ struct GpuContext::Impl final {
                 static_cast<std::uint64_t>(frameSlot) * 2u * sizeof(std::uint64_t));
             frames[frameSlot].hasTimestampResult = true;
         }
+#ifdef GCK_ENABLE_MCP
+        if (passTimestampPool && frame.passQueryCursor > 0u) {
+            const std::uint32_t slotBase = frameSlot * PassQueriesPerFrame;
+            core.CmdCopyQueries(commandBuffer, *passTimestampPool, slotBase, frame.passQueryCursor,
+                *passTimestampReadback, static_cast<std::uint64_t>(slotBase) * sizeof(std::uint64_t));
+            frame.hasPassTimestampResult = true;
+        }
+#endif
     }
+
+#ifdef GCK_ENABLE_MCP
+    void EnsurePassTimestampResources() {
+        if (passTimestampPool || timestampFrequencyHz == 0) {
+            return;
+        }
+        const nri::QueryPoolDesc queryDesc{
+            .queryType = nri::QueryType::TIMESTAMP,
+            .capacity = FramesInFlight * PassQueriesPerFrame,
+        };
+        CheckNri(core.CreateQueryPool(*device, queryDesc, passTimestampPool.Out(core)),
+            "Create GPU pass timestamp query pool");
+
+        const std::uint64_t bytes =
+            static_cast<std::uint64_t>(FramesInFlight) * PassQueriesPerFrame * sizeof(std::uint64_t);
+        CheckNri(core.CreateCommittedBuffer(*device, nri::MemoryLocation::HOST_READBACK, 0.0f,
+            {.size = bytes}, passTimestampReadback.Out(core)), "Create GPU pass timestamp readback buffer");
+        passTimestampMapped = static_cast<const std::uint64_t*>(core.MapBuffer(*passTimestampReadback, 0, bytes));
+        if (!passTimestampMapped) {
+            passTimestampReadback.Reset();
+            passTimestampPool.Reset();
+            throw std::runtime_error("Could not map GPU pass timestamp readback buffer");
+        }
+        lastGpuPassTimings.reserve(MaxGpuProfilePasses);
+    }
+
+    std::uint32_t BeginGpuProfilePass(nri::CommandBuffer& commandBuffer, const char* name) noexcept {
+        if (!gpuPassProfilingRecording || &commandBuffer != activeRecordCommandBuffer || !passTimestampPool ||
+            !name || !name[0]) {
+            return InvalidGpuProfilePass;
+        }
+        auto& frame = frames[frameSlot];
+        if (frame.recordedPassCount >= MaxGpuProfilePasses || frame.passQueryCursor + 2u > PassQueriesPerFrame) {
+            return InvalidGpuProfilePass;
+        }
+        const std::uint32_t passIdx = frame.recordedPassCount++;
+        const std::uint32_t beginQuery = frame.passQueryCursor++;
+        const std::int32_t parentIdx = (passStackDepth > 0u)
+            ? static_cast<std::int32_t>(passStack[passStackDepth - 1u])
+            : -1;
+        frame.recordedPasses[passIdx] = {
+            .name = name,
+            .beginQuery = beginQuery,
+            .endQuery = beginQuery,
+            .parentIndex = parentIdx,
+            .closed = false,
+        };
+        if (passStackDepth < MaxGpuProfileDepth) {
+            passStack[passStackDepth++] = passIdx;
+        }
+        core.CmdEndQuery(commandBuffer, *passTimestampPool, frameSlot * PassQueriesPerFrame + beginQuery);
+        return passIdx;
+    }
+
+    void EndGpuProfilePass(nri::CommandBuffer& commandBuffer, std::uint32_t passIndex) noexcept {
+        if (passIndex == InvalidGpuProfilePass || !gpuPassProfilingRecording ||
+            &commandBuffer != activeRecordCommandBuffer || !passTimestampPool) {
+            return;
+        }
+        auto& frame = frames[frameSlot];
+        if (passIndex >= frame.recordedPassCount || frame.passQueryCursor >= PassQueriesPerFrame) {
+            return;
+        }
+        auto& pass = frame.recordedPasses[passIndex];
+        if (pass.closed) {
+            return;
+        }
+        const std::uint32_t endQuery = frame.passQueryCursor++;
+        core.CmdEndQuery(commandBuffer, *passTimestampPool, frameSlot * PassQueriesPerFrame + endQuery);
+        pass.endQuery = endQuery;
+        pass.closed = true;
+
+        if (passStackDepth > 0u && passStack[passStackDepth - 1u] == passIndex) {
+            --passStackDepth;
+        } else {
+            for (std::uint32_t i = passStackDepth; i > 0u; --i) {
+                if (passStack[i - 1u] == passIndex) {
+                    for (std::uint32_t j = i; j < passStackDepth; ++j) {
+                        passStack[j - 1u] = passStack[j];
+                    }
+                    --passStackDepth;
+                    break;
+                }
+            }
+        }
+    }
+
+    void ResolveFrameSlotTimings(std::uint32_t slot) noexcept {
+        auto& frame = frames[slot];
+        bool hasGpuMs = false;
+        float resolvedGpuMs = 0.0f;
+
+        if (timestampMapped && frame.hasTimestampResult && timestampFrequencyHz > 0) {
+            const std::uint64_t t0 = timestampMapped[slot * 2u + 0u];
+            const std::uint64_t t1 = timestampMapped[slot * 2u + 1u];
+            if (t1 >= t0) {
+                resolvedGpuMs = static_cast<float>(
+                    static_cast<double>(t1 - t0) * 1000.0 / static_cast<double>(timestampFrequencyHz));
+                lastGpuFrameTimeMs = resolvedGpuMs;
+                hasGpuMs = true;
+            }
+        }
+
+        lastGpuPassTimings.clear();
+        bool hasPassTimings = false;
+        if (frame.hasPassTimestampResult && passTimestampMapped && timestampFrequencyHz > 0 &&
+            frame.recordedPassCount > 0u) {
+            const double ticksToMs = 1000.0 / static_cast<double>(timestampFrequencyHz);
+            const std::uint32_t slotBase = slot * PassQueriesPerFrame;
+            const std::uint32_t count = frame.recordedPassCount;
+
+            std::array<double, MaxGpuProfilePasses> inclusiveMs{};
+            std::array<double, MaxGpuProfilePasses> exclusiveMs{};
+            for (std::uint32_t i = 0; i < count; ++i) {
+                const auto& p = frame.recordedPasses[i];
+                if (!p.closed) {
+                    continue;
+                }
+                const std::uint64_t t0 = passTimestampMapped[slotBase + p.beginQuery];
+                const std::uint64_t t1 = passTimestampMapped[slotBase + p.endQuery];
+                if (t1 > t0) {
+                    inclusiveMs[i] = static_cast<double>(t1 - t0) * ticksToMs;
+                }
+                exclusiveMs[i] = inclusiveMs[i];
+            }
+            for (std::uint32_t i = 0; i < count; ++i) {
+                const auto& p = frame.recordedPasses[i];
+                if (!p.closed || p.parentIndex < 0) {
+                    continue;
+                }
+                const auto parent = static_cast<std::uint32_t>(p.parentIndex);
+                if (parent < count) {
+                    exclusiveMs[parent] -= inclusiveMs[i];
+                }
+            }
+
+            for (std::uint32_t i = 0; i < count; ++i) {
+                const auto& p = frame.recordedPasses[i];
+                if (!p.closed || !p.name || !p.name[0]) {
+                    continue;
+                }
+                const float ms = static_cast<float>(std::max(0.0, exclusiveMs[i]));
+                bool merged = false;
+                for (GpuPassTiming& existing : lastGpuPassTimings) {
+                    if (existing.name == p.name || std::strcmp(existing.name, p.name) == 0) {
+                        existing.durationMs += ms;
+                        merged = true;
+                        break;
+                    }
+                }
+                if (!merged) {
+                    lastGpuPassTimings.push_back({.name = p.name, .durationMs = ms});
+                }
+            }
+            hasPassTimings = true;
+        }
+
+        lastResolvedProfileFrame = {
+            .profileTag = frame.profileTag,
+            .gpuFrameMs = resolvedGpuMs,
+            .hasGpuFrameMs = hasGpuMs,
+            .hasPassTimings = hasPassTimings,
+            .passes = lastGpuPassTimings,
+        };
+
+        frame.profileTag = GpuResolvedProfileFrame::InvalidTag;
+        frame.hasPassTimestampResult = false;
+        frame.recordedPassCount = 0;
+        frame.passQueryCursor = 0;
+    }
+#endif
 
 #ifdef GCK_ENABLE_MCP
     void RecordCapture(nri::CommandBuffer& commandBuffer, nri::TextureBarrierDesc& colorBarrier) {
@@ -397,6 +667,24 @@ struct GpuContext::Impl final {
     const std::uint64_t* timestampMapped = nullptr;
     std::uint64_t timestampFrequencyHz = 0;
     float lastGpuFrameTimeMs = 0.0f;
+
+#ifdef GCK_ENABLE_MCP
+    NriQueryPool passTimestampPool;
+    NriBuffer passTimestampReadback;
+    const std::uint64_t* passTimestampMapped = nullptr;
+    bool gpuProfilingEnabled = false;
+    bool gpuPassProfilingEnabled = false;
+    bool gpuPassProfilingRecording = false;
+    nri::CommandBuffer* activeRecordCommandBuffer = nullptr;
+    std::uint64_t nextFrameProfileTag = GpuResolvedProfileFrame::InvalidTag;
+    std::array<std::uint32_t, MaxGpuProfileDepth> passStack{};
+    std::uint32_t passStackDepth = 0;
+    std::vector<GpuPassTiming> lastGpuPassTimings;
+    GpuResolvedProfileFrame lastResolvedProfileFrame{};
+    double lastPrePassCpuMs = 0.0;
+    double lastDrawOverlayCpuMs = 0.0;
+    GpuRenderCpuTimings lastRenderCpuTimings{};
+#endif
 
     std::mutex deferredMutex;
     std::vector<DeferredReleaseBatch> deferredQueue;
@@ -824,12 +1112,21 @@ void GpuContext::RenderAndPresent(WindowSize size, const DrawCommands& draw, con
     }
 
     auto& core = impl_->core;
+#ifdef GCK_ENABLE_MCP
+    using Clock = std::chrono::steady_clock;
+    const bool profileCpu = impl_->gpuProfilingEnabled;
+    const auto tStart = profileCpu ? Clock::now() : Clock::time_point{};
+    impl_->lastRenderCpuTimings = {};
+#endif
     if (impl_->submittedFrame >= FramesInFlight) {
         const std::uint64_t waitValue = impl_->submittedFrame - (FramesInFlight - 1);
         core.Wait(*impl_->frameFence, waitValue);
         impl_->CollectRetired(waitValue);
     }
 
+#ifdef GCK_ENABLE_MCP
+    impl_->ResolveFrameSlotTimings(impl_->frameSlot);
+#else
     if (impl_->timestampMapped && impl_->frames[impl_->frameSlot].hasTimestampResult) {
         const std::uint64_t t0 = impl_->timestampMapped[impl_->frameSlot * 2u + 0u];
         const std::uint64_t t1 = impl_->timestampMapped[impl_->frameSlot * 2u + 1u];
@@ -838,6 +1135,7 @@ void GpuContext::RenderAndPresent(WindowSize size, const DrawCommands& draw, con
                 static_cast<double>(t1 - t0) * 1000.0 / static_cast<double>(impl_->timestampFrequencyHz));
         }
     }
+#endif
 
     std::uint32_t imageIndex = 0;
     nri::Result acqResult = impl_->swapChainApi.AcquireNextTexture(
@@ -852,6 +1150,9 @@ void GpuContext::RenderAndPresent(WindowSize size, const DrawCommands& draw, con
     }
     CheckNri(acqResult, "Acquire swap chain image");
 
+#ifdef GCK_ENABLE_MCP
+    const auto tRecordStart = profileCpu ? Clock::now() : Clock::time_point{};
+#endif
     auto& frame = impl_->frames[impl_->frameSlot];
     core.ResetCommandAllocator(*frame.allocator);
     CheckNri(core.BeginCommandBuffer(*frame.commandBuffer, nullptr), "Begin command buffer");
@@ -870,6 +1171,7 @@ void GpuContext::RenderAndPresent(WindowSize size, const DrawCommands& draw, con
     impl_->frameSlot = (impl_->frameSlot + 1) % FramesInFlight;
 
 #ifdef GCK_ENABLE_MCP
+    const auto tRecordEnd = profileCpu ? Clock::now() : Clock::time_point{};
     if (impl_->captureState.load(std::memory_order_relaxed) == Impl::CaptureState::Recording) {
         impl_->capturedFence = impl_->submittedFrame;
         impl_->captureState.store(Impl::CaptureState::Submitted, std::memory_order_release);
@@ -878,6 +1180,19 @@ void GpuContext::RenderAndPresent(WindowSize size, const DrawCommands& draw, con
 
     const nri::Result presentResult = impl_->swapChainApi.QueuePresent(
         *impl_->swapChain, *impl_->swapChainSemaphore, 0);
+#ifdef GCK_ENABLE_MCP
+    if (profileCpu) {
+        const auto tPresentEnd = Clock::now();
+        const double totalMs = std::chrono::duration<double, std::milli>(tPresentEnd - tStart).count();
+        const double recordMs = std::chrono::duration<double, std::milli>(tRecordEnd - tRecordStart).count();
+        impl_->lastRenderCpuTimings = {
+            .prePassMs = impl_->lastPrePassCpuMs,
+            .drawOverlayMs = impl_->lastDrawOverlayCpuMs,
+            .recordAndSubmitMs = recordMs,
+            .presentWaitMs = std::max(0.0, totalMs - recordMs),
+        };
+    }
+#endif
     if (presentResult == nri::Result::OUT_OF_DATE) {
         impl_->RecreateSwapChain(size);
         return;
@@ -937,5 +1252,57 @@ void GpuContext::CaptureFrame(std::stop_token stop, const std::function<void(con
     throw std::runtime_error("Frame capture requires GCK_ENABLE_MCP");
 #endif
 }
+
+#ifdef GCK_ENABLE_MCP
+void GpuContext::SetGpuProfiling(bool enabled, bool recordPasses) {
+    impl_->gpuProfilingEnabled = enabled;
+    impl_->gpuPassProfilingEnabled = enabled && recordPasses;
+    if (impl_->gpuPassProfilingEnabled) {
+        impl_->EnsurePassTimestampResources();
+    }
+    if (!enabled) {
+        impl_->nextFrameProfileTag = GpuResolvedProfileFrame::InvalidTag;
+    }
+}
+
+bool GpuContext::IsGpuPassProfilingEnabled() const noexcept {
+    return impl_->gpuPassProfilingEnabled && static_cast<bool>(impl_->passTimestampPool);
+}
+
+std::uint32_t GpuContext::BeginGpuProfilePass(nri::CommandBuffer& commands, const char* name) noexcept {
+    return impl_->BeginGpuProfilePass(commands, name);
+}
+
+void GpuContext::EndGpuProfilePass(nri::CommandBuffer& commands, std::uint32_t passIndex) noexcept {
+    impl_->EndGpuProfilePass(commands, passIndex);
+}
+
+void GpuContext::SetNextFrameProfileTag(std::uint64_t tag) noexcept {
+    impl_->nextFrameProfileTag = tag;
+}
+
+GpuResolvedProfileFrame GpuContext::LastResolvedProfileFrame() const noexcept {
+    return impl_->lastResolvedProfileFrame;
+}
+
+GpuRenderCpuTimings GpuContext::LastRenderCpuTimings() const noexcept {
+    return impl_->lastRenderCpuTimings;
+}
+
+void GpuContext::FlushGpuProfileTimings(
+    const std::function<void(const GpuResolvedProfileFrame&)>& onResolved) {
+    impl_->WaitIdle();
+    for (std::uint32_t k = 0; k < FramesInFlight; ++k) {
+        const std::uint32_t slot = (impl_->frameSlot + k) % FramesInFlight;
+        if (impl_->frames[slot].profileTag == GpuResolvedProfileFrame::InvalidTag) {
+            continue;
+        }
+        impl_->ResolveFrameSlotTimings(slot);
+        if (onResolved) {
+            onResolved(impl_->lastResolvedProfileFrame);
+        }
+    }
+}
+#endif
 
 } // namespace gck

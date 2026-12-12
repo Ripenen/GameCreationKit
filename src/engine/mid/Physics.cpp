@@ -1,5 +1,9 @@
 #include "mid/PhysicsInternal.hpp"
 
+#ifdef GCK_ENABLE_MCP
+#include "mid/mcp/McpProfiler.hpp"
+#endif
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -767,6 +771,9 @@ void Physics::OptimizeBroadPhase() {
 }
 
 void Physics::Step(float deltaTime, const std::function<void(float)>& onFixedStep) {
+#ifdef GCK_ENABLE_MCP
+    const detail_mcp::ScopedPhysicsCpuTimer physicsTimer;
+#endif
     if (!std::isfinite(deltaTime) || deltaTime <= 0.0f) {
         return;
     }

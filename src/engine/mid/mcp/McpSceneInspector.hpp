@@ -72,6 +72,7 @@ public:
     void Detach(SceneRenderer3D& renderer) noexcept;
     static McpSceneInspector& Active();
     bool ReadState(Window& window, McpGameState& state) const;
+    [[nodiscard]] std::optional<RenderStats3D> LastRenderStats() const noexcept;
     void SetCamera(const McpCameraCommand& cmd);
     void SetSettings(const McpSettingsCommand& cmd);
     void SetSun(const McpSunCommand& cmd);

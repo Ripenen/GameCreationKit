@@ -1,7 +1,10 @@
 #include "GameApi.hpp"
 #include "core/Random.hpp"
+#include "mid/HdrRenderPass3D.hpp"
 #include "mid/Physics.hpp"
 #include "mid/SceneRenderer3D.hpp"
+#include "mid/Shadow.hpp"
+#include "mid/mcp/McpProfiler.hpp"
 #ifdef GCK_ENABLE_MCP
 #include "mid/mcp/McpToolRegistry.hpp"
 #endif
@@ -15,8 +18,17 @@
 
 namespace {
 
+class DummyVolumetricPass final : public gck::IHdrRenderPass3D {
+public:
+    const char* DebugName() const noexcept override { return "Volumetric lighting"; }
+    void OnMsaaChanged(std::uint8_t) override {}
+    void PrepareFrame(const gck::HdrPassContext&) override {}
+    void DrawHdr(nri::CommandBuffer&, const gck::HdrPassContext&) override {}
+};
+
 class TestGame final : public gck::IGame {
     std::unique_ptr<gck::SceneRenderer3D> renderer;
+    std::unique_ptr<DummyVolumetricPass> volumetricPass;
     std::unique_ptr<gck::Physics> physics;
     std::unique_ptr<gck::PhysicsCharacter> character;
     std::vector<gck::Object3D> objects;
@@ -46,6 +58,8 @@ class TestGame final : public gck::IGame {
         renderer = gck::SceneRenderer3D::Create(engine.gpu);
         renderer->SetShadowQuality(gck::ShadowQuality::Off);
         renderer->SetMsaaMode(gck::MsaaMode::Off);
+        volumetricPass = std::make_unique<DummyVolumetricPass>();
+        renderer->AddHdrPass(volumetricPass.get());
         camera.position = {0, 0, 5};
         camera.pitchRadians = 0;
         lamp.position = {1, 2, 2};
@@ -58,6 +72,7 @@ class TestGame final : public gck::IGame {
 
         auto mat = gck::Material::Create("Test stone", {0.72f, 0.36f, 0.24f});
         mat->AddExtension<gck::Illumination>(gck::Illumination{.metallic = 0.0f, .roughness = 0.65f});
+        mat->AddExtension<gck::Shadow>(gck::Shadow{.cast = true, .receive = true});
         objects.emplace_back(mesh, gck::Transform3D{}, mat);
 #ifdef GCK_ENABLE_MCP
         objects.front().mcpSource = std::make_shared<gck::McpObjectSource>("Block", "models/block.gmdl");
@@ -82,22 +97,28 @@ class TestGame final : public gck::IGame {
     void Update(gck::EngineContextView engine, float dt) override {
         ++updateCount;
         simTime += static_cast<double>(dt);
-        const auto& input = engine.window.Input();
-        if (input.WasPressed(gck::Key::R) && objects.size() == 2) {
-            objects.erase(objects.begin());
+        if (physics) {
+            physics->Step(dt);
         }
-        if (input.WasPressed(gck::Key::W)) {
-            ++wPressedCount;
-        }
-        if (input.IsDown(gck::Key::W)) {
-            ++wHeldFrames;
-            moverX += dt * 2.0f + gck::GlobalRandom().NextFloat01() * 0.01f;
-        }
-        if (input.WasReleased(gck::Key::W)) {
-            ++wReleasedCount;
-        }
-        if (input.WasPressed(gck::Key::E)) {
-            ++ePressedCount;
+        {
+            const gck::ScopedCpuProfileScope aiScope("TestAI");
+            const auto& input = engine.window.Input();
+            if (input.WasPressed(gck::Key::R) && objects.size() == 2) {
+                objects.erase(objects.begin());
+            }
+            if (input.WasPressed(gck::Key::W)) {
+                ++wPressedCount;
+            }
+            if (input.IsDown(gck::Key::W)) {
+                ++wHeldFrames;
+                moverX += dt * 2.0f + gck::GlobalRandom().NextFloat01() * 0.01f;
+            }
+            if (input.WasReleased(gck::Key::W)) {
+                ++wReleasedCount;
+            }
+            if (input.WasPressed(gck::Key::E)) {
+                ++ePressedCount;
+            }
         }
     }
 
@@ -182,6 +203,10 @@ class TestGame final : public gck::IGame {
     }
 
     void Shutdown() noexcept override {
+        if (renderer && volumetricPass) {
+            renderer->RemoveHdrPass(volumetricPass.get());
+        }
+        volumetricPass.reset();
         character.reset();
         physics.reset();
         renderer.reset();

@@ -341,6 +341,13 @@ void McpSceneInspector::Inspect(McpSceneRequest& r, const detail3d::ResourceStor
     }
 }
 
+std::optional<RenderStats3D> McpSceneInspector::LastRenderStats() const noexcept {
+    if (!renderer_) {
+        return std::nullopt;
+    }
+    return renderer_->LastFrameStats();
+}
+
 bool McpSceneInspector::ReadState(Window& window, McpGameState& state) const {
     if (!renderer_) return false;
     state.perf = perf_.Snapshot();

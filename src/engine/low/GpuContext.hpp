@@ -62,6 +62,29 @@ struct FramePixels {
     std::uint32_t rowPitch;
 };
 
+#ifdef GCK_ENABLE_MCP
+struct GpuPassTiming {
+    const char* name = "";
+    float durationMs = 0.0f;
+};
+
+struct GpuResolvedProfileFrame {
+    static constexpr std::uint64_t InvalidTag = 0xFFFFFFFFFFFFFFFFull;
+    std::uint64_t profileTag = InvalidTag;
+    float gpuFrameMs = 0.0f;
+    bool hasGpuFrameMs = false;
+    bool hasPassTimings = false;
+    std::span<const GpuPassTiming> passes;
+};
+
+struct GpuRenderCpuTimings {
+    double prePassMs = 0.0;
+    double drawOverlayMs = 0.0;
+    double recordAndSubmitMs = 0.0;
+    double presentWaitMs = 0.0;
+};
+#endif
+
 class GpuContext final {
 public:
     using PrePassCommands = std::function<void(nri::CommandBuffer&, WindowSize)>;
@@ -100,6 +123,20 @@ public:
     GCK_ENGINE_API void DeferRelease(NriPipeline&& pipeline);
 
     GCK_ENGINE_API void CaptureFrame(std::stop_token stop, const std::function<void(const FramePixels&)>& readPixels);
+
+#ifdef GCK_ENABLE_MCP
+    static constexpr std::uint32_t InvalidGpuProfilePass = 0xFFFFFFFFu;
+
+    GCK_ENGINE_API void SetGpuProfiling(bool enabled, bool recordPasses);
+    GCK_ENGINE_API bool IsGpuPassProfilingEnabled() const noexcept;
+    GCK_ENGINE_API std::uint32_t BeginGpuProfilePass(nri::CommandBuffer& commands, const char* name) noexcept;
+    GCK_ENGINE_API void EndGpuProfilePass(nri::CommandBuffer& commands, std::uint32_t passIndex) noexcept;
+    GCK_ENGINE_API void SetNextFrameProfileTag(std::uint64_t tag) noexcept;
+    GCK_ENGINE_API GpuResolvedProfileFrame LastResolvedProfileFrame() const noexcept;
+    GCK_ENGINE_API GpuRenderCpuTimings LastRenderCpuTimings() const noexcept;
+    GCK_ENGINE_API void FlushGpuProfileTimings(
+        const std::function<void(const GpuResolvedProfileFrame&)>& onResolved);
+#endif
 
 private:
     struct Impl;

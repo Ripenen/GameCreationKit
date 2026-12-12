@@ -22,11 +22,13 @@ public:
     McpServer& operator=(const McpServer&) = delete;
 
     [[nodiscard]] GCK_ENGINE_API McpToolRegistry& Registry() noexcept;
+    [[nodiscard]] GCK_ENGINE_API bool IsProfilingActive() const noexcept;
 
     // Executes queued main-thread MCP work and resolves simulation timing/keys for the frame.
     [[nodiscard]] GCK_ENGINE_API McpFramePlan BeginFrame(EngineContextView engine, IGame& game, float wallDt);
-    // Signals rendered/simulated frame completion for deterministic synchronization.
-    GCK_ENGINE_API void EndFrame(bool ranUpdate, float simDt) noexcept;
+    // Signals rendered/simulated frame completion for deterministic synchronization and profiling.
+    GCK_ENGINE_API void EndFrame(EngineContextView engine, IGame& game, bool ranUpdate, float simDt,
+        double frameWallMs = 0.0, double gameUpdateMs = 0.0, double renderAndPresentMs = 0.0) noexcept;
 
 private:
     struct Impl;

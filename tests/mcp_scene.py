@@ -40,12 +40,12 @@ def verify(host):
     rpc("initialize", protocolVersion="2025-11-25")
     tools = rpc("tools/list")["result"]["tools"]
     tool_names = {tool["name"] for tool in tools}
-    assert len(tool_names) == len(tools) == 29, (len(tools), sorted(tool_names))
+    assert len(tool_names) == len(tools) == 30, (len(tools), sorted(tool_names))
     for expected in (
         "capture_frame", "capture_debug_set", "press_key", "hold_key", "mouse_input",
         "pause", "resume", "step_frames", "wait_frames",
         "set_time_scale", "set_random_seed", "wait_until", "run_sequence",
-        "get_stats", "set_camera", "set_settings", "set_sun", "record_video",
+        "get_stats", "profile_frames", "set_camera", "set_settings", "set_sun", "record_video",
         "list_objects", "find_object", "get_object", "set_transform",
         "set_visibility", "highlight_object", "pick_object", "list_lights",
         "load_level", "get_game_state", "fail_tool",
@@ -297,6 +297,81 @@ def verify(host):
     assert live_seq["steps"][6]["result"]["moverX"] == run1["moverX"]
     assert not call("get_stats")["simulation"]["paused"]
 
+    # --- Automated interval profiler (profile_frames) ---
+    def check_dist(d, label):
+        for k in ("avg", "min", "max", "p50", "p95", "p99"):
+            assert k in d and d[k] >= 0.0, (label, d)
+        assert d["min"] <= d["p50"] + 1e-9 <= d["p95"] + 1e-9 <= d["p99"] + 1e-9 <= d["max"] + 1e-9, (label, d)
+        assert d["min"] <= d["avg"] + 1e-9 <= d["max"] + 1e-9, (label, d)
+
+    call("set_settings", shadows="low", ssao=True, wireframe=False)
+    prof = call("profile_frames", frames=20, warmup_frames=5, gpu_passes=True)
+    assert prof["frames"] == 20 and prof["warmupFrames"] == 5 and prof["gpuPassesEnabled"]
+    assert prof["gpuTimestampsAvailable"] and prof["durationSeconds"] > 0.0, prof
+    assert prof["adapter"]["name"] and prof["adapter"]["dedicatedVideoMemoryMB"] > 0.0, prof["adapter"]
+    assert prof["fps"]["avg"] > 0.0 and prof["fps"]["min"] <= prof["fps"]["max"] + 1e-6, prof["fps"]
+    assert prof["fps"]["low1Percent"] <= prof["fps"]["low5Percent"] + 1e-6 <= prof["fps"]["median"] + 1e-6, prof["fps"]
+    for key in ("frameTimeMs", "cpuWorkMs", "gpuFrameMs", "presentWaitMs"):
+        check_dist(prof[key], key)
+    assert prof["frameTimeMs"]["avg"] > 0.0 and prof["cpuWorkMs"]["avg"] > 0.0 and prof["gpuFrameMs"]["avg"] > 0.0
+
+    cpu_bd = prof["cpuBreakdownMs"]
+    for key in ("gameUpdate", "physics", "gameLogic", "renderCpu", "renderOffscreen", "drawOverlay"):
+        check_dist(cpu_bd[key], f"cpuBreakdownMs.{key}")
+    custom_scopes = {s["name"]: s for s in cpu_bd["customScopes"]}
+    assert "TestAI" in custom_scopes and custom_scopes["TestAI"]["activeFrames"] == 20, custom_scopes
+
+    gpu_passes = prof["gpuPasses"]
+    assert len(gpu_passes) >= 6, gpu_passes
+    for i in range(1, len(gpu_passes)):
+        assert gpu_passes[i - 1]["avgMs"] >= gpu_passes[i]["avgMs"] - 1e-9, gpu_passes
+    pass_map = {p["name"]: p for p in gpu_passes}
+    for pname in ("Shadow Maps", "Depth Pre-pass", "SSAO", "Temporal Shadows",
+                  "Geometry", "Volumetric lighting", "Post-processing", "UI"):
+        assert pname in pass_map, (pname, list(pass_map.keys()))
+        p = pass_map[pname]
+        assert p["activeFrames"] == 20, p
+        assert 0.0 <= p["minMs"] <= p["p50Ms"] + 1e-9 <= p["p95Ms"] + 1e-9 <= p["p99Ms"] + 1e-9 <= p["maxMs"] + 1e-9, p
+
+    mem = prof["memory"]
+    assert mem["ramWorkingSetMB"] > 0.0 and mem["ramPrivateMB"] > 0.0, mem
+    assert mem["ramPeakWorkingSetMB"] >= mem["ramWorkingSetMB"] - 1.0, mem
+    assert mem["vramAvailable"] and mem["vramUsageMB"] > 0.0 and mem["vramBudgetMB"] > 0.0 and mem["vramTotalMB"] > 0.0, mem
+
+    rnd = prof["render"]
+    assert rnd["totalObjects"]["avg"] == 2.0
+    assert rnd["culledObjects"]["avg"] == rnd["totalObjects"]["avg"] - rnd["visibleObjects"]["avg"]
+    assert rnd["totalDrawCalls"]["avg"] == rnd["instancedDrawCalls"]["avg"] + rnd["shadowDrawCalls"]["avg"]
+    assert rnd["renderedTriangles"]["avg"] > 0.0 and rnd["shadowDrawCalls"]["avg"] > 0.0 and rnd["shadowTriangles"]["avg"] > 0.0
+    assert rnd["skinnedVertices"]["avg"] == 0.0
+    print(
+        f"Profiler sample ({prof['adapter']['name']}): "
+        f"fps={prof['fps']['avg']:.1f} frame={prof['frameTimeMs']['avg']:.2f}ms "
+        f"cpuWork={prof['cpuWorkMs']['avg']:.3f}ms gpu={prof['gpuFrameMs']['avg']:.3f}ms "
+        f"ram={mem['ramWorkingSetMB']:.1f}MB vram={mem['vramUsageMB']:.1f}MB "
+        f"passes={[(p['name'], round(p['avgMs'], 4)) for p in gpu_passes]}"
+    )
+
+    # profile_frames with gpu_passes=False and warmup_frames=0 (verifies zero-warmup GPU flush)
+    prof_nogpu = call("profile_frames", frames=5, warmup_frames=0, gpu_passes=False)
+    assert prof_nogpu["frames"] == 5 and prof_nogpu["warmupFrames"] == 0 and not prof_nogpu["gpuPassesEnabled"]
+    assert prof_nogpu["gpuPasses"] == [] and prof_nogpu["gpuTimestampsAvailable"] and prof_nogpu["gpuFrameMs"]["avg"] > 0.0
+
+    # profile_frames while paused steps exact warmup + frames and preserves paused state
+    call("pause")
+    sim_before = call("get_stats")["simulation"]["simFrame"]
+    prof_paused = call("profile_frames", frames=6, warmup_frames=2, gpu_passes=True, fixed_dt=0.02)
+    assert prof_paused["simulation"]["paused"]
+    assert prof_paused["simulation"]["simFrame"] == sim_before + 8, (sim_before, prof_paused["simulation"])
+    assert any(p["name"] == "Volumetric lighting" and p["activeFrames"] == 6 for p in prof_paused["gpuPasses"])
+    call("resume")
+
+    # profile_frames inside run_sequence
+    seq_prof = call("run_sequence", steps=[{"profile_frames": {"frames": 4, "warmup_frames": 1, "gpu_passes": True}}])
+    assert seq_prof["steps"][0]["result"]["frames"] == 4 and len(seq_prof["steps"][0]["result"]["gpuPasses"]) > 0
+
+    call("set_settings", shadows="off", ssao=False, wireframe=True)
+
     # --- Parameter validation ---
     for tool, args in [("find_object", {}), ("list_objects", {"limit": 129}),
                        ("get_object", {"id": -1}), ("pick_object", {"x": 1}),
@@ -314,7 +389,13 @@ def verify(host):
                        ("capture_debug_set", {"views": []}),
                        ("capture_debug_set", {"views": ["nonexistent_mode"]}),
                        ("capture_debug_set", {"layout": "invalid"}),
-                       ("capture_debug_set", {"columns": 0})]:
+                       ("capture_debug_set", {"columns": 0}),
+                       ("profile_frames", {"frames": 0}),
+                       ("profile_frames", {"frames": 3601}),
+                       ("profile_frames", {"warmup_frames": -1}),
+                       ("profile_frames", {"gpu_passes": "yes"}),
+                       ("profile_frames", {"fixed_dt": 0}),
+                       ("profile_frames", {"unknown": 1})]:
         assert rpc("tools/call", name=tool, arguments=args)["error"]["code"] == -32602, (tool, args)
 
     for tool, args in [("get_object", {"id": 999999}), ("set_camera", {"mode": "vehicle"}),

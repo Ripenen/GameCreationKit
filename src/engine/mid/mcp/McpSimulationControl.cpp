@@ -397,6 +397,42 @@ void McpSimulationControl::LeaveDeterministicScope(const DeterministicScopeState
     }
 }
 
+ProfileSimulationScope McpSimulationControl::EnterProfileRun(std::uint32_t totalFrames,
+    std::optional<float> fixedDtOverride) {
+    ProfileSimulationScope scope{};
+    {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        if (shuttingDown_) {
+            throw std::runtime_error("MCP server is shutting down");
+        }
+        if (paused_) {
+            scope.steppedWhilePaused = true;
+            pendingStepFrames_ += totalFrames;
+            if (fixedDtOverride) {
+                stepFixedDtOverride_ = fixedDtOverride;
+            }
+        } else if (fixedDtOverride) {
+            scope.overriddenFixedDt = true;
+            scope.prevFixedDt = fixedDt_;
+            scope.fixedDtEpoch = fixedDtEpoch_;
+            fixedDt_ = fixedDtOverride;
+        }
+    }
+    queue_.WakeWindow();
+    return scope;
+}
+
+void McpSimulationControl::LeaveProfileRun(const ProfileSimulationScope& scope, bool cancelled) noexcept {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    if (scope.steppedWhilePaused && cancelled) {
+        pendingStepFrames_ = 0u;
+        stepFixedDtOverride_.reset();
+    }
+    if (scope.overriddenFixedDt && fixedDtEpoch_ == scope.fixedDtEpoch) {
+        fixedDt_ = scope.prevFixedDt;
+    }
+}
+
 void McpSimulationControl::Shutdown() noexcept {
     {
         const std::lock_guard<std::mutex> lock(mutex_);

@@ -30,6 +30,9 @@ class IHdrRenderPass3D {
 public:
     virtual ~IHdrRenderPass3D() = default;
 
+    // Human-readable pass name reported by GPU pass profilers under GCK_ENABLE_MCP.
+    [[nodiscard]] virtual const char* DebugName() const noexcept { return "Custom HDR Pass"; }
+
     virtual void OnMsaaChanged(std::uint8_t msaaSamples) = 0;
     virtual void PrepareFrame(const HdrPassContext& ctx) = 0;
     virtual void DrawHdr(nri::CommandBuffer& commands, const HdrPassContext& ctx) = 0;

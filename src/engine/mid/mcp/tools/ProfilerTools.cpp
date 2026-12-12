@@ -101,6 +101,63 @@ McpToolResult HandleGetStats(McpToolContext& ctx, const Json& args, std::stop_to
     return McpToolResult::Json(StateToJson(state, ctx.sim.Snapshot()));
 }
 
+McpToolResult HandleProfileFrames(McpToolContext& ctx, const Json& args, std::stop_token stop) {
+    ProfileConfig config{};
+    std::optional<float> fixedDtOverride;
+
+    for (const auto& [key, val] : args.items()) {
+        if (key == "frames") {
+            config.frames = static_cast<std::uint32_t>(
+                ParseIntInRange(val, 1, 3600, "'frames' must be an integer", "'frames' must be in 1..3600"));
+        } else if (key == "warmup_frames") {
+            config.warmupFrames = static_cast<std::uint32_t>(
+                ParseIntInRange(val, 0, 1200, "'warmup_frames' must be an integer",
+                    "'warmup_frames' must be in 0..1200"));
+        } else if (key == "gpu_passes") {
+            config.gpuPasses = ParseBool(val, "'gpu_passes' must be a boolean");
+        } else if (key == "fixed_dt") {
+            fixedDtOverride = ParseFixedDt(val, "'fixed_dt' must be a finite number");
+        } else {
+            throw McpInvalidParamsError("Unknown parameter for profile_frames: '" + key + "'");
+        }
+    }
+
+    const std::uint32_t totalFrames = config.warmupFrames + config.frames;
+    ProfileSimulationScope simScope{};
+    bool simScopeEntered = false;
+    bool completed = false;
+
+    const struct CleanupGuard {
+        McpToolContext& ctx;
+        ProfileSimulationScope& simScope;
+        bool& simScopeEntered;
+        bool& completed;
+        ~CleanupGuard() noexcept {
+            if (!completed) {
+                ctx.profiler.Cancel();
+            }
+            if (simScopeEntered) {
+                ctx.sim.LeaveProfileRun(simScope, !completed);
+            }
+        }
+    } guard{ctx, simScope, simScopeEntered, completed};
+
+    ctx.queue.RunOnMainThread(stop, [&](EngineContextView, IGame&) {
+        ctx.profiler.StartOnMainThread(config);
+        try {
+            simScope = ctx.sim.EnterProfileRun(totalFrames, fixedDtOverride);
+            simScopeEntered = true;
+        } catch (...) {
+            ctx.profiler.Cancel();
+            throw;
+        }
+    });
+
+    Json report = ctx.profiler.WaitAndBuildReport(stop);
+    completed = true;
+    return McpToolResult::Json(std::move(report));
+}
+
 } // namespace
 
 void RegisterProfilerTools(McpToolRegistry& registry, McpToolContext& ctx) {
@@ -113,6 +170,27 @@ void RegisterProfilerTools(McpToolRegistry& registry, McpToolContext& ctx) {
         },
         [&ctx](const Json& args, std::stop_token stop) {
             return HandleGetStats(ctx, args, stop);
+        });
+
+    registry.RegisterWorkerTool(
+        McpToolSpec{
+            .name = "profile_frames",
+            .description = "Collect interval performance metrics across N frames after optional warmup: per-pass GPU timings (built-in and custom passes), CPU/GPU/VSync frame time distributions (avg, min, max, P50, P95, P99), physics and game logic CPU breakdown, RAM/VRAM usage, draw calls, skinned vertices, and culled object counts. Works both live and while paused.",
+            .inputSchema = {
+                {"type", "object"},
+                {"properties", {
+                    {"frames", {{"type", "integer"}, {"minimum", 1}, {"maximum", 3600}, {"default", 120}}},
+                    {"warmup_frames", {{"type", "integer"}, {"minimum", 0}, {"maximum", 1200}, {"default", 30}}},
+                    {"gpu_passes", {{"type", "boolean"}, {"default", true}}},
+                    {"fixed_dt", {{"type", "number"}, {"exclusiveMinimum", 0}, {"maximum", 0.25}}},
+                }},
+                {"additionalProperties", false},
+            },
+            .readOnly = true,
+            .defaultArgKey = "frames",
+        },
+        [&ctx](const Json& args, std::stop_token stop) {
+            return HandleProfileFrames(ctx, args, stop);
         });
 }
 
