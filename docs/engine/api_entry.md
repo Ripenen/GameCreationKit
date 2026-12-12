@@ -30,9 +30,12 @@
 - `virtual void DrawOverlay(nri::CommandBuffer& commands, WindowSize size, nri::Format colorFormat) = 0` — запись команд отрисовки 2D-оверлея (UI, текст, спрайты) в целевой буфер с форматом `colorFormat`.
 - `virtual void Shutdown() noexcept = 0` — вызывается при выходе (через RAII-гард) для освобождения игровых ресурсов до уничтожения `GpuContext` и `Window`.
 - `virtual bool QueryMcpState(EngineContextView /*engine*/, McpGameState& /*out*/) const` — опциональный снимок игрового состояния для MCP-сервера (всегда присутствует в vtable для сохранения ABI; по умолчанию возвращает `false`).
-- `virtual void ApplyMcpCamera(EngineContextView /*engine*/, const McpCameraCommand& /*cmd*/)` — опциональное применение команды установки камеры из MCP.
-- `virtual void ApplyMcpSettings(EngineContextView /*engine*/, const McpSettingsCommand& /*cmd*/)` — опциональное применение графических настроек из MCP.
-- `virtual void ApplyMcpSun(const McpSunCommand& /*cmd*/)` — опциональное применение параметров солнца из MCP.
+
+При `GCK_ENABLE_MCP` движок экспортирует реализации по умолчанию. Игра может переопределять их независимо. Если `QueryMcpState` вернул `false`, сервер читает статистику активного `SceneRenderer3D`. При отсутствии сцены команды возвращают ошибку. В остальных конфигурациях сохраняются пустые виртуальные методы с теми же сигнатурами без экспорта.
+
+- `GCK_ENGINE_API virtual void ApplyMcpCamera(EngineContextView engine, const McpCameraCommand& cmd)` — переопределение камеры рендера.
+- `GCK_ENGINE_API virtual void ApplyMcpSettings(EngineContextView engine, const McpSettingsCommand& cmd)` — настройки рендерера, включая режимы диагностики.
+- `GCK_ENGINE_API virtual void ApplyMcpSun(const McpSunCommand& cmd)` — азимут и вращение глобального источника.
 
 ### Свободные функции
 

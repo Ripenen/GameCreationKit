@@ -41,6 +41,10 @@ public:
     void Start(GpuContext& gpu, std::mutex& captureMutex, const VideoRecordOptions& options);
     VideoRecordStats Stop();
     [[nodiscard]] VideoRecordStats Status() const;
+    [[nodiscard]] bool IsRecording() const {
+        const std::lock_guard lock(stateMutex_);
+        return stats_.recording;
+    }
 
 private:
     void RecordLoop(std::stop_token stop, GpuContext& gpu, std::mutex& captureMutex, VideoRecordOptions options);

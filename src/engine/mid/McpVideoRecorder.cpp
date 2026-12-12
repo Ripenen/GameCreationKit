@@ -262,8 +262,7 @@ McpVideoRecorder::~McpVideoRecorder() {
 
 void McpVideoRecorder::Start(GpuContext& gpu, std::mutex& captureMutex, const VideoRecordOptions& options) {
     if (worker_.joinable()) {
-        const auto st = Status();
-        if (st.recording) {
+        if (IsRecording()) {
             throw std::runtime_error("Video recording is already in progress");
         }
         worker_.join();

@@ -60,6 +60,8 @@ struct McpGameState {
     WindowSize windowSize{};
     WindowSize renderSize{};
     GraphicsSettings settings{};
+    // Present for automatic renderer snapshots, which have no game-owned settings or player state.
+    std::optional<float> rendererLodBias;
     bool wireframe = false;
     DebugViewMode debugView = DebugViewMode::Final;
     bool showPerfWindow = true;

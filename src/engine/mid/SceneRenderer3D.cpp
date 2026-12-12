@@ -1,7 +1,10 @@
 #include "mid/SceneRenderer3D.hpp"
 
 #include "core/Math3D.hpp"
-#include "mid/Animation.hpp"
+#include "mid/renderer3d/ObjectGeometry.hpp"
+#ifdef GCK_ENABLE_MCP
+#include "mid/McpSceneInspector.hpp"
+#endif
 #include "mid/Shadow.hpp"
 #include "mid/renderer3d/IblBaker.hpp"
 #include "mid/renderer3d/LocalShadowMap3D.hpp"
@@ -30,28 +33,7 @@
 #include <limits>
 
 namespace gck {
-namespace {
-
 using namespace detail3d;
-
-void BuildWorldAndNormal(const Transform3D& t, Mat4& outWorld, Mat4& outNormal) noexcept {
-    const Mat4 rot = Mat4RotationQuat(t.rotation);
-    const auto scaleCol = [](Vec4 c, float s) noexcept -> Vec4 {
-        return {c.x * s, c.y * s, c.z * s, c.w};
-    };
-    outWorld.cols[0] = scaleCol(rot.cols[0], t.scale.x);
-    outWorld.cols[1] = scaleCol(rot.cols[1], t.scale.y);
-    outWorld.cols[2] = scaleCol(rot.cols[2], t.scale.z);
-    outWorld.cols[3] = {t.position.x, t.position.y, t.position.z, 1.0f};
-
-    const auto safeInv = [](float v) noexcept { return std::abs(v) > 1e-6f ? (1.0f / v) : 0.0f; };
-    outNormal.cols[0] = scaleCol(rot.cols[0], safeInv(t.scale.x));
-    outNormal.cols[1] = scaleCol(rot.cols[1], safeInv(t.scale.y));
-    outNormal.cols[2] = scaleCol(rot.cols[2], safeInv(t.scale.z));
-    outNormal.cols[3] = {0.0f, 0.0f, 0.0f, 1.0f};
-}
-
-} // namespace
 
 SceneRenderer3D::SceneRenderer3D(GpuContext& gpu, std::uint32_t initialObjectCapacity)
     : gpu_(gpu), initialObjectCapacity_(initialObjectCapacity) {}
@@ -63,6 +45,11 @@ std::unique_ptr<SceneRenderer3D> SceneRenderer3D::Create(GpuContext& gpu, std::u
 }
 
 SceneRenderer3D::~SceneRenderer3D() {
+#ifdef GCK_ENABLE_MCP
+    if (auto* inspector = McpSceneInspector::current) {
+        inspector->Detach(*this);
+    }
+#endif
     gpu_.WaitIdle();
 }
 
@@ -617,10 +604,21 @@ void SceneRenderer3D::Warmup(WindowSize renderViewport, nri::Format swapChainFor
     SyncFrameDescriptorSet(gpu_.FrameSlot());
 }
 
-void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const Camera3D& camera, WindowSize viewport,
-    const GlobalLight& light, std::span<const Object3D> objects, std::span<const LocalLight> localLights,
+void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const Camera3D& inputCamera, WindowSize viewport,
+    const GlobalLight& inputLight, std::span<const Object3D> objects, std::span<const LocalLight> localLights,
     std::span<const ParticleRenderData> particles, std::span<const Object3D> viewmodelObjects,
     const ViewmodelRenderSettings& viewmodelSettings, std::span<const ParticleRenderData> viewmodelParticles) {
+#ifdef GCK_ENABLE_MCP
+    auto* inspector = McpSceneInspector::current;
+    if (inspector && !inspector->Begin(*this, *resources_, inputCamera, inputLight, viewport, objects, localLights)) {
+        inspector = nullptr;
+    }
+    const auto& camera = inspector ? inspector->camera : inputCamera;
+    const auto& light = inspector ? inspector->light : inputLight;
+#else
+    const auto& camera = inputCamera;
+    const auto& light = inputLight;
+#endif
     cameraRefs_.clear();
     cameraBatches_.clear();
     viewmodelRefs_.clear();
@@ -847,27 +845,21 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
             continue;
         }
 
-        const float maxScale = std::max({std::abs(obj.transform.scale.x), std::abs(obj.transform.scale.y),
-            std::abs(obj.transform.scale.z)});
-        if (maxScale <= 1e-6f) {
+#ifdef GCK_ENABLE_MCP
+        const auto* edit = inspector ? inspector->Find(obj.mcpId.value) : nullptr;
+        if (edit && !edit->visible) {
             continue;
         }
-
-        const SkinnedPose* skin = mesh->hasSkinning ? obj.GetExtension<SkinnedPose>() : nullptr;
-        const bool useSkinning = mesh->hasSkinning && skin && skin->skinMatrices && skin->jointCount > 0;
-        const Vec3 localCenter = (useSkinning && skin->boundingRadius > 0.0f)
-            ? skin->boundingCenter
-            : mesh->boundingCenter;
-        const float localRadius = useSkinning
-            ? (skin->boundingRadius > 0.0f ? skin->boundingRadius : mesh->boundingRadius * 1.5f)
-            : mesh->boundingRadius;
-
-        Mat4 world{};
-        Mat4 normalMat{};
-        BuildWorldAndNormal(obj.transform, world, normalMat);
-        const Vec4 wc = world * Vec4{localCenter.x, localCenter.y, localCenter.z, 1.0f};
-        const Vec3 worldCenter{wc.x, wc.y, wc.z};
-        const float worldRadius = localRadius * maxScale;
+        const auto& transform = edit && edit->transform ? *edit->transform : obj.transform;
+#else
+        const auto& transform = obj.transform;
+#endif
+        ObjectGeometry geometry;
+        if (!BuildObjectGeometry(obj, *mesh, transform, geometry)) {
+            continue;
+        }
+        const auto& [world, normalMat, worldCenter, worldRadius, skin] = geometry;
+        const bool useSkinning = skin != nullptr;
 
         const bool visible = SphereIntersectsFrustum(cameraFrustum, worldCenter, worldRadius);
 
@@ -912,6 +904,17 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
 
         const std::uint32_t objIdx = activeObjectCount++;
         mappedObjects[objIdx] = packObjectData(obj, world, normalMat, mat, shadow);
+#ifdef GCK_ENABLE_MCP
+        if (edit && edit->highlight) {
+            auto& data = mappedObjects[objIdx];
+            data.baseColorAndLit = {1.0f, 0.14f, 0.01f, 0.0f};
+            data.textureIndices[0] = DefaultAlbedoSlot;
+            data.textureIndices[1] = DefaultNormalSlot;
+            data.textureIndices[2] = DefaultOrmSlot;
+            data.materialExtra.x = 2.0f;
+            data.slopeBlendParams.x = 0.0f;
+        }
+#endif
 
         const float centerDistSq = LengthSq(worldCenter - camera.position);
         std::uint32_t lodIdx = 0u;
@@ -988,27 +991,13 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
                 continue;
             }
 
-            const float maxScale = std::max({std::abs(obj.transform.scale.x), std::abs(obj.transform.scale.y),
-                std::abs(obj.transform.scale.z)});
-            if (maxScale <= 1e-6f) {
+            ObjectGeometry geometry;
+            if (!BuildObjectGeometry(obj, *mesh, obj.transform, geometry)) {
                 continue;
             }
+            const auto& [world, normalMat, worldCenter, worldRadius, skin] = geometry;
+            const bool useSkinning = skin != nullptr;
 
-            const SkinnedPose* skin = mesh->hasSkinning ? obj.GetExtension<SkinnedPose>() : nullptr;
-            const bool useSkinning = mesh->hasSkinning && skin && skin->skinMatrices && skin->jointCount > 0;
-            const Vec3 localCenter = (useSkinning && skin->boundingRadius > 0.0f)
-                ? skin->boundingCenter
-                : mesh->boundingCenter;
-            const float localRadius = useSkinning
-                ? (skin->boundingRadius > 0.0f ? skin->boundingRadius : mesh->boundingRadius * 1.5f)
-                : mesh->boundingRadius;
-
-            Mat4 world{};
-            Mat4 normalMat{};
-            BuildWorldAndNormal(obj.transform, world, normalMat);
-            const Vec4 wc = world * Vec4{localCenter.x, localCenter.y, localCenter.z, 1.0f};
-            const Vec3 worldCenter{wc.x, wc.y, wc.z};
-            const float worldRadius = localRadius * maxScale;
             if (!SphereIntersectsFrustum(vmFrustum, worldCenter, worldRadius)) {
                 continue;
             }

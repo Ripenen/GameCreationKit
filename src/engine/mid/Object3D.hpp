@@ -11,6 +11,26 @@
 
 namespace gck {
 
+#ifdef GCK_ENABLE_MCP
+struct McpObjectSource {
+    std::string name;
+    std::string assetPath;
+};
+
+// Copies are new instances. Vector reallocation must preserve identity.
+struct McpObjectId {
+    GCK_ENGINE_API McpObjectId() noexcept;
+    McpObjectId(const McpObjectId&) noexcept : McpObjectId() {}
+    McpObjectId& operator=(const McpObjectId&) noexcept { return *this; }
+    McpObjectId(McpObjectId&& other) noexcept : value(std::exchange(other.value, 0)) {}
+    McpObjectId& operator=(McpObjectId&& other) noexcept {
+        value = std::exchange(other.value, 0);
+        return *this;
+    }
+    std::uint64_t value;
+};
+#endif
+
 // Lightweight 3D scene object holding Transform3D, mesh handle, assigned Material
 // (which carries surface extensions like Illumination and Shadow), optional per-instance
 // color tint, and per-object extensions (such as RigidBody).
@@ -56,6 +76,10 @@ public:
 
     std::size_t ExtensionCount() const noexcept { return extensions_.Size(); }
 
+#ifdef GCK_ENABLE_MCP
+    McpObjectId mcpId;
+    std::shared_ptr<const McpObjectSource> mcpSource;
+#endif
     Transform3D transform{};
     std::shared_ptr<Material> material;
     Color3f colorTint{1.0f, 1.0f, 1.0f};

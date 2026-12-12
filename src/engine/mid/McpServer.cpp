@@ -1,7 +1,7 @@
 #include "mid/McpServer.hpp"
 
 #include "low/GpuContext.hpp"
-#include "mid/McpDebug.hpp"
+#include "mid/McpSceneInspector.hpp"
 #include "mid/McpVideoRecorder.hpp"
 
 #include <nlohmann/json.hpp>
@@ -17,6 +17,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <exception>
 #include <functional>
 #include <limits>
@@ -41,14 +42,7 @@ struct McpServer::Impl {
 
     void RunOnMainThread(std::stop_token stop, std::function<void(EngineContextView, IGame&)> fn) {
         std::unique_lock<std::mutex> lock(mutex);
-        const auto queueDeadline = std::chrono::steady_clock::now() + MainThreadTimeout;
-        while ((hasPendingTask.load(std::memory_order_acquire) || pendingTask) &&
-               !shuttingDown && !stop.stop_requested()) {
-            if (doneCv.wait_for(lock, std::chrono::milliseconds(5)) == std::cv_status::timeout &&
-                std::chrono::steady_clock::now() >= queueDeadline) {
-                throw std::runtime_error("Timed out waiting for previous MCP main-thread task");
-            }
-        }
+        // Serve dispatches serially. Only a task still in the slot can be cancelled.
         if (shuttingDown || stop.stop_requested()) {
             throw std::runtime_error("MCP server is shutting down");
         }
@@ -61,19 +55,17 @@ struct McpServer::Impl {
             PostMessageW(window, WM_NULL, 0, 0);
         }
 
-        const auto runDeadline = std::chrono::steady_clock::now() + MainThreadTimeout;
-        while (!taskComplete && !shuttingDown && !stop.stop_requested()) {
-            if (doneCv.wait_for(lock, std::chrono::milliseconds(5)) == std::cv_status::timeout &&
-                std::chrono::steady_clock::now() >= runDeadline) {
-                hasPendingTask.store(false, std::memory_order_release);
-                pendingTask = nullptr;
-                throw std::runtime_error("Timed out waiting for main thread (window may be minimized or stalled)");
-            }
+        const auto finished = [this] { return taskComplete || shuttingDown; };
+        if (!doneCv.wait_for(lock, MainThreadTimeout, finished) && !pendingTask) {
+            // ProcessMainThread already owns the callable. Keep its caller's stack
+            // alive until the main thread has finished using borrowed arguments.
+            doneCv.wait(lock, finished);
         }
-        if (shuttingDown || stop.stop_requested()) {
-            hasPendingTask.store(false, std::memory_order_release);
+        if (!taskComplete) {
             pendingTask = nullptr;
-            throw std::runtime_error("MCP server stopped while waiting for main thread");
+            hasPendingTask.store(false, std::memory_order_release);
+            throw std::runtime_error(shuttingDown ? "MCP server is shutting down" :
+                "Timed out waiting for main thread (window may be minimized or stalled)");
         }
         if (pendingError) {
             std::rethrow_exception(std::exchange(pendingError, nullptr));
@@ -92,12 +84,10 @@ struct McpServer::Impl {
 
         std::unique_lock<std::mutex> lock(mutex);
         const std::uint64_t target = frameCount.load(std::memory_order_acquire) + count;
-        const auto deadline = std::chrono::steady_clock::now() + WaitFramesTimeout;
-        while (frameCount.load(std::memory_order_acquire) < target && !shuttingDown && !stop.stop_requested()) {
-            if (frameCv.wait_for(lock, std::chrono::milliseconds(10)) == std::cv_status::timeout &&
-                std::chrono::steady_clock::now() >= deadline) {
-                throw std::runtime_error("Timed out waiting for frames (window may be minimized)");
-            }
+        if (!frameCv.wait_for(lock, WaitFramesTimeout, [&] {
+                return frameCount.load(std::memory_order_acquire) >= target || shuttingDown || stop.stop_requested();
+            })) {
+            throw std::runtime_error("Timed out waiting for frames (window may be minimized)");
         }
         if (shuttingDown || stop.stop_requested()) {
             throw std::runtime_error("MCP server stopped while waiting for frames");
@@ -132,6 +122,8 @@ struct McpServer::Impl {
     std::mutex mutex;
     std::mutex captureMutex;
     McpVideoRecorder videoRecorder;
+    McpSceneInspector scene;
+    std::vector<std::uint8_t> captureRows;
     std::condition_variable doneCv;
     std::condition_variable frameCv;
     std::atomic<bool> hasPendingTask{false};
@@ -265,24 +257,9 @@ struct ComApartment {
     ~ComApartment() { CoUninitialize(); }
 };
 
-std::string EncodePng(const FramePixels& pixels, std::optional<CropRect> region, std::uint32_t scale) {
-    if (pixels.width == 0 || pixels.height == 0) {
-        throw std::runtime_error("Captured frame has zero dimensions");
-    }
-    std::uint32_t srcX = 0;
-    std::uint32_t srcY = 0;
-    std::uint32_t srcW = pixels.width;
-    std::uint32_t srcH = pixels.height;
-    if (region) {
-        srcX = std::min(region->x, pixels.width - 1u);
-        srcY = std::min(region->y, pixels.height - 1u);
-        srcW = std::clamp(region->width, 1u, pixels.width - srcX);
-        srcH = std::clamp(region->height, 1u, pixels.height - srcY);
-    }
-
-    const std::uint32_t clampedScale = std::clamp(scale, 1u, 4u);
-    const std::uint32_t outW = srcW * clampedScale;
-    const std::uint32_t outH = srcH * clampedScale;
+std::string EncodePng(const FramePixels& pixels, std::uint32_t scale) {
+    const std::uint32_t outW = pixels.width * scale;
+    const std::uint32_t outH = pixels.height * scale;
 
     const ComApartment apartment;
     ComPtr<IWICImagingFactory> factory;
@@ -310,11 +287,11 @@ std::string EncodePng(const FramePixels& pixels, std::optional<CropRect> region,
     for (std::uint32_t top = 0; top < outH; top += RowsPerBatch) {
         const std::uint32_t count = std::min(RowsPerBatch, outH - top);
         for (std::uint32_t row = 0; row < count; ++row) {
-            const std::uint32_t sy = srcY + (top + row) / clampedScale;
+            const std::uint32_t sy = (top + row) / scale;
             const auto* rgbaRow = pixels.rgba + static_cast<std::size_t>(sy) * pixels.rowPitch;
             auto* bgr = rows.data() + static_cast<std::size_t>(row) * stride;
-            if (clampedScale == 1u) {
-                const auto* rgba = rgbaRow + static_cast<std::size_t>(srcX) * 4u;
+            if (scale == 1u) {
+                const auto* rgba = rgbaRow;
                 for (std::uint32_t x = 0; x < outW; ++x, rgba += 4, bgr += 3) {
                     bgr[0] = rgba[2];
                     bgr[1] = rgba[1];
@@ -322,7 +299,7 @@ std::string EncodePng(const FramePixels& pixels, std::optional<CropRect> region,
                 }
             } else {
                 for (std::uint32_t x = 0; x < outW; ++x, bgr += 3) {
-                    const std::uint32_t sx = srcX + x / clampedScale;
+                    const std::uint32_t sx = x / scale;
                     const auto* rgba = rgbaRow + static_cast<std::size_t>(sx) * 4u;
                     bgr[0] = rgba[2];
                     bgr[1] = rgba[1];
@@ -383,20 +360,8 @@ std::optional<DebugViewMode> ParseDebugView(std::string_view s) {
     return std::nullopt;
 }
 
-std::optional<Vec3> ParseVec3(const Json& arr) {
-    if (!arr.is_array() || arr.size() != 3 ||
-        !arr[0].is_number() || !arr[1].is_number() || !arr[2].is_number()) {
-        return std::nullopt;
-    }
-    const Vec3 v{arr[0].get<float>(), arr[1].get<float>(), arr[2].get<float>()};
-    if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) {
-        return std::nullopt;
-    }
-    return v;
-}
-
 Json StateToJson(const McpGameState& s) {
-    return {
+    Json data = {
         {"perf", {
             {"fps", s.perf.fps},
             {"frameTimeMs", s.perf.frameTimeMs},
@@ -421,19 +386,17 @@ Json StateToJson(const McpGameState& s) {
             {"shadowTriangles", s.render.shadowTriangles},
             {"localLightCount", s.render.localLightCount},
             {"particleCount", s.render.particleCount},
+            {"skinnedDispatches", s.render.skinnedDispatches},
+            {"skinnedVertices", s.render.skinnedVertices},
         }},
         {"settings", {
-            {"preset", GraphicsPresetToString(s.settings.preset)},
             {"msaa", MsaaModeToString(s.settings.msaa)},
             {"postAa", PostAaModeToString(s.settings.postAa)},
             {"shadows", ShadowQualityToString(s.settings.shadows)},
-            {"lodQuality", LodQualityToString(s.settings.lodQuality)},
-            {"renderScale", s.settings.renderScale},
             {"ssao", s.settings.ssaoEnabled},
             {"bloom", s.settings.bloomEnabled},
             {"wireframe", s.wireframe},
             {"debugView", DebugViewToStr(s.debugView)},
-            {"showPerfWindow", s.showPerfWindow},
             {"cursorLocked", s.cursorLocked},
         }},
         {"camera", {
@@ -443,20 +406,26 @@ Json StateToJson(const McpGameState& s) {
             {"fovYRadians", s.cameraFovY},
             {"freeCamera", s.freeCamera},
         }},
-        {"player", {
-            {"inVehicle", s.inVehicle},
-            {"position", Json::array({s.playerPos.x, s.playerPos.y, s.playerPos.z})},
-        }},
-        {"vehicle", {
-            {"position", Json::array({s.vehiclePos.x, s.vehiclePos.y, s.vehiclePos.z})},
-            {"speedMps", s.vehicleSpeedMps},
-        }},
         {"sun", {
             {"angleRadians", s.sunAngle},
             {"direction", Json::array({s.sunDir.x, s.sunDir.y, s.sunDir.z})},
             {"orbitEnabled", s.sunOrbitEnabled},
         }},
     };
+    auto& settings = data["settings"];
+    if (s.rendererLodBias) {
+        settings["lodBias"] = *s.rendererLodBias;
+    } else {
+        settings["preset"] = GraphicsPresetToString(s.settings.preset);
+        settings["lodQuality"] = LodQualityToString(s.settings.lodQuality);
+        settings["renderScale"] = s.settings.renderScale;
+        settings["showPerfWindow"] = s.showPerfWindow;
+        data["player"] = {{"inVehicle", s.inVehicle},
+            {"position", Json::array({s.playerPos.x, s.playerPos.y, s.playerPos.z})}};
+        data["vehicle"] = {{"position", Json::array({s.vehiclePos.x, s.vehiclePos.y, s.vehiclePos.z})},
+            {"speedMps", s.vehicleSpeedMps}};
+    }
+    return data;
 }
 
 Json Error(const Json& id, int code, const char* message) {
@@ -468,6 +437,11 @@ Json ToolErrorResult(const std::exception& error) {
         {"isError", true},
         {"content", Json::array({{{"type", "text"}, {"text", error.what()}}})},
     };
+}
+
+void SetJsonResult(Json& result, Json data) {
+    result["content"] = Json::array({{{"type", "text"}, {"text", data.dump()}}});
+    result["structuredContent"] = std::move(data);
 }
 
 Json BuildToolList() {
@@ -547,14 +521,14 @@ Json BuildToolList() {
 
     const Json getStatsTool = {
         {"name", GetStatsTool},
-        {"description", "Query current FPS/GPU/CPU telemetry (including p99/max spikes), RenderStats3D, settings, camera, vehicle, and sun state"},
+        {"description", "Query renderer performance, settings, camera and sunlight. Game-specific fields depend on the host."},
         {"inputSchema", {{"type", "object"}, {"additionalProperties", false}}},
         {"annotations", {{"readOnlyHint", true}}},
     };
 
     const Json setCameraTool = {
         {"name", SetCameraTool},
-        {"description", "Switch camera mode (free/player/vehicle) or position/orient camera and player cleanly"},
+        {"description", "Override render camera with free mode. Player restores game control. Vehicle requires game support."},
         {"inputSchema", {
             {"type", "object"},
             {"properties", {
@@ -571,7 +545,7 @@ Json BuildToolList() {
 
     const Json setSettingsTool = {
         {"name", SetSettingsTool},
-        {"description", "Modify runtime graphics, post-process, wireframe, debugView, or HUD flags"},
+        {"description", "Modify renderer settings. Presets, renderScale, HUD, cursor and persistence require game support."},
         {"inputSchema", {
             {"type", "object"},
             {"properties", {
@@ -623,7 +597,7 @@ Json BuildToolList() {
         }},
     };
 
-    return Json::array({
+    auto tools = Json::array({
         captureTool,
         pressKeyTool,
         mouseInputTool,
@@ -634,6 +608,8 @@ Json BuildToolList() {
         setSunTool,
         recordVideoTool,
     });
+    McpSceneRequest::AppendTools(tools);
+    return tools;
 }
 
 } // namespace
@@ -645,7 +621,7 @@ bool McpServer::Impl::HandleCaptureFrame(const Json& id, const Json& args, std::
     std::optional<std::string> debugViewName;
     for (const auto& [argKey, argVal] : args.items()) {
         if (argKey == "region") {
-            if (!argVal.is_object() || !argVal.contains("x") || !argVal.contains("y") ||
+            if (!argVal.is_object() || argVal.size() != 4 || !argVal.contains("x") || !argVal.contains("y") ||
                 !argVal.contains("width") || !argVal.contains("height") ||
                 !argVal["x"].is_number_integer() || !argVal["y"].is_number_integer() ||
                 !argVal["width"].is_number_integer() || !argVal["height"].is_number_integer()) {
@@ -722,11 +698,12 @@ bool McpServer::Impl::HandleCaptureFrame(const Json& id, const Json& args, std::
         if (debugViewName) {
             RunOnMainThread(stop, [&guard, &debugViewName](EngineContextView engine, IGame& game) {
                 McpGameState current{};
-                if (game.QueryMcpState(engine, current)) {
-                    guard.prevWireframe = current.wireframe;
-                    guard.prevView = current.debugView;
-                    guard.active = true;
+                if (!game.QueryMcpState(engine, current) && !guard.impl.scene.ReadState(engine.window, current)) {
+                    throw std::runtime_error("Cannot restore debug view without scene state");
                 }
+                guard.prevWireframe = current.wireframe;
+                guard.prevView = current.debugView;
+                guard.active = true;
                 McpSettingsCommand overrideCmd{};
                 if (*debugViewName == "wireframe") {
                     overrideCmd.wireframe = true;
@@ -740,13 +717,39 @@ bool McpServer::Impl::HandleCaptureFrame(const Json& id, const Json& args, std::
             WaitFrames(stop, 2u);
         }
 
+        // Only a concurrent video reader needs the mapped buffer back before PNG encoding.
+        const bool recording = videoRecorder.IsRecording();
         std::string image;
+        FramePixels snapshot{};
         {
-            const std::lock_guard<std::mutex> capLock(captureMutex);
-            gpu.CaptureFrame(stop, [&image, region, scale](const FramePixels& pixels) {
-                image = EncodePng(pixels, region, scale);
+            std::unique_lock lock(captureMutex, std::defer_lock);
+            if (recording) lock.lock();
+            gpu.CaptureFrame(stop, [&](const FramePixels& pixels) {
+                if (!pixels.width || !pixels.height) {
+                    throw std::runtime_error("Captured frame has zero dimensions");
+                }
+                snapshot = pixels;
+                if (region) {
+                    const auto x = std::min(region->x, pixels.width - 1u);
+                    const auto y = std::min(region->y, pixels.height - 1u);
+                    snapshot.rgba += static_cast<std::size_t>(y) * pixels.rowPitch + x * 4u;
+                    snapshot.width = std::min(region->width, pixels.width - x);
+                    snapshot.height = std::min(region->height, pixels.height - y);
+                }
+                if (!recording) {
+                    image = EncodePng(snapshot, scale);
+                    return;
+                }
+                const auto stride = snapshot.width * 4u;
+                captureRows.resize(static_cast<std::size_t>(stride) * snapshot.height);
+                for (std::size_t row = 0; row < snapshot.height; ++row) {
+                    std::memcpy(captureRows.data() + row * stride, snapshot.rgba + row * snapshot.rowPitch, stride);
+                }
+                snapshot.rgba = captureRows.data();
+                snapshot.rowPitch = stride;
             });
         }
+        if (recording) image = EncodePng(snapshot, scale);
         outResult["content"] = Json::array();
         outResult["content"].push_back({{"type", "image"}, {"mimeType", "image/png"}, {"data", std::move(image)}});
     } catch (const std::exception& error) {
@@ -913,16 +916,12 @@ bool McpServer::Impl::HandleGetStats(const Json& id, const Json& args, std::stop
     }
     try {
         McpGameState state{};
-        bool ok = false;
-        RunOnMainThread(stop, [&state, &ok](EngineContextView engine, IGame& game) {
-            ok = game.QueryMcpState(engine, state);
+        RunOnMainThread(stop, [&](EngineContextView engine, IGame& game) {
+            if (!game.QueryMcpState(engine, state) && !scene.ReadState(engine.window, state)) {
+                throw std::runtime_error("Game state unavailable");
+            }
         });
-        if (!ok) {
-            outResult["isError"] = true;
-            outResult["content"] = Json::array({{{"type", "text"}, {"text", "Game state unavailable"}}});
-        } else {
-            outResult["content"] = Json::array({{{"type", "text"}, {"text", StateToJson(state).dump()}}});
-        }
+        SetJsonResult(outResult, StateToJson(state));
     } catch (const std::exception& error) {
         outResult.update(ToolErrorResult(error));
     }
@@ -941,10 +940,10 @@ bool McpServer::Impl::HandleSetCamera(const Json& id, const Json& args, std::sto
             else if (m == "vehicle") cmd.mode = McpCameraCommand::Mode::Vehicle;
             else { outError = Error(id, -32602, "Unsupported camera mode"); return false; }
         } else if (argKey == "position") {
-            cmd.position = ParseVec3(argVal);
+            cmd.position = ParseMcpVec3(argVal);
             if (!cmd.position) { outError = Error(id, -32602, "'position' must be finite [x, y, z]"); return false; }
         } else if (argKey == "lookAt") {
-            cmd.lookAt = ParseVec3(argVal);
+            cmd.lookAt = ParseMcpVec3(argVal);
             if (!cmd.lookAt) { outError = Error(id, -32602, "'lookAt' must be finite [x, y, z]"); return false; }
         } else if (argKey == "yaw") {
             if (!argVal.is_number() || !std::isfinite(argVal.get<float>())) {
@@ -1264,6 +1263,9 @@ Json McpServer::Impl::HandleRequest(std::string_view line, std::stop_token stop,
             return Error(id, -32602, "Expected an object for arguments");
         }
 
+        if (args.empty() && (toolName == SetCameraTool || toolName == SetSettingsTool || toolName == SetSunTool)) {
+            return Error(id, -32602, "Expected at least one setting");
+        }
         Json err;
         bool ok = false;
         if (toolName == CaptureTool) ok = HandleCaptureFrame(id, args, stop, result, err);
@@ -1275,7 +1277,22 @@ Json McpServer::Impl::HandleRequest(std::string_view line, std::stop_token stop,
         else if (toolName == SetSettingsTool) ok = HandleSetSettings(id, args, stop, result, err);
         else if (toolName == SetSunTool) ok = HandleSetSun(id, args, stop, result, err);
         else if (toolName == RecordVideoTool) ok = HandleRecordVideo(id, args, result, err);
-        else return Error(id, -32602, "Unknown tool");
+        else {
+            try {
+                auto sceneRequest = McpSceneRequest::Parse(toolName, args);
+                RunOnMainThread(stop, [this, sceneRequest](EngineContextView engine, IGame&) {
+                    sceneRequest->window = engine.window.ClientSize();
+                    scene.pending = sceneRequest;
+                });
+                WaitFrames(stop, 1);
+                SetJsonResult(result, sceneRequest->Result());
+            } catch (const std::invalid_argument& error) {
+                return Error(id, -32602, error.what());
+            } catch (const std::exception& error) {
+                result.update(ToolErrorResult(error));
+            }
+            ok = true;
+        }
 
         if (!ok) {
             return err;
@@ -1368,13 +1385,13 @@ McpServer::McpServer(GpuContext& gpu, void* windowHandle)
             PostMessageW(implPtr->window, WM_CLOSE, 0, 0);
         }
     });
+    McpSceneInspector::current = &impl_->scene;
 }
 
 McpServer::~McpServer() {
     if (!impl_) {
         return;
     }
-    impl_->videoRecorder.Stop();
     {
         const std::lock_guard<std::mutex> lock(impl_->mutex);
         impl_->shuttingDown = true;
@@ -1390,6 +1407,8 @@ McpServer::~McpServer() {
         } while (WaitForSingleObject(thread, 10) == WAIT_TIMEOUT);
         impl_->worker.join();
     }
+    if (McpSceneInspector::current == &impl_->scene) McpSceneInspector::current = nullptr;
+    impl_->videoRecorder.Stop();
 }
 
 void McpServer::ProcessMainThread(EngineContextView engine, IGame& game) {
@@ -1425,6 +1444,9 @@ void McpServer::ProcessMainThread(EngineContextView engine, IGame& game) {
 void McpServer::OnFramePresented() noexcept {
     if (!impl_) {
         return;
+    }
+    if (McpSceneInspector::current == &impl_->scene) {
+        impl_->scene.EndFrame(impl_->gpu.LastGpuFrameTimeMs());
     }
     impl_->frameCount.fetch_add(1, std::memory_order_release);
     if (impl_->frameWaiters.load(std::memory_order_acquire) == 0u) {

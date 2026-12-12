@@ -78,6 +78,7 @@ string(TOUPPER "${CMAKE_BUILD_TYPE}" gck_build_type)
 if(GCK_ENABLE_MCP AND (CMAKE_CONFIGURATION_TYPES OR gck_build_type STREQUAL "DEBUG"))
     target_sources(Engine PRIVATE
         "$<$<CONFIG:Debug>:mid/McpServer.cpp>"
+        "$<$<CONFIG:Debug>:mid/McpSceneInspector.cpp>"
         "$<$<CONFIG:Debug>:mid/McpVideoRecorder.cpp>"
     )
     target_compile_definitions(Engine PUBLIC "$<$<CONFIG:Debug>:GCK_ENABLE_MCP>")

@@ -550,6 +550,10 @@ Model3D Model3D::CommitGpu(SceneRenderer3D& renderer, PreparedModel3D&& prepared
             .name = std::move(src.name),
             .skinIndex = src.skinIndex,
         });
+#ifdef GCK_ENABLE_MCP
+        auto& part = model.parts_.back();
+        part.mcpSource = std::make_shared<McpObjectSource>(part.name, data->cookedPath);
+#endif
     }
 
     model.skeletons_ = std::move(data->skeletons);
@@ -574,6 +578,9 @@ std::size_t Model3D::AppendInstances(std::vector<Object3D>& outObjects, const Tr
     for (const ModelPart3D& part : parts_) {
         outObjects.emplace_back(
             part.mesh, CombineTransform3D(rootTransform, part.localTransform), part.material, colorTint);
+#ifdef GCK_ENABLE_MCP
+        outObjects.back().mcpSource = part.mcpSource;
+#endif
     }
     return firstIndex;
 }

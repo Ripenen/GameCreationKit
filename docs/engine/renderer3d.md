@@ -77,6 +77,15 @@
 
 ---
 
+## `src/engine/mid/renderer3d/ObjectGeometry.hpp`
+
+`gck::detail3d::ObjectGeometry` содержит матрицы мира и нормалей, центр и радиус ограничивающей сферы в мировых координатах и указатель на активную позу. Общий расчёт используется при отсечении объектов сцены и viewmodel, а также при выборе через MCP.
+
+- `inline void BuildWorldAndNormal(const Transform3D& t, Mat4& outWorld, Mat4& outNormal) noexcept` — вычисляет обе матрицы за одно преобразование кватерниона.
+- `inline bool BuildObjectGeometry(const Object3D& obj, const GpuMesh& mesh, const Transform3D& transform, ObjectGeometry& out) noexcept` — учитывает максимальный модуль масштаба, границы позы и запас для скиннинга. Возвращает `false` при вырожденном масштабе по всем осям.
+
+---
+
 ## `src/engine/mid/renderer3d/ParticleRenderer3D.hpp`
 
 **Назначение:** Инстансированный MSAA HDR рендерер 3D-биллборд частиц (раздельные батчи `Alpha` с back-to-front сортировкой и `Additive`) поверх `ConstantRingBuffer` и `MappedStructuredRingBuffer`, разделяющий общий пул дескрипторов и массив текстур материалов с `SceneRenderer3D`.  

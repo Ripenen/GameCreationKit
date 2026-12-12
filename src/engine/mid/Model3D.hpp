@@ -25,6 +25,9 @@ struct ModelPart3D {
     Transform3D localTransform{};
     std::string name;
     std::int32_t skinIndex = -1;
+#ifdef GCK_ENABLE_MCP
+    std::shared_ptr<const McpObjectSource> mcpSource;
+#endif
 };
 
 struct ModelLoadOptions {
