@@ -2,6 +2,7 @@
 
 #include "low/GpuContext.hpp"
 #include "mid/McpDebug.hpp"
+#include "mid/McpVideoRecorder.hpp"
 
 #include <nlohmann/json.hpp>
 #include <windows.h>
@@ -122,11 +123,15 @@ struct McpServer::Impl {
         nlohmann::json& outResult, nlohmann::json& outError);
     bool HandleSetSun(const nlohmann::json& id, const nlohmann::json& args, std::stop_token stop,
         nlohmann::json& outResult, nlohmann::json& outError);
+    bool HandleRecordVideo(const nlohmann::json& id, const nlohmann::json& args,
+        nlohmann::json& outResult, nlohmann::json& outError);
 
     GpuContext& gpu;
     HWND window = nullptr;
 
     std::mutex mutex;
+    std::mutex captureMutex;
+    McpVideoRecorder videoRecorder;
     std::condition_variable doneCv;
     std::condition_variable frameCv;
     std::atomic<bool> hasPendingTask{false};
@@ -157,6 +162,7 @@ constexpr char GetStatsTool[] = "get_stats";
 constexpr char SetCameraTool[] = "set_camera";
 constexpr char SetSettingsTool[] = "set_settings";
 constexpr char SetSunTool[] = "set_sun";
+constexpr char RecordVideoTool[] = "record_video";
 
 struct CropRect {
     std::uint32_t x = 0;
@@ -600,6 +606,23 @@ Json BuildToolList() {
         }},
     };
 
+    const Json recordVideoTool = {
+        {"name", RecordVideoTool},
+        {"description", "Record live gameplay frames to an H.264 MP4 video without blocking input tools (action: start, stop, status)"},
+        {"inputSchema", {
+            {"type", "object"},
+            {"properties", {
+                {"action", {{"type", "string"}, {"enum", Json::array({"start", "stop", "status"})}}},
+                {"output_path", {{"type", "string"}, {"description", "Destination .mp4 file path (required for action='start')"}}},
+                {"fps", {{"type", "integer"}, {"minimum", 5}, {"maximum", 60}, {"default", 20}}},
+                {"scale", {{"type", "integer"}, {"minimum", 1}, {"maximum", 4}, {"default", 2}}},
+                {"max_seconds", {{"type", "number"}, {"minimum", 1}, {"maximum", 120}, {"default", 30}}},
+            }},
+            {"required", Json::array({"action"})},
+            {"additionalProperties", false},
+        }},
+    };
+
     return Json::array({
         captureTool,
         pressKeyTool,
@@ -609,6 +632,7 @@ Json BuildToolList() {
         setCameraTool,
         setSettingsTool,
         setSunTool,
+        recordVideoTool,
     });
 }
 
@@ -717,9 +741,12 @@ bool McpServer::Impl::HandleCaptureFrame(const Json& id, const Json& args, std::
         }
 
         std::string image;
-        gpu.CaptureFrame(stop, [&image, region, scale](const FramePixels& pixels) {
-            image = EncodePng(pixels, region, scale);
-        });
+        {
+            const std::lock_guard<std::mutex> capLock(captureMutex);
+            gpu.CaptureFrame(stop, [&image, region, scale](const FramePixels& pixels) {
+                image = EncodePng(pixels, region, scale);
+            });
+        }
         outResult["content"] = Json::array();
         outResult["content"].push_back({{"type", "image"}, {"mimeType", "image/png"}, {"data", std::move(image)}});
     } catch (const std::exception& error) {
@@ -1066,6 +1093,107 @@ bool McpServer::Impl::HandleSetSun(const Json& id, const Json& args, std::stop_t
     return true;
 }
 
+bool McpServer::Impl::HandleRecordVideo(const Json& id, const Json& args,
+    Json& outResult, Json& outError) {
+    if (!args.contains("action") || !args["action"].is_string()) {
+        outError = Error(id, -32602, "record_video requires a string 'action' ('start', 'stop', or 'status')");
+        return false;
+    }
+    const std::string action = ToLowerAscii(args["action"].get_ref<const std::string&>());
+    if (action != "start" && action != "stop" && action != "status") {
+        outError = Error(id, -32602, "record_video 'action' must be 'start', 'stop', or 'status'");
+        return false;
+    }
+
+    VideoRecordOptions opts{};
+    for (const auto& [argKey, argVal] : args.items()) {
+        if (argKey == "action") {
+            continue;
+        } else if (argKey == "output_path") {
+            if (!argVal.is_string()) {
+                outError = Error(id, -32602, "record_video 'output_path' must be a string");
+                return false;
+            }
+            opts.outputPath = argVal.get<std::string>();
+        } else if (argKey == "fps") {
+            if (!argVal.is_number_integer()) {
+                outError = Error(id, -32602, "record_video 'fps' must be an integer");
+                return false;
+            }
+            const auto v = argVal.get<std::int64_t>();
+            if (v < 5 || v > 60) {
+                outError = Error(id, -32602, "record_video 'fps' must be in 5..60");
+                return false;
+            }
+            opts.fps = static_cast<std::uint32_t>(v);
+        } else if (argKey == "scale") {
+            if (!argVal.is_number_integer()) {
+                outError = Error(id, -32602, "record_video 'scale' must be an integer");
+                return false;
+            }
+            const auto v = argVal.get<std::int64_t>();
+            if (v < 1 || v > 4) {
+                outError = Error(id, -32602, "record_video 'scale' must be in 1..4");
+                return false;
+            }
+            opts.scale = static_cast<std::uint32_t>(v);
+        } else if (argKey == "max_seconds") {
+            if (!argVal.is_number() || !std::isfinite(argVal.get<float>())) {
+                outError = Error(id, -32602, "record_video 'max_seconds' must be a finite number");
+                return false;
+            }
+            const float v = argVal.get<float>();
+            if (v < 1.0f || v > 120.0f) {
+                outError = Error(id, -32602, "record_video 'max_seconds' must be in 1..120");
+                return false;
+            }
+            opts.maxSeconds = v;
+        } else {
+            outError = Error(id, -32602, "Unexpected argument for record_video");
+            return false;
+        }
+    }
+
+    const auto formatStats = [](const VideoRecordStats& st) {
+        Json j = {
+            {"recording", st.recording},
+            {"outputPath", st.outputPath},
+            {"width", st.width},
+            {"height", st.height},
+            {"fps", st.fps},
+            {"frames", st.frames},
+            {"durationSeconds", st.durationSeconds},
+            {"fileBytes", st.fileBytes},
+        };
+        if (!st.lastError.empty()) {
+            j["error"] = st.lastError;
+        }
+        return j;
+    };
+
+    try {
+        if (action == "start") {
+            if (opts.outputPath.empty()) {
+                outError = Error(id, -32602, "record_video action='start' requires 'output_path'");
+                return false;
+            }
+            videoRecorder.Start(gpu, captureMutex, opts);
+            outResult["content"] = Json::array({{{"type", "text"}, {"text", formatStats(videoRecorder.Status()).dump()}}});
+        } else if (action == "stop") {
+            const VideoRecordStats st = videoRecorder.Stop();
+            if (!st.lastError.empty()) {
+                throw std::runtime_error(st.lastError);
+            }
+            outResult["content"] = Json::array({{{"type", "text"}, {"text", formatStats(st).dump()}}});
+        } else {
+            outResult["content"] = Json::array({{{"type", "text"}, {"text", formatStats(videoRecorder.Status()).dump()}}});
+        }
+    } catch (const std::exception& error) {
+        outResult.update(ToolErrorResult(error));
+    }
+    return true;
+}
+
 Json McpServer::Impl::HandleRequest(std::string_view line, std::stop_token stop, bool& initialized) {
     const auto request = Json::parse(line, nullptr, false);
     if (request.is_discarded()) {
@@ -1146,6 +1274,7 @@ Json McpServer::Impl::HandleRequest(std::string_view line, std::stop_token stop,
         else if (toolName == SetCameraTool) ok = HandleSetCamera(id, args, stop, result, err);
         else if (toolName == SetSettingsTool) ok = HandleSetSettings(id, args, stop, result, err);
         else if (toolName == SetSunTool) ok = HandleSetSun(id, args, stop, result, err);
+        else if (toolName == RecordVideoTool) ok = HandleRecordVideo(id, args, result, err);
         else return Error(id, -32602, "Unknown tool");
 
         if (!ok) {
@@ -1245,6 +1374,7 @@ McpServer::~McpServer() {
     if (!impl_) {
         return;
     }
+    impl_->videoRecorder.Stop();
     {
         const std::lock_guard<std::mutex> lock(impl_->mutex);
         impl_->shuttingDown = true;

@@ -76,10 +76,13 @@ target_link_libraries(Engine
 
 string(TOUPPER "${CMAKE_BUILD_TYPE}" gck_build_type)
 if(GCK_ENABLE_MCP AND (CMAKE_CONFIGURATION_TYPES OR gck_build_type STREQUAL "DEBUG"))
-    target_sources(Engine PRIVATE "$<$<CONFIG:Debug>:mid/McpServer.cpp>")
+    target_sources(Engine PRIVATE
+        "$<$<CONFIG:Debug>:mid/McpServer.cpp>"
+        "$<$<CONFIG:Debug>:mid/McpVideoRecorder.cpp>"
+    )
     target_compile_definitions(Engine PUBLIC "$<$<CONFIG:Debug>:GCK_ENABLE_MCP>")
     target_link_libraries(Engine PRIVATE
-        "$<$<CONFIG:Debug>:nlohmann_json::nlohmann_json;windowscodecs;ole32;crypt32>"
+        "$<$<CONFIG:Debug>:nlohmann_json::nlohmann_json;windowscodecs;ole32;crypt32;mfplat;mfreadwrite;mfuuid>"
     )
 endif()
 
