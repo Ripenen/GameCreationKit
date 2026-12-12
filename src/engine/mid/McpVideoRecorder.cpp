@@ -1,6 +1,7 @@
 #include "mid/McpVideoRecorder.hpp"
 
 #include "low/GpuContext.hpp"
+#include "mid/Audio.hpp"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -113,8 +114,43 @@ void DownscaleRgbaToTopDownBgrx(const FramePixels& src, std::uint32_t scale,
     }
 }
 
+bool TryAddAacAudioStream(IMFSinkWriter* writer, std::uint32_t sampleRate, std::uint32_t channels,
+    DWORD& outAudioStreamIdx) noexcept {
+    if (!writer || (sampleRate != 44100u && sampleRate != 48000u) || (channels != 1u && channels != 2u)) {
+        return false;
+    }
+    ComPtr<IMFMediaType> outType;
+    if (FAILED(MFCreateMediaType(&outType))) return false;
+    if (FAILED(outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio))) return false;
+    if (FAILED(outType->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC))) return false;
+    if (FAILED(outType->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16u))) return false;
+    if (FAILED(outType->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, sampleRate))) return false;
+    if (FAILED(outType->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, channels))) return false;
+    if (FAILED(outType->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24000u))) return false;
+    if (FAILED(outType->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE, 0u))) return false;
+
+    DWORD streamIdx = 0;
+    if (FAILED(writer->AddStream(outType.Get(), &streamIdx))) return false;
+
+    ComPtr<IMFMediaType> inType;
+    if (FAILED(MFCreateMediaType(&inType))) return false;
+    if (FAILED(inType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio))) return false;
+    if (FAILED(inType->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM))) return false;
+    if (FAILED(inType->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16u))) return false;
+    if (FAILED(inType->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, sampleRate))) return false;
+    if (FAILED(inType->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, channels))) return false;
+    const UINT32 blockAlign = channels * 2u;
+    if (FAILED(inType->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, blockAlign))) return false;
+    if (FAILED(inType->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, sampleRate * blockAlign))) return false;
+
+    if (FAILED(writer->SetInputMediaType(streamIdx, inType.Get(), nullptr))) return false;
+    outAudioStreamIdx = streamIdx;
+    return true;
+}
+
 void InitSinkWriter(const std::wstring& pathW, std::uint32_t width, std::uint32_t height, std::uint32_t fps,
-    ComPtr<IMFSinkWriter>& outWriter, DWORD& outStreamIdx) {
+    std::uint32_t audioRate, std::uint32_t audioChannels,
+    ComPtr<IMFSinkWriter>& outWriter, DWORD& outStreamIdx, bool& outHasAudio, DWORD& outAudioStreamIdx) {
     ComPtr<IMFAttributes> attrs;
     CheckHr(MFCreateAttributes(&attrs, 2), "MFCreateAttributes failed");
     CheckHr(attrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE), "Set hardware transforms failed");
@@ -145,8 +181,55 @@ void InitSinkWriter(const std::wstring& pathW, std::uint32_t width, std::uint32_
     CheckHr(MFSetAttributeRatio(inType.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1u, 1u), "Set in aspect failed");
     CheckHr(outWriter->SetInputMediaType(outStreamIdx, inType.Get(), nullptr), "SetInputMediaType failed");
 
+    outHasAudio = TryAddAacAudioStream(outWriter.Get(), audioRate, audioChannels, outAudioStreamIdx);
+
     CheckHr(outWriter->BeginWriting(), "SinkWriter BeginWriting failed");
 }
+
+void WriteAudioPcm(IMFSinkWriter* writer, DWORD audioStreamIdx, const std::vector<std::int16_t>& pcm,
+    std::uint32_t sampleRate, std::uint32_t channels, std::uint64_t& audioFramesWritten) {
+    if (!writer || pcm.empty() || sampleRate == 0u || channels == 0u) {
+        return;
+    }
+    const std::uint64_t frameCount = pcm.size() / channels;
+    if (frameCount == 0u) {
+        return;
+    }
+    const DWORD byteCount = static_cast<DWORD>(frameCount * channels * sizeof(std::int16_t));
+    ComPtr<IMFMediaBuffer> buffer;
+    CheckHr(MFCreateMemoryBuffer(byteCount, &buffer), "MFCreateMemoryBuffer(audio) failed");
+
+    BYTE* dst = nullptr;
+    CheckHr(buffer->Lock(&dst, nullptr, nullptr), "IMFMediaBuffer::Lock(audio) failed");
+    std::memcpy(dst, pcm.data(), byteCount);
+    CheckHr(buffer->Unlock(), "IMFMediaBuffer::Unlock(audio) failed");
+    CheckHr(buffer->SetCurrentLength(byteCount), "IMFMediaBuffer::SetCurrentLength(audio) failed");
+
+    const LONGLONG pts100ns = static_cast<LONGLONG>((audioFramesWritten * 10'000'000ULL) / sampleRate);
+    const LONGLONG dur100ns = static_cast<LONGLONG>((frameCount * 10'000'000ULL) / sampleRate);
+
+    ComPtr<IMFSample> sample;
+    CheckHr(MFCreateSample(&sample), "MFCreateSample(audio) failed");
+    CheckHr(sample->AddBuffer(buffer.Get()), "IMFSample::AddBuffer(audio) failed");
+    CheckHr(sample->SetSampleTime(pts100ns), "IMFSample::SetSampleTime(audio) failed");
+    CheckHr(sample->SetSampleDuration(dur100ns), "IMFSample::SetSampleDuration(audio) failed");
+    CheckHr(writer->WriteSample(audioStreamIdx, sample.Get()), "IMFSinkWriter::WriteSample(audio) failed");
+    audioFramesWritten += frameCount;
+}
+
+struct ScopedAudioTap {
+    std::uint32_t sampleRate = 48000u;
+    std::uint32_t channels = 2u;
+
+    ScopedAudioTap() noexcept {
+        BeginMcpAudioTap(sampleRate, channels);
+    }
+    ~ScopedAudioTap() noexcept {
+        EndMcpAudioTap();
+    }
+    ScopedAudioTap(const ScopedAudioTap&) = delete;
+    ScopedAudioTap& operator=(const ScopedAudioTap&) = delete;
+};
 
 void WriteVideoFrame(IMFSinkWriter* writer, DWORD streamIdx, const std::vector<std::uint8_t>& bgrx,
     LONGLONG sampleTime100ns, LONGLONG duration100ns) {
@@ -228,12 +311,12 @@ void McpVideoRecorder::RecordLoop(std::stop_token stop, GpuContext& gpu, std::mu
     const LONGLONG frameDuration100ns = 10'000'000LL / static_cast<LONGLONG>(fps);
     const auto framePeriod = std::chrono::microseconds(1'000'000LL / static_cast<long long>(fps));
 
-    ComPtr<IMFSinkWriter> writer;
-    DWORD streamIdx = 0;
     std::uint32_t outW = 0;
     std::uint32_t outH = 0;
     std::uint64_t framesWritten = 0;
+    std::uint64_t audioFramesWritten = 0;
     std::vector<std::uint8_t> bgrx;
+    std::vector<std::int16_t> audioPcm;
     std::string errorMsg;
 
     const auto startClock = std::chrono::steady_clock::now();
@@ -241,6 +324,11 @@ void McpVideoRecorder::RecordLoop(std::stop_token stop, GpuContext& gpu, std::mu
 
     try {
         ScopedMf mf;
+        ScopedAudioTap audioTap;
+        ComPtr<IMFSinkWriter> writer;
+        DWORD streamIdx = 0;
+        DWORD audioStreamIdx = 0;
+        bool hasAudioStream = false;
         const std::wstring pathW = Utf8ToWide(options.outputPath);
 
         while (!stop.stop_requested()) {
@@ -250,13 +338,17 @@ void McpVideoRecorder::RecordLoop(std::stop_token stop, GpuContext& gpu, std::mu
                 break;
             }
 
-            {
+            try {
                 const std::lock_guard<std::mutex> capLock(captureMutex);
                 gpu.CaptureFrame(stop, [&](const FramePixels& pixels) {
                     if (!writer) {
                         outW = std::max(2u, (pixels.width / scale) & ~1u);
                         outH = std::max(2u, (pixels.height / scale) & ~1u);
-                        InitSinkWriter(pathW, outW, outH, fps, writer, streamIdx);
+                        InitSinkWriter(pathW, outW, outH, fps, audioTap.sampleRate, audioTap.channels,
+                            writer, streamIdx, hasAudioStream, audioStreamIdx);
+                        audioPcm.clear();
+                        DrainMcpAudioTap(audioPcm); // Align audio start with first captured video frame
+                        audioPcm.clear();
                         const std::lock_guard<std::mutex> lock(stateMutex_);
                         stats_.width = outW;
                         stats_.height = outH;
@@ -265,6 +357,11 @@ void McpVideoRecorder::RecordLoop(std::stop_token stop, GpuContext& gpu, std::mu
                         DownscaleRgbaToTopDownBgrx(pixels, scale, outW, outH, bgrx);
                     }
                 });
+            } catch (const std::exception&) {
+                if (stop.stop_requested()) {
+                    break;
+                }
+                throw;
             }
 
             if (stop.stop_requested()) {
@@ -276,6 +373,12 @@ void McpVideoRecorder::RecordLoop(std::stop_token stop, GpuContext& gpu, std::mu
                         std::chrono::steady_clock::now() - startClock).count() / 100LL);
                 WriteVideoFrame(writer.Get(), streamIdx, bgrx, pts100ns, frameDuration100ns);
                 ++framesWritten;
+                if (hasAudioStream) {
+                    audioPcm.clear();
+                    DrainMcpAudioTap(audioPcm);
+                    WriteAudioPcm(writer.Get(), audioStreamIdx, audioPcm,
+                        audioTap.sampleRate, audioTap.channels, audioFramesWritten);
+                }
                 const std::lock_guard<std::mutex> lock(stateMutex_);
                 stats_.frames = framesWritten;
                 stats_.durationSeconds = static_cast<double>(pts100ns + frameDuration100ns) / 1e7;
@@ -298,14 +401,19 @@ void McpVideoRecorder::RecordLoop(std::stop_token stop, GpuContext& gpu, std::mu
             }
         }
 
+        if (writer && hasAudioStream && framesWritten > 0) {
+            audioPcm.clear();
+            DrainMcpAudioTap(audioPcm);
+            WriteAudioPcm(writer.Get(), audioStreamIdx, audioPcm,
+                audioTap.sampleRate, audioTap.channels, audioFramesWritten);
+        }
         if (writer && framesWritten > 0) {
             CheckHr(writer->Finalize(), "IMFSinkWriter::Finalize failed");
         }
+        writer.Reset();
     } catch (const std::exception& ex) {
         errorMsg = ex.what();
     }
-
-    writer.Reset();
 
     std::uint64_t bytes = 0;
     std::error_code ec;

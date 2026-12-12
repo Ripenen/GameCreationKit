@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cctype>
 #include <cmath>
 #include <cstddef>
@@ -19,7 +20,9 @@
 #include <filesystem>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -48,15 +51,55 @@ float ClampPitch(float pitch) noexcept {
 constexpr float kTargetActiveRms = 0.15848932f;   // -16.0 dBFS
 constexpr float kTargetPeakCeiling = 0.79432823f; // -2.0 dBFS
 
-bool IsAudioMutedByEnvironment() noexcept {
+bool IsAudioEnvFlagSet(const char* name) noexcept {
     char* raw = nullptr;
     std::size_t len = 0;
-    if (_dupenv_s(&raw, &len, "GCK_MUTE_AUDIO") != 0 || !raw) {
+    if (_dupenv_s(&raw, &len, name) != 0 || !raw) {
         return false;
     }
     const bool muted = (len > 1u) && (raw[0] != '0');
     std::free(raw);
     return muted;
+}
+
+bool IsAudioMutedByEnvironment() noexcept {
+    return IsAudioEnvFlagSet("GCK_MUTE_AUDIO") || IsAudioEnvFlagSet("GCK_MCP_SILENT");
+}
+
+struct McpAudioTapState {
+    std::atomic<bool> active{false};
+    std::atomic<std::uint32_t> sampleRate{48000u};
+    std::atomic<std::uint32_t> channels{2u};
+    std::mutex mutex;
+    std::vector<std::int16_t> pcm;
+};
+
+McpAudioTapState& GetAudioTap() noexcept {
+    static McpAudioTapState tap;
+    return tap;
+}
+
+void PushAudioTapFrames(const float* interleaved, std::uint32_t frames, std::uint32_t channels) noexcept {
+    McpAudioTapState& tap = GetAudioTap();
+    if (!tap.active.load(std::memory_order_acquire) || !interleaved || frames == 0u || channels == 0u) {
+        return;
+    }
+    const std::size_t sampleCount = static_cast<std::size_t>(frames) * channels;
+    const std::lock_guard<std::mutex> lock(tap.mutex);
+    if (!tap.active.load(std::memory_order_relaxed)) {
+        return;
+    }
+    // Cap buffered backlog at ~2 seconds of stereo 48kHz PCM to bound memory.
+    constexpr std::size_t kMaxBufferedSamples = 48000u * 2u * 2u;
+    if (tap.pcm.size() + sampleCount > kMaxBufferedSamples) {
+        tap.pcm.clear();
+    }
+    const std::size_t offset = tap.pcm.size();
+    tap.pcm.resize(offset + sampleCount);
+    for (std::size_t i = 0; i < sampleCount; ++i) {
+        const float clamped = std::clamp(interleaved[i], -1.0f, 1.0f);
+        tap.pcm[offset + i] = static_cast<std::int16_t>(std::lround(clamped * 32767.0f));
+    }
 }
 
 void NormalizePcmBuffer(std::vector<float>& pcm) noexcept {
@@ -174,6 +217,7 @@ void MasterLimiterOnProcess(ma_node* pNode, const float** ppFramesIn, ma_uint32*
     }
 
     node->gain = gain;
+    PushAudioTapFrames(dst, outFrames, ch);
 }
 
 const ma_node_vtable kMasterLimiterVtable{
@@ -344,6 +388,7 @@ struct Audio::Impl {
     ma_engine engine{};
     bool engineInitialized = false;
     bool hasOutputDevice = false;
+    std::jthread nullDevicePumpThread;
     bool normalizeClips = true;
     std::uint32_t sampleRate = 48000;
 
@@ -393,7 +438,6 @@ struct Audio::Impl {
             }
             engineInitialized = true;
             hasOutputDevice = false;
-            busMuted[0] = true;
         } else {
             ma_result res = ma_engine_init(&cfg, &engine);
             if (res == MA_SUCCESS) {
@@ -458,6 +502,32 @@ struct Audio::Impl {
 
         busVolumes[0] = ClampGain(settings.masterVolume);
         ApplyBusGain(AudioBus::Master);
+
+        GetAudioTap().sampleRate.store(sampleRate, std::memory_order_relaxed);
+        GetAudioTap().channels.store(masterLimiter.channels, std::memory_order_relaxed);
+
+        // When running on the null device (e.g. GCK_MUTE_AUDIO=1), pump the miniaudio graph
+        // in real time without opening any speaker device so mixed PCM can be captured into video.
+        if (!hasOutputDevice && engineInitialized) {
+            const std::uint32_t pumpRate = sampleRate;
+            const std::uint32_t pumpCh = std::max<std::uint32_t>(masterLimiter.channels, 1u);
+            nullDevicePumpThread = std::jthread([this, pumpRate, pumpCh](std::stop_token stop) {
+                constexpr std::uint32_t kChunkFrames = 480u;
+                std::vector<float> discardBuf(static_cast<std::size_t>(kChunkFrames) * pumpCh, 0.0f);
+                const auto chunkPeriod = std::chrono::microseconds(
+                    (static_cast<long long>(kChunkFrames) * 1'000'000LL) / std::max<long long>(pumpRate, 8000LL));
+                auto nextTick = std::chrono::steady_clock::now();
+                while (!stop.stop_requested()) {
+                    ma_engine_read_pcm_frames(&engine, discardBuf.data(), kChunkFrames, nullptr);
+                    nextTick += chunkPeriod;
+                    const auto now = std::chrono::steady_clock::now();
+                    if (nextTick < now) {
+                        nextTick = now;
+                    }
+                    std::this_thread::sleep_until(nextTick);
+                }
+            });
+        }
     }
 
     ~Impl() {
@@ -465,6 +535,10 @@ struct Audio::Impl {
     }
 
     void Shutdown() noexcept {
+        if (nullDevicePumpThread.joinable()) {
+            nullDevicePumpThread.request_stop();
+            nullDevicePumpThread.join();
+        }
         if (engineInitialized) {
             ma_engine_stop(&engine);
         }
@@ -1229,6 +1303,33 @@ void Audio::StopAll(AudioBus bus) noexcept {
             impl_->ReleaseVoiceSlot(slot);
         }
     }
+}
+
+void BeginMcpAudioTap(std::uint32_t& outSampleRate, std::uint32_t& outChannels) noexcept {
+    McpAudioTapState& tap = GetAudioTap();
+    {
+        const std::lock_guard<std::mutex> lock(tap.mutex);
+        tap.pcm.clear();
+        tap.active.store(true, std::memory_order_release);
+    }
+    outSampleRate = tap.sampleRate.load(std::memory_order_relaxed);
+    outChannels = tap.channels.load(std::memory_order_relaxed);
+}
+
+void DrainMcpAudioTap(std::vector<std::int16_t>& outInterleavedPcm) noexcept {
+    McpAudioTapState& tap = GetAudioTap();
+    const std::lock_guard<std::mutex> lock(tap.mutex);
+    if (!tap.pcm.empty()) {
+        outInterleavedPcm.insert(outInterleavedPcm.end(), tap.pcm.begin(), tap.pcm.end());
+        tap.pcm.clear();
+    }
+}
+
+void EndMcpAudioTap() noexcept {
+    McpAudioTapState& tap = GetAudioTap();
+    const std::lock_guard<std::mutex> lock(tap.mutex);
+    tap.active.store(false, std::memory_order_release);
+    tap.pcm.clear();
 }
 
 } // namespace gck

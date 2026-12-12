@@ -8,6 +8,7 @@
 #include <memory>
 #include <span>
 #include <string_view>
+#include <vector>
 
 namespace gck {
 
@@ -131,5 +132,11 @@ private:
 
     std::unique_ptr<Impl> impl_;
 };
+
+// Engine-internal mixed PCM tap used by McpVideoRecorder to mux game audio into MP4
+// even when hardware speaker output is silenced via GCK_MUTE_AUDIO=1.
+void BeginMcpAudioTap(std::uint32_t& outSampleRate, std::uint32_t& outChannels) noexcept;
+void DrainMcpAudioTap(std::vector<std::int16_t>& outInterleavedPcm) noexcept;
+void EndMcpAudioTap() noexcept;
 
 } // namespace gck

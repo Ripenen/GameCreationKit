@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <cstdlib>
 #include <optional>
 #include <system_error>
 
@@ -9,6 +10,21 @@ namespace gck {
 namespace {
 
 constexpr wchar_t WindowClassName[] = L"GameCreationKit.Window";
+
+bool IsEnvFlagEnabled(const char* name) noexcept {
+    char* raw = nullptr;
+    std::size_t len = 0;
+    if (_dupenv_s(&raw, &len, name) != 0 || !raw) {
+        return false;
+    }
+    const bool enabled = (len > 1u) && (raw[0] != '0');
+    std::free(raw);
+    return enabled;
+}
+
+bool IsHeadlessWindowByEnvironment() noexcept {
+    return IsEnvFlagEnabled("GCK_HEADLESS") || IsEnvFlagEnabled("GCK_MCP_SILENT");
+}
 
 [[noreturn]] void ThrowWin32Error(const char* operation) {
     throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), operation);
@@ -64,8 +80,10 @@ public:
             ThrowWin32Error("RegisterClassW");
         }
 
+        headless_ = IsHeadlessWindowByEnvironment();
         const auto& rect = monitor.rcMonitor;
-        hwnd_ = CreateWindowExW(WS_EX_APPWINDOW, WindowClassName, title, WS_POPUP,
+        const DWORD exStyle = headless_ ? (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) : WS_EX_APPWINDOW;
+        hwnd_ = CreateWindowExW(exStyle, WindowClassName, title, WS_POPUP,
             rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
             nullptr, nullptr, instance_, this);
         if (!hwnd_) {
@@ -74,15 +92,17 @@ public:
             throw std::system_error(static_cast<int>(error), std::system_category(), "CreateWindowExW");
         }
 
-        // Register Win32 Raw Input for lag-free, acceleration-free relative mouse deltas.
-        RAWINPUTDEVICE rawMouse{};
-        rawMouse.usUsagePage = 0x01; // HID_USAGE_PAGE_GENERIC
-        rawMouse.usUsage = 0x02;     // HID_USAGE_GENERIC_MOUSE
-        rawMouse.dwFlags = 0;
-        rawMouse.hwndTarget = hwnd_;
-        RegisterRawInputDevices(&rawMouse, 1, sizeof(rawMouse));
+        if (!headless_) {
+            // Register Win32 Raw Input for lag-free, acceleration-free relative mouse deltas.
+            RAWINPUTDEVICE rawMouse{};
+            rawMouse.usUsagePage = 0x01; // HID_USAGE_PAGE_GENERIC
+            rawMouse.usUsage = 0x02;     // HID_USAGE_GENERIC_MOUSE
+            rawMouse.dwFlags = 0;
+            rawMouse.hwndTarget = hwnd_;
+            RegisterRawInputDevices(&rawMouse, 1, sizeof(rawMouse));
 
-        ShowWindow(hwnd_, SW_SHOWNORMAL);
+            ShowWindow(hwnd_, SW_SHOWNORMAL);
+        }
     }
 
     ~Win32Window() override {
@@ -165,6 +185,9 @@ public:
 
 private:
     void ApplyCursorLock(bool active) noexcept {
+        if (headless_) {
+            return;
+        }
         if (active) {
             RECT client{};
             if (GetClientRect(hwnd_, &client)) {
@@ -334,6 +357,7 @@ private:
 
     HINSTANCE instance_ = GetModuleHandleW(nullptr);
     HWND hwnd_ = nullptr;
+    bool headless_ = false;
     bool closeRequested_ = false;
     bool cursorLocked_ = false;
     bool cursorHidden_ = false;
