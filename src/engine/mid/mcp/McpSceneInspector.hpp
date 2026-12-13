@@ -10,6 +10,10 @@
 
 namespace gck {
 
+namespace detail3d {
+class ResourceStore3D;
+}
+
 std::optional<Vec3> ParseMcpVec3(const nlohmann::json& arr);
 
 // Worker-owned request. Only copied values cross the frame boundary.

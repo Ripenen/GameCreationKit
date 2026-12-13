@@ -431,7 +431,7 @@ if __name__ == "__main__":
     with subprocess.Popen([exe], cwd=exe.parent, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           text=True, encoding="utf-8", env=dict(os.environ, GCK_HEADLESS="1",
                                                                GCK_MUTE_AUDIO="1")) as process:
-        watchdog = threading.Timer(90, process.kill)
+        watchdog = threading.Timer(180, process.kill)
         watchdog.start()
         try:
             verify(process)

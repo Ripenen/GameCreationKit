@@ -697,47 +697,44 @@
 
 ## `src/engine/mid/SceneRenderer3D.hpp`
 
-**Назначение:** Фасад 3D-рендерера сцены: управление ресурсами (`MeshHandle`/`TextureHandle`), качеством MSAA/теней/LOD, атмосферой, SSAO и оркестрация всех offscreen-проходов (включая единый общий пул дескрипторов и отложенное освобождение) и финальной композиции в swapchain.  
+**Назначение:** Публичный PIMPL-фасад 3D-рендерера сцены (без утечки внутренних заголовков `mid/renderer3d/*` и `NriUnique.hpp` в ABI `Engine.dll`): управление ресурсами (`MeshHandle`/`TextureHandle`), качеством MSAA/теней/LOD, атмосферой, SSAO и оркестрация offscreen-проходов и финальной композиции в swapchain.  
 **Пространство имён:** `gck`  
 **Ключевые типы / макросы:**
-- `TextureCreateRequest3D` (`detail3d::TextureCreateRequest`), `MeshUploadRequest3D` (`detail3d::MeshUploadRequest`), `ViewmodelRenderSettings`, `TextureFilter3D` (`Linear = 0`, `Nearest = 1`), `RenderStats3D`.
+- `TextureCreateRequest3D`, `MeshUploadRequest3D`, `ViewmodelRenderSettings`, `TextureFilter3D` (`Linear = 0`, `Nearest = 1`), `RenderStats3D`.
 - `#ifndef NDEBUG` `DebugViewMode` (`Final`, `ShadowMask`, `Ssao`, `Normals`, `Depth`, `Albedo`, `Roughness`, `LightingOnly`, `ShadowCascades`, `Overdraw`, `Lod`, `Collision`, `BoundingBoxes`, `Skeleton`, `ObjectId`).
-- `SceneRenderer3D` (константы: `ShadowMapSize`, `CascadeCount`, `ShadowMapCount`, `MsaaSamples`, `HdrFormat`, `BloomMipCount`, `MaxMaterialTextures`, `MaxLocalLights`, `MaxLocalShadowSlices`).
+- `SceneRenderer3D` (PIMPL; константы: `ShadowMapSize`, `CascadeCount`, `ShadowMapCount`, `MsaaSamples`, `HdrFormat`, `BloomMipCount`, `MaxMaterialTextures`, `MaxLocalLights`, `MaxLocalShadowSlices`; все публичные методы экспортированы с `GCK_ENGINE_API`).
 
 ### Класс `SceneRenderer3D`
 
-- `GCK_ENGINE_API static std::unique_ptr<SceneRenderer3D> Create(GpuContext& gpu, std::uint32_t initialObjectCapacity = 64)` — создаёт и инициализирует рендерер и все внутренние проходы.
-- `GCK_ENGINE_API ~SceneRenderer3D()` — ждёт простоя GPU (`WaitIdle`) и освобождает все ресурсы через `NriUnique` и `GpuRingBuffer`.
+- `GCK_ENGINE_API static std::unique_ptr<SceneRenderer3D> Create(GpuContext& gpu, std::uint32_t initialObjectCapacity = 64)` — создаёт и инициализирует фасад и все внутренние подсистемы.
+- `GCK_ENGINE_API ~SceneRenderer3D()` — отключает `McpSceneInspector`, ждёт простоя GPU (`WaitIdle`) и освобождает `Impl` в обратном порядке зависимостей.
 - `GCK_ENGINE_API MeshHandle RegisterMesh(...)` / `RegisterMeshWithLods(...)` / `RegisterSkinnedMesh(...)` / `RegisterSkinnedMeshWithLods(...)` / `RegisterMeshesWithLods(std::span<const MeshUploadRequest3D>)` — одиночная и пакетная регистрация статических и скиннинговых мешей (с предзапечёнными уровнями LOD).
 - `GCK_ENGINE_API bool UnregisterMesh(MeshHandle handle)` / `GCK_ENGINE_API std::uint32_t UnregisterMeshes(std::span<const MeshHandle> handles)` — отложенное освобождение слотов мешей и их диапазонов в GPU-буферах.
 - `GCK_ENGINE_API TextureHandle LoadTexture(...)` / `LoadTextures(...)` / `UploadPreparedTextures(...)` / `CreateTexture(...)` / `CreateTextures(...)` / `UnloadTexture(...)` / `UnloadTextures(...)` — нативная загрузка `.gtex`, отправка на GPU подготовленных в фоне `LoadedGtex`, создание процедурных RGBA8-текстур и отложенная выгрузка из `materialTextureSet_`.
-- `void SetAtmosphere(const AtmosphereSettings& atmosphere) noexcept` / `const AtmosphereSettings& Atmosphere() const noexcept` — настройка неба/тумана/облаков; при изменении цветов неба/земли помечает IBL для inline-перепекания.
+- `GCK_ENGINE_API void SetAtmosphere(const AtmosphereSettings& atmosphere) noexcept` / `GCK_ENGINE_API const AtmosphereSettings& Atmosphere() const noexcept` — настройка неба/тумана/облаков; при изменении цветов неба/земли помечает IBL для inline-перепекания.
 - `GCK_ENGINE_API void Warmup(WindowSize renderViewport, nri::Format swapChainFormat)` — заранее запекает IBL и создаёт offscreen-таргеты/PSO до первого кадра.
-- `void SetSsao(...)` / `Ssao()`, `SetPostProcess(...)` / `PostProcess()`, `SetLodBias(...)` / `LodBias()`, `LastFrameStats()` — inline-геттеры и сеттеры параметров проходов и статистики.
+- `GCK_ENGINE_API void SetSsao(...)` / `Ssao()`, `SetPostProcess(...)` / `PostProcess()`, `SetLodBias(...)` / `LodBias()`, `LastFrameStats()` — экспортируемые геттеры и сеттеры параметров проходов и статистики.
 - `GCK_ENGINE_API void SetMsaaMode(MsaaMode mode)` / `GetMsaaMode()` / `ActiveMsaaSamples()` / `MaxSupportedMsaaMode()` / `Gpu()` — смена уровня MSAA с пересозданием MSAA PSO и таргетов, доступ к числу сэмплов и `GpuContext`.
 - `GCK_ENGINE_API void AddHdrPass(IHdrRenderPass3D* pass)` / `RemoveHdrPass(IHdrRenderPass3D* pass) noexcept` — регистрация и удаление пользовательских игровых проходов, исполняемых в MSAA HDR-проходе.
-- `void SetPresentPass(IPresentPass3D* pass) noexcept` / `IPresentPass3D* PresentPass() const noexcept` — подключение пользовательского прохода презентации / полноэкранной постобработки, получающего offscreen LDR-текстуру вместо стандартного композита.
-- `void SetVertexSnapGrid(float gridX, float gridY) noexcept` / `float VertexSnapGridX() const noexcept` / `float VertexSnapGridY() const noexcept` — опциональная сетка квантования вершин в NDC (`0` = отключено).
-- `void SetTextureFilter(TextureFilter3D filter) noexcept` / `TextureFilter3D TextureFilter() const noexcept` — выбор фильтрации текстур материалов (`Linear` или `Nearest`).
+- `GCK_ENGINE_API void SetPresentPass(IPresentPass3D* pass) noexcept` / `IPresentPass3D* PresentPass() const noexcept` — подключение пользовательского прохода презентации / полноэкранной постобработки, получающего offscreen LDR-текстуру вместо стандартного композита.
+- `GCK_ENGINE_API void SetVertexSnapGrid(float gridX, float gridY) noexcept` / `float VertexSnapGridX() const noexcept` / `float VertexSnapGridY() const noexcept` — опциональная сетка квантования вершин в NDC (`0` = отключено).
+- `GCK_ENGINE_API void SetTextureFilter(TextureFilter3D filter) noexcept` / `TextureFilter3D TextureFilter() const noexcept` — выбор фильтрации текстур материалов (`Linear` или `Nearest`).
 - `GCK_ENGINE_API void SetShadowQuality(ShadowQuality quality)` / `GetShadowQuality()` — смена разрешения каскадов CSM и Far Shadow Map.
-- `#ifndef NDEBUG`: `SetDebugWireframe(bool)`, `DebugWireframe()`, `SetDebugView(DebugViewMode)`, `DebugView()`, `SetDebugPhysics(const Physics*)`, `DebugPhysics()` — отладочный каркас, 15 режимов визуализации (`albedo`, `roughness`, `lighting_only`, `shadow_cascades`, `overdraw`, `lod`, `collision`, `bounding_boxes`, `skeleton`, `object_id` и др.) и опциональная явная привязка мира физики для режима `Collision` (с фолбэком на `Physics::ActiveDebugInstance()`).
-- `GCK_ENGINE_API void RenderOffscreenPasses(...)` — выполняет compute-скиннинг, inline IBL-перепекание, CSM + Far Shadow Map, MSAA Depth Pre-pass, SSAO, Temporal Shadow Filtering, HDR PBR + Skybox + `IHdrRenderPass3D` (`DrawHdr`) + частицы, проход viewmodel (включая `DrawViewmodelHdr` и независимую отрисовку viewmodel-частиц с `fogMaxOpacity = 0`) и Resolve + Bloom + AA pre-passes (с обязательной записью LDR при активном `presentPass_`).
+- `#ifndef NDEBUG`: `GCK_ENGINE_API` `SetDebugWireframe(bool)`, `DebugWireframe()`, `SetDebugView(DebugViewMode)`, `DebugView()`, `SetDebugPhysics(const Physics*)`, `DebugPhysics()` — прокси к `SceneDebugOverlay3D` для 15 режимов отладки.
+- `GCK_ENGINE_API void RenderOffscreenPasses(...)` — координирует inline IBL-перепекание, подготовку таргетов, `ShadowSystem3D`, CPU-сборку кадра (`SceneFrameBuilder3D`), синхронизацию дескрипторов (`ScenePipelines3D`) и запись GPU-проходов 0–7 (`ExecuteSceneOffscreenPasses`).
 - `GCK_ENGINE_API void Draw(nri::CommandBuffer& commands, nri::Format colorFormat)` — вызывает пользовательский `IPresentPass3D::DrawPresent` (если установлен) либо выводит итоговую композицию пост-обработки в swapchain.
 
 ---
 
 ## `src/engine/mid/SceneRenderer3D.cpp`
 
-**Назначение:** Реализация `SceneRenderer3D`: единый общий пул дескрипторов, `ShadowSystem3D`, frustum-culling объектов и локальных источников света, экранный выбор LOD, front-to-back сортировка батчей, `GpuRingBuffer` для констант/инстансов/огней и запись всех проходов рендера.  
+**Назначение:** Реализация PIMPL-координатора `SceneRenderer3D`, связывающего внутренние подсистемы из `src/engine/mid/renderer3d/` (`ScenePipelines3D`, `SceneFrameBuilder3D`, `SceneDebugOverlay3D`, `ScenePassExecutor3D`, `ResourceStore3D`, `ShadowSystem3D`, `ShadowMap3D`, `LocalShadowMap3D`, `TemporalShadowPass`, `IblBaker`, `PostProcess3D`, `ParticleRenderer3D`, `SkinningPass3D`) и `McpSceneInspector`.  
 **Пространство имён:** `gck`
 
 ### Ключевые внутренние функции и вспомогательные сущности
 
-- `BuildObjectGeometry` из `renderer3d/ObjectGeometry.hpp` обслуживает объекты сцены и viewmodel. При `GCK_ENABLE_MCP` первый рендер сцены в кадре вызывает `McpSceneInspector::Begin`, а все GPU-проходы (`IBL Bake`, `Compute Skinning`, `Shadow Maps`, `Local Shadows`, `Depth Pre-pass`, `SSAO`, `Temporal Shadows`, `Geometry`, `IHdrRenderPass3D::DebugName()`, `Particles`, `Debug Overlay`, `Viewmodel`, `Post-processing`, `IPresentPass3D::DebugName()`) инструментированы через `ScopedGpuProfileScope` (zero-cost no-op без `GCK_ENABLE_MCP`). Временная трансформация участвует в отсечении и тенях, подсветка меняет данные одного экземпляра в существующем GPU-буфере.
-- Приватные методы `SceneRenderer3D`:
-  - `Initialize()` — проверка аппаратной поддержки MSAA, создание pipeline layout, единого общего пула дескрипторов и подсистем (`ShadowSystem3D`, `ShadowMap3D`, `TemporalShadowPass`, `IblBaker`, `ResourceStore3D`, `PostProcess3D`, `ParticleRenderer3D`).
-  - `SyncFrameDescriptorSet(std::uint32_t frameSlot)` — обновление дескрипторов кадра только при реальной смене ресурсов/буферов.
-  - `CreateShadowPipeline()`, `CreateMsaaPipelines()` — создание PSO (`shadow`, `depthPrepass`, `main`, `skybox`, в Debug также `wireframe` и аддитивный `overdraw`). В Debug-режимах `BoundingBoxes`/`Collision`/`Skeleton` лениво создаётся `DebugDraw3D` для отрисовки оверлеев поверх сцены.
+- `(anon) std::uint8_t DetectMaxMsaaSamples(GpuContext& gpu) noexcept` — определяет максимальный общий уровень MSAA для `HdrFormat` и `DepthFormat`.
+- `struct SceneRenderer3D::Impl` — владеет всеми подсистемами в строгом порядке уничтожения (`pipelines` уничтожается последним после всех дочерних проходов), а также хелперами `ShadowCascadeSrvs()`, `EnsureOffscreenTargets(...)` (устраняет дублирование между `Warmup` и `RenderOffscreenPasses`) и `SyncFrameDescriptors(...)`.
 
 ---
 

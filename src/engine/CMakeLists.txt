@@ -35,6 +35,10 @@ add_library(Engine SHARED
     mid/renderer3d/ParticleRenderer3D.cpp
     mid/renderer3d/PostProcess3D.cpp
     mid/renderer3d/ResourceStore3D.cpp
+    "$<$<CONFIG:Debug>:mid/renderer3d/SceneDebugOverlay3D.cpp>"
+    mid/renderer3d/SceneFrameBuilder3D.cpp
+    mid/renderer3d/ScenePassExecutor3D.cpp
+    mid/renderer3d/ScenePipelines3D.cpp
     mid/renderer3d/ShadowMap3D.cpp
     mid/renderer3d/ShadowSystem3D.cpp
     mid/renderer3d/SkinningPass3D.cpp

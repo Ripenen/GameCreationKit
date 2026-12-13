@@ -3,7 +3,6 @@
 #include "Export.hpp"
 #include "core/ResourceHandle.hpp"
 #include "low/GpuContext.hpp"
-#include "low/NriUnique.hpp"
 #include "mid/Camera3D.hpp"
 #include "mid/GraphicsSettings.hpp"
 #include "mid/HdrRenderPass3D.hpp"
@@ -12,36 +11,31 @@
 #include "mid/Object3D.hpp"
 #include "mid/Particles.hpp"
 #include "mid/PresentPass3D.hpp"
-#include "mid/renderer3d/GpuRingBuffer.hpp"
-#include "mid/renderer3d/ResourceStore3D.hpp"
-#include "mid/renderer3d/SceneGpuTypes.hpp"
+#include "mid/TextureLoader.hpp"
 
-#include <array>
 #include <cstdint>
-#include <limits>
 #include <memory>
 #include <span>
 #include <string_view>
 #include <vector>
 
 namespace gck {
-class Physics;
-struct DebugBoneSegment;
-struct DebugColliderShape;
-namespace detail3d {
-class DebugDraw3D;
-class IblBaker;
-class LocalShadowMap3D;
-class ParticleRenderer3D;
-class PostProcess3D;
-class ShadowMap3D;
-class ShadowSystem3D;
-class SkinningPass3D;
-class TemporalShadowPass;
-} // namespace detail3d
 
-using TextureCreateRequest3D = detail3d::TextureCreateRequest;
-using MeshUploadRequest3D = detail3d::MeshUploadRequest;
+class Physics;
+
+struct TextureCreateRequest3D {
+    std::uint16_t width = 0;
+    std::uint16_t height = 0;
+    std::span<const std::uint8_t> rgba;
+    bool srgb = true;
+};
+
+struct MeshUploadRequest3D {
+    const Mesh3DData* baseMesh = nullptr;
+    std::span<const SkinVertexWeights> weights{};
+    std::span<const MeshLodLevel> extraLods{};
+    float baseMinScreenSize = 0.0f;
+};
 
 struct ViewmodelRenderSettings {
     float fovYRadians = 0.90f;
@@ -89,15 +83,15 @@ enum class DebugViewMode : std::uint8_t {
 
 class SceneRenderer3D final {
 public:
-    static constexpr std::uint32_t ShadowMapSize = detail3d::ShadowMapSize;
-    static constexpr std::uint32_t CascadeCount = detail3d::CascadeCount;
-    static constexpr std::uint32_t ShadowMapCount = detail3d::ShadowMapCount;
-    static constexpr std::uint8_t MsaaSamples = detail3d::MsaaSamples;
-    static constexpr nri::Format HdrFormat = detail3d::HdrFormat;
-    static constexpr std::uint32_t BloomMipCount = detail3d::BloomMipCount;
-    static constexpr std::uint32_t MaxMaterialTextures = detail3d::MaxMaterialTextures;
-    static constexpr std::uint32_t MaxLocalLights = detail3d::MaxLocalLights;
-    static constexpr std::uint32_t MaxLocalShadowSlices = detail3d::MaxLocalShadowSlices;
+    static constexpr std::uint32_t ShadowMapSize = 2048;
+    static constexpr std::uint32_t CascadeCount = 3;
+    static constexpr std::uint32_t ShadowMapCount = CascadeCount + 1;
+    static constexpr std::uint8_t MsaaSamples = 4;
+    static constexpr nri::Format HdrFormat = nri::Format::RGBA16_SFLOAT;
+    static constexpr std::uint32_t BloomMipCount = 5;
+    static constexpr std::uint32_t MaxMaterialTextures = 256;
+    static constexpr std::uint32_t MaxLocalLights = 64;
+    static constexpr std::uint32_t MaxLocalShadowSlices = 24;
 
     GCK_ENGINE_API static std::unique_ptr<SceneRenderer3D> Create(GpuContext& gpu, std::uint32_t initialObjectCapacity = 64);
     GCK_ENGINE_API ~SceneRenderer3D();
@@ -126,69 +120,56 @@ public:
     GCK_ENGINE_API bool UnloadTexture(TextureHandle handle);
     GCK_ENGINE_API std::uint32_t UnloadTextures(std::span<const TextureHandle> handles);
 
-    void SetAtmosphere(const AtmosphereSettings& atmosphere) noexcept {
-        // IBL cubemaps depend only on zenith/horizon/ground sky colors (not clouds, sun disc, or fog).
-        const bool iblColorsChanged =
-            !(atmosphere_.skyZenithColor == atmosphere.skyZenithColor) ||
-            !(atmosphere_.skyHorizonColor == atmosphere.skyHorizonColor) ||
-            !(atmosphere_.groundHorizonColor == atmosphere.groundHorizonColor);
-        atmosphere_ = atmosphere;
-        if (iblColorsChanged) {
-            iblDirty_ = true;
-        }
-    }
-    const AtmosphereSettings& Atmosphere() const noexcept { return atmosphere_; }
+    GCK_ENGINE_API void SetAtmosphere(const AtmosphereSettings& atmosphere) noexcept;
+    GCK_ENGINE_API const AtmosphereSettings& Atmosphere() const noexcept;
 
     // Pre-bakes IBL and pre-creates offscreen render targets, temporal shadow buffers, and presentation PSOs
     // before the main render loop starts to eliminate first-frame stalls.
     GCK_ENGINE_API void Warmup(WindowSize renderViewport, nri::Format swapChainFormat);
 
-    void SetSsao(const SsaoSettings& ssao) noexcept { ssao_ = ssao; }
-    const SsaoSettings& Ssao() const noexcept { return ssao_; }
+    GCK_ENGINE_API void SetSsao(const SsaoSettings& ssao) noexcept;
+    GCK_ENGINE_API const SsaoSettings& Ssao() const noexcept;
 
-    void SetPostProcess(const PostProcessSettings& settings) noexcept { postProcess_ = settings; }
-    const PostProcessSettings& PostProcess() const noexcept { return postProcess_; }
+    GCK_ENGINE_API void SetPostProcess(const PostProcessSettings& settings) noexcept;
+    GCK_ENGINE_API const PostProcessSettings& PostProcess() const noexcept;
 
     GCK_ENGINE_API void SetMsaaMode(MsaaMode mode);
-    MsaaMode GetMsaaMode() const noexcept { return MsaaModeFromSamples(msaaSamples_); }
-    std::uint8_t ActiveMsaaSamples() const noexcept { return msaaSamples_; }
-    MsaaMode MaxSupportedMsaaMode() const noexcept { return MsaaModeFromSamples(maxMsaaSamples_); }
-    GpuContext& Gpu() const noexcept { return gpu_; }
+    GCK_ENGINE_API MsaaMode GetMsaaMode() const noexcept;
+    GCK_ENGINE_API std::uint8_t ActiveMsaaSamples() const noexcept;
+    GCK_ENGINE_API MsaaMode MaxSupportedMsaaMode() const noexcept;
+    GCK_ENGINE_API GpuContext& Gpu() const noexcept;
 
     GCK_ENGINE_API void AddHdrPass(IHdrRenderPass3D* pass);
     GCK_ENGINE_API void RemoveHdrPass(IHdrRenderPass3D* pass) noexcept;
 
     // Optional custom swapchain presentation / post-process pass receiving the offscreen LDR texture.
-    void SetPresentPass(IPresentPass3D* pass) noexcept { presentPass_ = pass; }
-    IPresentPass3D* PresentPass() const noexcept { return presentPass_; }
+    GCK_ENGINE_API void SetPresentPass(IPresentPass3D* pass) noexcept;
+    GCK_ENGINE_API IPresentPass3D* PresentPass() const noexcept;
 
     // Optional clip-space NDC vertex quantization grid (0 = disabled).
-    void SetVertexSnapGrid(float gridX, float gridY) noexcept {
-        vertexSnapGridX_ = gridX > 0.0f ? gridX : 0.0f;
-        vertexSnapGridY_ = gridY > 0.0f ? gridY : 0.0f;
-    }
-    float VertexSnapGridX() const noexcept { return vertexSnapGridX_; }
-    float VertexSnapGridY() const noexcept { return vertexSnapGridY_; }
+    GCK_ENGINE_API void SetVertexSnapGrid(float gridX, float gridY) noexcept;
+    GCK_ENGINE_API float VertexSnapGridX() const noexcept;
+    GCK_ENGINE_API float VertexSnapGridY() const noexcept;
 
-    void SetTextureFilter(TextureFilter3D filter) noexcept { textureFilter_ = filter; }
-    TextureFilter3D TextureFilter() const noexcept { return textureFilter_; }
+    GCK_ENGINE_API void SetTextureFilter(TextureFilter3D filter) noexcept;
+    GCK_ENGINE_API TextureFilter3D TextureFilter() const noexcept;
 
     GCK_ENGINE_API void SetShadowQuality(ShadowQuality quality);
-    ShadowQuality GetShadowQuality() const noexcept { return shadowQuality_; }
+    GCK_ENGINE_API ShadowQuality GetShadowQuality() const noexcept;
 
-    void SetLodBias(float bias) noexcept { lodBias_ = std::clamp(bias, 0.25f, 4.0f); }
-    float LodBias() const noexcept { return lodBias_; }
+    GCK_ENGINE_API void SetLodBias(float bias) noexcept;
+    GCK_ENGINE_API float LodBias() const noexcept;
 
-    RenderStats3D LastFrameStats() const noexcept { return lastStats_; }
+    GCK_ENGINE_API RenderStats3D LastFrameStats() const noexcept;
 
 #ifndef NDEBUG
-    void SetDebugWireframe(bool enabled) noexcept { debugWireframe_ = enabled; }
-    bool DebugWireframe() const noexcept { return debugWireframe_; }
-    void SetDebugView(DebugViewMode mode) noexcept { debugView_ = mode; }
-    DebugViewMode DebugView() const noexcept { return debugView_; }
+    GCK_ENGINE_API void SetDebugWireframe(bool enabled) noexcept;
+    GCK_ENGINE_API bool DebugWireframe() const noexcept;
+    GCK_ENGINE_API void SetDebugView(DebugViewMode mode) noexcept;
+    GCK_ENGINE_API DebugViewMode DebugView() const noexcept;
     // Optional physics world binding for DebugViewMode::Collision (falls back to Physics::ActiveDebugInstance()).
-    void SetDebugPhysics(const Physics* physics) noexcept { debugPhysics_ = physics; }
-    const Physics* DebugPhysics() const noexcept { return debugPhysics_; }
+    GCK_ENGINE_API void SetDebugPhysics(const Physics* physics) noexcept;
+    GCK_ENGINE_API const Physics* DebugPhysics() const noexcept;
 #endif
 
     // Executes all offscreen 3D rendering passes before the swap chain render pass:
@@ -211,114 +192,10 @@ public:
     GCK_ENGINE_API void Draw(nri::CommandBuffer& commands, nri::Format colorFormat);
 
 private:
-    struct InstanceRef {
-        std::uint32_t baseVertex = 0;
-        std::uint32_t baseIndex = 0;
-        std::uint32_t indexCount = 0;
-        std::uint32_t objectIndex = 0;
-        float distSq = 0.0f;
-        bool isSkinned = false;
-    };
+    struct Impl;
+    explicit SceneRenderer3D(std::unique_ptr<Impl> impl);
 
-    struct InstanceBatch {
-        std::uint32_t baseVertex = 0;
-        std::uint32_t baseIndex = 0;
-        std::uint32_t indexCount = 0;
-        std::uint32_t baseInstance = 0;
-        std::uint32_t instanceCount = 0;
-        float minDistSq = std::numeric_limits<float>::max();
-        bool isSkinned = false;
-    };
-
-    SceneRenderer3D(GpuContext& gpu, std::uint32_t initialObjectCapacity);
-
-    void Initialize();
-    void SyncFrameDescriptorSet(std::uint32_t frameSlot);
-    void CreateShadowPipeline();
-    void CreateMsaaPipelines();
-
-    GpuContext& gpu_;
-    std::uint32_t initialObjectCapacity_;
-    std::uint8_t maxMsaaSamples_ = MsaaSamples;
-    std::uint8_t msaaSamples_ = MsaaSamples;
-    ShadowQuality shadowQuality_ = ShadowQuality::Medium;
-    float lodBias_ = 1.0f;
-    float vertexSnapGridX_ = 0.0f;
-    float vertexSnapGridY_ = 0.0f;
-    TextureFilter3D textureFilter_ = TextureFilter3D::Linear;
-    AtmosphereSettings atmosphere_{};
-    SsaoSettings ssao_{};
-    PostProcessSettings postProcess_{};
-    RenderStats3D lastStats_{};
-    bool iblDirty_ = false;
-    bool frameRendered_ = false;
-    std::uint32_t preparedFrameSlot_ = 0;
-    std::array<bool, GpuContext::FramesInFlight> frameSetsDirty_{{true, true}};
-
-    // Destruction order: submodules/pipelines/resources destroyed before pool/layouts.
-    NriPipelineLayout shadowLayout_;
-    NriPipelineLayout mainLayout_;
-    NriDescriptorPool pool_;
-
-    std::array<nri::DescriptorSet*, GpuContext::FramesInFlight> shadowSets_{};
-    std::array<nri::DescriptorSet*, GpuContext::FramesInFlight> mainSets_{};
-    std::array<nri::DescriptorSet*, GpuContext::FramesInFlight> viewmodelShadowSets_{};
-    std::array<nri::DescriptorSet*, GpuContext::FramesInFlight> viewmodelMainSets_{};
-    nri::DescriptorSet* materialTextureSet_ = nullptr;
-
-    NriPipeline shadowPipeline_;
-    NriPipeline localShadowPipeline_;
-    NriPipeline depthPrepassPipeline_;
-    NriPipeline mainPipeline_;
-    NriPipeline skyboxPipeline_;
-#ifndef NDEBUG
-    NriPipeline wireframePipeline_;
-    NriPipeline overdrawPipeline_;
-    std::unique_ptr<detail3d::DebugDraw3D> debugDraw_;
-    std::unique_ptr<detail3d::DebugDraw3D> viewmodelDebugDraw_;
-    const Physics* debugPhysics_ = nullptr;
-    bool debugWireframe_ = false;
-    DebugViewMode debugView_ = DebugViewMode::Final;
-    std::vector<DebugColliderShape> debugColliders_;
-    std::vector<DebugBoneSegment> debugBones_;
-    std::vector<const void*> seenDebugAnimators_;
-#endif
-
-    // Persistently mapped frame buffers
-    detail3d::ConstantRingBuffer<detail3d::GpuSceneConstants, 2> sceneConstants_;
-    detail3d::MappedStructuredRingBuffer<detail3d::GpuLocalLight> localLights_;
-    detail3d::MappedStructuredRingBuffer<Mat4> localShadowMatrices_;
-    detail3d::MappedStructuredRingBuffer<detail3d::GpuObjectData> objects_;
-    detail3d::MappedStructuredRingBuffer<std::uint32_t> instanceIndices_;
-
-    // Internal subsystems
-    std::unique_ptr<detail3d::ShadowMap3D> shadowMap_;
-    std::unique_ptr<detail3d::LocalShadowMap3D> localShadowMap_;
-    std::unique_ptr<detail3d::ShadowSystem3D> shadowSystem_;
-    std::unique_ptr<detail3d::TemporalShadowPass> temporalShadowPass_;
-    std::unique_ptr<detail3d::IblBaker> ibl_;
-    std::unique_ptr<detail3d::ResourceStore3D> resources_;
-    std::unique_ptr<detail3d::PostProcess3D> postProcessPass_;
-    std::unique_ptr<detail3d::ParticleRenderer3D> particlePass_;
-    std::unique_ptr<detail3d::ParticleRenderer3D> viewmodelParticlePass_;
-    std::unique_ptr<detail3d::SkinningPass3D> skinningPass_;
-    std::vector<IHdrRenderPass3D*> customHdrPasses_;
-    IPresentPass3D* presentPass_ = nullptr;
-    Mat4 lastView_{};
-    Mat4 lastInvView_{};
-    Mat4 lastProj_{};
-    Mat4 lastVmProj_{};
-    GlobalLight lastLight_{};
-
-    // Per-frame reusable scratch buffers (zero heap allocations on hot path)
-    std::vector<InstanceRef> cameraRefs_;
-    std::vector<InstanceRef> viewmodelRefs_;
-    std::array<std::vector<InstanceRef>, ShadowMapCount> cascadeRefs_{};
-    std::array<std::vector<InstanceRef>, MaxLocalShadowSlices> localShadowRefs_{};
-    std::vector<InstanceBatch> cameraBatches_;
-    std::vector<InstanceBatch> viewmodelBatches_;
-    std::array<std::vector<InstanceBatch>, ShadowMapCount> cascadeBatches_{};
-    std::array<std::vector<InstanceBatch>, MaxLocalShadowSlices> localShadowBatches_{};
+    std::unique_ptr<Impl> impl_;
 };
 
 } // namespace gck

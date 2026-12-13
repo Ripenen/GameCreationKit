@@ -1,6 +1,6 @@
 # Внутренние подсистемы 3D-рендерера (`src/engine/mid/renderer3d/`)
 
-Внутренние RAII-компоненты и GPU-структуры `SceneRenderer3D` (пространство имён `gck::detail3d`), отвечающие за кольцевые GPU-буферы, IBL, пулы мешей и текстур, теневые каскады и `ShadowSystem3D`, Temporal Shadow, compute-скиннинг, постобработку (SSAO/Bloom/SMAA/FXAA) и частицы.
+Внутренние RAII-компоненты и GPU-структуры `SceneRenderer3D` (пространство имён `gck::detail3d`), отвечающие за NRI layouts/PSO (`ScenePipelines3D`), CPU-подготовку кадра (`SceneFrameBuilder3D`), запись проходов (`ScenePassExecutor3D`), отладочный оверлей (`SceneDebugOverlay3D` + `DebugDraw3D`), кольцевые GPU-буферы, IBL, пулы мешей и текстур, теневые каскады и `ShadowSystem3D`, Temporal Shadow, compute-скиннинг, постобработку (SSAO/Bloom/SMAA/FXAA) и частицы.
 
 ---
 
@@ -34,6 +34,88 @@
 **Ключевые типы / шаблоны:**
 - `ConstantRingBuffer<T, SlotsPerFrame = 1>` — кольцевой буфер констант (`BufferUsageBits::CONSTANT`) с выравниванием под `constantBufferOffset` (`Init`, `Write`, `View`).
 - `MappedStructuredRingBuffer<T>` — динамически расширяемый кольцевой буфер структурированных данных (`BufferUsageBits::SHADER_RESOURCE`, `EnsureCapacity`, `FramePtr`, `View`, `Capacity`).
+
+---
+
+## `src/engine/mid/renderer3d/SceneDebugOverlay3D.hpp`
+
+**Назначение:** Изоляция всей отладочной 3D-визуализации (`bounding_boxes`, `collision`, `skeleton`, `wireframe`, `overdraw`, `lod`, `object_id`) поверх `DebugDraw3D`; в Release (`NDEBUG`) раскрывается в пустую zero-cost заглушку, избавляя основной конвейер от `#ifndef NDEBUG` ветвлений.  
+**Пространство имён:** `gck::detail3d`  
+**Ключевые типы / макросы:** `SceneDebugOverlay3D`.
+
+### Класс `SceneDebugOverlay3D`
+
+- `SceneDebugOverlay3D(GpuContext& gpu, std::uint8_t msaaSamples) noexcept` / `~SceneDebugOverlay3D()`.
+- `#ifndef NDEBUG`: `SetWireframe`, `Wireframe`, `SetViewMode`, `ViewMode`, `SetPhysics`, `PhysicsWorld`.
+- `void SetMsaaSamples(std::uint8_t samples)` / `void BeginFrame()` — синхронизация MSAA и ленивое создание `worldDraw_` / `viewmodelDraw_`.
+- `void PackObjectMeta(GpuObjectData& dst, const Object3D& obj, std::uint32_t objIdx, std::uint32_t lodIdx, std::uint32_t lodCount) const noexcept` — упаковка LOD и ID объекта для отладочных режимов шейдера.
+- `void CollectWorldObject(...)`, `void CollectViewmodelObject(...)`, `void CollectPhysicsColliders(Vec3 cameraPos)` — сбор AABB/сфер, скелетов (`Animator::CollectDebugSkeleton`) и коллайдеров (`Physics::CollectDebugColliders`) в `DebugDraw3D`.
+- `float ShaderDebugViewIndex() const noexcept`, `bool UseOverdrawPipeline() const noexcept`, `bool DrawSkyboxAndParticles() const noexcept`, `void DrawWorld(...)`, `void DrawViewmodel(...)`.
+
+---
+
+## `src/engine/mid/renderer3d/SceneDebugOverlay3D.cpp`
+
+**Назначение:** Реализация `SceneDebugOverlay3D` (`#ifndef NDEBUG`, компилируется только в Debug): цветовая схема коллайдеров по слоям и типу движения, дедупликация скелетов `seenAnimators_` и профилируемый вывод `"Debug Overlay"`.  
+**Пространство имён:** `gck::detail3d`
+
+---
+
+## `src/engine/mid/renderer3d/ScenePipelines3D.hpp`
+
+**Назначение:** Владелец NRI pipeline layouts (`shadowLayout_`, `mainLayout_` с 4 root-сэмплерами), единого общего `DescriptorPool`, покадровых наборов дескрипторов (world + viewmodel + `materialTextureSet_`) и всех 7 графических PSO `SceneRenderer3D`.  
+**Пространство имён:** `gck::detail3d`  
+**Ключевые типы / макросы:** `FrameDescriptorBindings`, `ScenePipelines3D`.
+
+### Класс `ScenePipelines3D`
+
+- `ScenePipelines3D(GpuContext& gpu, std::uint8_t initialMsaaSamples)` / `~ScenePipelines3D() = default` (пайплайны уничтожаются до layouts и пула).
+- `void RecreateMsaaPipelines(std::uint8_t msaaSamples)` — пересоздаёт MSAA PSO (`depthPrepass`, `main`, `skybox`, в Debug также `wireframe` и `overdraw`) с отложенным `DeferRelease` всех прежних пайплайнов.
+- `void MarkDescriptorsDirty() noexcept` / `void SyncFrameDescriptors(std::uint32_t frameSlot, const FrameDescriptorBindings& bindings)` — единое обновление 20 диапазонов world и viewmodel наборов за один вызов `UpdateDescriptorRanges`.
+- Геттеры пула, layouts, наборов дескрипторов и PSO (`MainGeometryPipeline(bool useOverdraw)` скрывает выбор `overdrawPipeline_` в Debug).
+
+---
+
+## `src/engine/mid/renderer3d/ScenePipelines3D.cpp`
+
+**Назначение:** Реализация `ScenePipelines3D` (`CreateLayoutsAndPool`, `CreateShadowPipelines`, `RecreateMsaaPipelines`, дедуплицированный `SyncFrameDescriptors`).  
+**Пространство имён:** `gck::detail3d`
+
+---
+
+## `src/engine/mid/renderer3d/SceneFrameBuilder3D.hpp`
+
+**Назначение:** Вся CPU-подготовка 3D-кадра (без записи GPU-команд): отсечение локальных огней и выделение shadow slices, отсечение объектов сцены/CSM/локальных теней/viewmodel, выбор LOD, постановка в `SkinningPass3D`, упаковка `GpuObjectData`, сортировка/батчинг инстансов, запись `GpuSceneConstants` и расчёт `RenderStats3D`.  
+**Пространство имён:** `gck::detail3d`  
+**Ключевые типы / макросы:** `InstanceBatch`, `SceneFrameBuildInput`, `PreparedSceneFrame`, `SceneFrameBuilder3D`.
+
+### Класс `SceneFrameBuilder3D`
+
+- `SceneFrameBuilder3D(GpuContext& gpu, std::uint32_t initialObjectCapacity)` / `~SceneFrameBuilder3D() = default` — владеет `sceneConstants_`, `localLights_`, `localShadowMatrices_`, `objects_`, `instanceIndices_` и переиспользуемыми scratch-векторами без аллокаций на кадр.
+- `[[nodiscard]] PreparedSceneFrame BuildFrame(const SceneFrameBuildInput& in)` — выполняет полную CPU-подготовку кадра и возвращает невладеющие `std::span<const InstanceBatch>` на батчи, `HdrPassContext`, флаг `buffersReallocated` и `RenderStats3D`.
+- Геттеры SRV/CBV-дескрипторов кольцевых буферов (`WorldSceneCbView`, `ViewmodelSceneCbView`, `ObjectsSrv`, `LocalLightsSrv`, `InstanceIndicesSrv`, `LocalShadowMatricesSrv`).
+
+---
+
+## `src/engine/mid/renderer3d/SceneFrameBuilder3D.cpp`
+
+**Назначение:** Реализация `SceneFrameBuilder3D`: `(anon) PackObjectData`, `ClearFrameScratch`, `CullAndUploadLocalLights`, `BuildBatchGroup`, `BuildWorldSceneConstants` и `BuildFrame` (включая MCP-переопределения `McpSceneInspector::Find` и подсветку объектов).  
+**Пространство имён:** `gck::detail3d`
+
+---
+
+## `src/engine/mid/renderer3d/ScenePassExecutor3D.hpp`
+
+**Назначение:** Исполнитель записи NRI-команд для всех offscreen-проходов 3D-рендера (Pass 0..7) по готовому `PreparedSceneFrame` и `ScenePipelines3D`.  
+**Пространство имён:** `gck::detail3d`  
+**Ключевые типы / макросы:** `ScenePassContext`, функция `void ExecuteSceneOffscreenPasses(nri::CommandBuffer& commands, const ScenePassContext& ctx)`.
+
+---
+
+## `src/engine/mid/renderer3d/ScenePassExecutor3D.cpp`
+
+**Назначение:** Реализация `ExecuteSceneOffscreenPasses`: общий хелпер батчевой отрисовки `BatchDrawState::Draw`, `SetFullViewportAndScissor`, `DrawParticlesProfiled` и поэтапные функции `ExecuteSkinningPass`, `ExecuteShadowPasses` (CSM + Local Shadows), `ExecuteDepthPrepass`, `ExecuteTemporalShadowPass`, `ExecuteMainHdrPass` (Geometry + Skybox + Wireframe + `IHdrRenderPass3D` + Particles + Debug), `ExecuteViewmodelPass` (Pass 4b/4c + `CapturePresentDepth`) и пост-обработка `ExecuteResolveAndBloom`, все инструментированные `ScopedGpuProfileScope`.  
+**Пространство имён:** `gck::detail3d`
 
 ---
 
@@ -142,7 +224,7 @@
 
 **Назначение:** Хранилище и менеджер пулов 3D-геометрии (единый вершинный/индексный буферы + буфер весов скиннинга поверх `RangeAllocator` и отложенного возврата диапазонов после `FramesInFlight` кадров) и массива до 256 текстур материалов с поколенческими дескрипторами, нативной загрузкой `.gtex` (BC7/BC5/BC4/BC1/RGBA8) и кэшированием по каноническому пути с подсчётом ссылок.  
 **Пространство имён:** `gck::detail3d`  
-**Ключевые типы / макросы:** `TextureCreateRequest`, `MeshUploadRequest`, `MeshLodRange`, `GpuMesh` (включая локальные `boundsMin`/`boundsMax` и сферу `boundingCenter`/`boundingRadius`), `ResourceStore3D`.
+**Ключевые типы / макросы:** `TextureCreateRequest` (псевдоним `gck::TextureCreateRequest3D`), `MeshUploadRequest` (псевдоним `gck::MeshUploadRequest3D`), `MeshLodRange`, `GpuMesh` (включая локальные `boundsMin`/`boundsMax` и сферу `boundingCenter`/`boundingRadius`), `ResourceStore3D`.
 
 ### Класс `ResourceStore3D`
 

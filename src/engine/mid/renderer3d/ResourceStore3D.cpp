@@ -1,6 +1,7 @@
 #include "mid/renderer3d/ResourceStore3D.hpp"
 
 #include "core/AssetFormat.hpp"
+#include "mid/SceneRenderer3D.hpp"
 #include "mid/TextureLoader.hpp"
 
 #include <algorithm>

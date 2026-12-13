@@ -18,21 +18,15 @@
 #include <unordered_map>
 #include <vector>
 
+namespace gck {
+struct TextureCreateRequest3D;
+struct MeshUploadRequest3D;
+}
+
 namespace gck::detail3d {
 
-struct TextureCreateRequest {
-    std::uint16_t width = 0;
-    std::uint16_t height = 0;
-    std::span<const std::uint8_t> rgba;
-    bool srgb = true;
-};
-
-struct MeshUploadRequest {
-    const Mesh3DData* baseMesh = nullptr;
-    std::span<const SkinVertexWeights> weights{};
-    std::span<const MeshLodLevel> extraLods{};
-    float baseMinScreenSize = 0.0f;
-};
+using TextureCreateRequest = gck::TextureCreateRequest3D;
+using MeshUploadRequest = gck::MeshUploadRequest3D;
 
 struct MeshLodRange {
     std::uint32_t baseIndex = 0;

@@ -1,6 +1,6 @@
 # Справочник файлов и API Engine (`src/engine/`)
 
-В `src/engine/` находятся **139 C++-файлов** (`*.hpp` и `*.cpp`). Справочник сгруппирован по слоям архитектуры `Engine.dll` и описывает назначение файлов, ключевые типы, сигнатуры методов и внутренние функции.
+В `src/engine/` находятся **147 C++-файлов** (`*.hpp` и `*.cpp`). Справочник сгруппирован по слоям архитектуры `Engine.dll` и описывает назначение файлов, ключевые типы, сигнатуры методов и внутренние функции.
 
 *(HLSL-шейдеры в `src/engine/shaders/` и файлы конфигурации сборки `CMakeLists.txt` в данный справочник не включены; их обзор см. в [NAVIGATION.md](../NAVIGATION.md).)*
 
@@ -13,7 +13,7 @@
 | [Слои Platform и Low](platform_low.md) | `src/engine/platform/`, `src/engine/low/` | 5 | `Window`, `Win32Window`, `NriUnique`, `GpuContext` (NRI D3D12, swapchain, deferred release, BCn/буферный upload, GPU timestamps, MCP capture). |
 | [Слой Mid](mid.md) | `src/engine/mid/` | 53 | Асинхронный загрузчик (`AsyncLoader`), анимации (`ozz_animation`), аудио (`miniaudio` + `MiniaudioImpl`), разделённая физика (`Jolt`: ядро, персонаж, транспорт, рэгдолл), навигация (`Recast/Detour`), террейн, персонаж, загрузчики `.gmdl`/`.gtex`/шрифтов, частицы, интерфейсы `IHdrRenderPass3D`/`IPresentPass3D`, 2D-спрайты/текст/UI, `SceneRenderer3D`, `McpDebug.hpp`. |
 | [Подсистема MCP-сервера](mcp.md) | `src/engine/mid/mcp/` | 27 | Модульный Debug-сервер MCP (`GCK_ENABLE_MCP`): транспорт (`McpTransport`), реестр инструментов с расширениями игры (`McpToolRegistry`), очередь главного потока, интервальный GPU/CPU-профилировщик (`McpProfiler` / `profile_frames`), контроллер симуляции (`pause`/`resume`/`step_frames`/`set_time_scale`/`set_random_seed`/`hold_key`/`wait_until`/`run_sequence`), захват кадров, видеорекордер, инспектор сцены и `tools/*.cpp`. |
-| [Подсистемы 3D-рендерера](renderer3d.md) | `src/engine/mid/renderer3d/` | 25 | Внутренние проходы и хранилища `SceneRenderer3D`: Debug-линии (`DebugDraw3D`), ring-буферы, IBL, `ObjectGeometry`, `ResourceStore3D`, тени и `ShadowSystem3D`/`LocalShadowMap3D`, Temporal Shadow, compute-скиннинг, SSAO/Bloom/SMAA/FXAA, частицы. |
+| [Подсистемы 3D-рендерера](renderer3d.md) | `src/engine/mid/renderer3d/` | 33 | Внутренние подсистемы и проходы `SceneRenderer3D`: `ScenePipelines3D` (NRI layouts/pool/PSO), `SceneFrameBuilder3D` (culling/LOD/batching/SceneConstants), `ScenePassExecutor3D` (запись проходов 0–7), `SceneDebugOverlay3D` + `DebugDraw3D`, кольцевые буферы, IBL, `ObjectGeometry`, `ResourceStore3D`, тени и `ShadowSystem3D`/`LocalShadowMap3D`, Temporal Shadow, compute-скиннинг, SSAO/Bloom/SMAA/FXAA, частицы. |
 
 ## Правила поддержания актуальности
 
