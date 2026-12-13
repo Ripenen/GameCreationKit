@@ -2,6 +2,7 @@
 
 #include "low/GpuContext.hpp"
 #include "mid/mcp/McpProfiler.hpp"
+#include "mid/renderer3d/LightCullingPass3D.hpp"
 #include "mid/renderer3d/LocalShadowMap3D.hpp"
 #include "mid/renderer3d/ParticleRenderer3D.hpp"
 #include "mid/renderer3d/PostProcess3D.hpp"
@@ -202,6 +203,19 @@ void ExecuteTemporalShadowPass(nri::CommandBuffer& commands, const ScenePassCont
     ctx.temporalShadowPass->Execute(commands, frame.frameSlot, ctx.msaaSamples == 1, tsInput);
 }
 
+void ExecuteLightCullingPass(nri::CommandBuffer& commands, const ScenePassContext& ctx) {
+    const PreparedSceneFrame& frame = *ctx.frame;
+    if (!ctx.lightCullingPass || frame.stats.localLightCount == 0u) {
+        return;
+    }
+
+    const ScopedGpuProfileScope gpuScope(*ctx.gpu, commands, "Light Culling");
+    ctx.postProcessPass->EnsureDepthInShaderRead(commands);
+    ctx.lightCullingPass->Execute(commands, frame.frameSlot, frame.viewport, frame.view, frame.proj,
+        frame.stats.localLightCount, ctx.msaaSamples == 1, ctx.postProcessPass->HdrDepthMsaaSrv(),
+        ctx.localLightsSrv);
+}
+
 void ExecuteMainHdrPass(nri::CommandBuffer& commands, const ScenePassContext& ctx, const BatchDrawState& draw) {
     const auto& core = ctx.gpu->Core();
     const PreparedSceneFrame& frame = *ctx.frame;
@@ -394,6 +408,9 @@ void ExecuteSceneOffscreenPasses(nri::CommandBuffer& commands, const ScenePassCo
 
     // Pass 3b: Temporal Shadow Filtering
     ExecuteTemporalShadowPass(commands, ctx);
+
+    // Pass 3c: Forward+ Tiled 2.5D Local Light Culling
+    ExecuteLightCullingPass(commands, ctx);
 
     if (ctx.hasPresentPass) {
         const ScopedGpuProfileScope gpuScope(*ctx.gpu, commands, "Post-processing");

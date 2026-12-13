@@ -5,6 +5,7 @@
 #include "mid/mcp/McpSceneInspector.hpp"
 #endif
 #include "mid/renderer3d/IblBaker.hpp"
+#include "mid/renderer3d/LightCullingPass3D.hpp"
 #include "mid/renderer3d/LocalShadowMap3D.hpp"
 #include "mid/renderer3d/ParticleRenderer3D.hpp"
 #include "mid/renderer3d/PostProcess3D.hpp"
@@ -17,6 +18,7 @@
 #include "mid/renderer3d/ShadowMap3D.hpp"
 #include "mid/renderer3d/ShadowSystem3D.hpp"
 #include "mid/renderer3d/SkinningPass3D.hpp"
+#include "mid/renderer3d/StaticSceneBvh3D.hpp"
 #include "mid/renderer3d/TemporalShadowPass.hpp"
 
 #include <algorithm>
@@ -69,6 +71,7 @@ struct SceneRenderer3D::Impl final {
           localShadowMap(std::make_unique<LocalShadowMap3D>(gpuRef, 512u)),
           shadowSystem(std::make_unique<ShadowSystem3D>()),
           temporalShadowPass(std::make_unique<TemporalShadowPass>(gpuRef, pipelines.DescriptorPool())),
+          lightCullingPass(std::make_unique<LightCullingPass3D>(gpuRef, pipelines.DescriptorPool())),
           ibl(std::make_unique<IblBaker>(gpuRef, pipelines.DescriptorPool())),
           resources(std::make_unique<ResourceStore3D>(gpuRef, pipelines.MaterialTextureSet())),
           postProcessPass(std::make_unique<PostProcess3D>(gpuRef, pipelines.DescriptorPool())),
@@ -100,10 +103,14 @@ struct SceneRenderer3D::Impl final {
         const auto shadowSrvs = ShadowCascadeSrvs();
         const bool temporalTargetsRecreated =
             temporalShadowPass->EnsureTargets(viewport, postProcessPass->HdrDepthMsaaSrv(), shadowSrvs);
+        const bool lightCullRecreated = lightCullingPass->EnsureTargets(viewport);
         if (postTargetsRecreated && !temporalTargetsRecreated) {
             temporalShadowPass->UpdateExternalDescriptors(postProcessPass->HdrDepthMsaaSrv(), shadowSrvs);
         }
-        if (postTargetsRecreated || temporalTargetsRecreated) {
+        if (postTargetsRecreated && !lightCullRecreated) {
+            lightCullingPass->InvalidateDescriptors();
+        }
+        if (postTargetsRecreated || temporalTargetsRecreated || lightCullRecreated) {
             pipelines.MarkDescriptorsDirty();
         }
     }
@@ -135,6 +142,7 @@ struct SceneRenderer3D::Impl final {
             .ssaoSrv = ssaoDescriptor,
             .temporalShadowSrv = temporalSrv,
             .localShadowArraySrv = localShadowMap->ArraySrv(),
+            .tileLightMasksSrv = lightCullingPass->TileLightMasksSrv(frameSlot),
         };
         pipelines.SyncFrameDescriptors(frameSlot, bindings);
     }
@@ -164,12 +172,14 @@ struct SceneRenderer3D::Impl final {
     std::unique_ptr<LocalShadowMap3D> localShadowMap;
     std::unique_ptr<ShadowSystem3D> shadowSystem;
     std::unique_ptr<TemporalShadowPass> temporalShadowPass;
+    std::unique_ptr<LightCullingPass3D> lightCullingPass;
     std::unique_ptr<IblBaker> ibl;
     std::unique_ptr<ResourceStore3D> resources;
     std::unique_ptr<PostProcess3D> postProcessPass;
     std::unique_ptr<ParticleRenderer3D> particlePass;
     std::unique_ptr<ParticleRenderer3D> viewmodelParticlePass;
     std::unique_ptr<SkinningPass3D> skinningPass;
+    StaticSceneBvh3D staticBvh;
 
     std::vector<IHdrRenderPass3D*> customHdrPasses;
     IPresentPass3D* presentPass = nullptr;
@@ -423,6 +433,18 @@ float SceneRenderer3D::LodBias() const noexcept {
     return impl_->lodBias;
 }
 
+void SceneRenderer3D::SetStaticObjects(std::span<const Object3D> objects) {
+    impl_->staticBvh.Rebuild(objects, *impl_->resources);
+}
+
+void SceneRenderer3D::ClearStaticObjects() noexcept {
+    impl_->staticBvh.Clear();
+}
+
+std::uint32_t SceneRenderer3D::StaticObjectCount() const noexcept {
+    return impl_->staticBvh.ItemCount();
+}
+
 RenderStats3D SceneRenderer3D::LastFrameStats() const noexcept {
     return impl_->lastStats;
 }
@@ -460,7 +482,8 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
     std::span<const ParticleRenderData> viewmodelParticles) {
 #ifdef GCK_ENABLE_MCP
     auto* inspector = McpSceneInspector::current;
-    if (inspector && !inspector->Begin(*this, *impl_->resources, inputCamera, inputLight, viewport, objects, localLights)) {
+    if (inspector && !inspector->Begin(*this, *impl_->resources, inputCamera, inputLight, viewport, objects,
+            localLights, impl_->staticBvh.Items())) {
         inspector = nullptr;
     }
     const auto& camera = inspector ? inspector->camera : inputCamera;
@@ -512,6 +535,7 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
         .vertexSnapGridX = impl_->vertexSnapGridX,
         .vertexSnapGridY = impl_->vertexSnapGridY,
         .textureFilter = impl_->textureFilter,
+        .staticBvh = &impl_->staticBvh,
         .objects = objects,
         .localLights = localLights,
         .particles = particles,
@@ -555,6 +579,8 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
         .shadowMap = impl_->shadowMap.get(),
         .localShadowMap = impl_->localShadowMap.get(),
         .temporalShadowPass = impl_->temporalShadowPass.get(),
+        .lightCullingPass = impl_->lightCullingPass.get(),
+        .localLightsSrv = impl_->frameBuilder.LocalLightsSrv(impl_->preparedFrameSlot),
         .postProcessPass = impl_->postProcessPass.get(),
         .particlePass = impl_->particlePass.get(),
         .viewmodelParticlePass = impl_->viewmodelParticlePass.get(),

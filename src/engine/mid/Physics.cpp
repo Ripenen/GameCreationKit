@@ -367,6 +367,7 @@ Physics::Impl::Impl(const PhysicsSettings& settings)
       maxSubSteps(std::max<std::uint32_t>(settings.maxSubSteps, 1u)),
       bodyIndexToSnapshot(settings.maxBodies, kInvalidSnapshot),
       sphereGroundedFlags(std::make_unique<std::atomic<std::uint8_t>[]>(settings.maxBodies)),
+      groundedDirtyIndices(std::make_unique<std::uint32_t[]>(settings.maxBodies)),
       maxBodiesCapacity(settings.maxBodies) {
     physicsSystem.Init(
         settings.maxBodies,
@@ -420,10 +421,26 @@ void Physics::Impl::UntrackDynamicBody(JPH::BodyID id) noexcept {
     bodyIndexToSnapshot[bodyIdx] = kInvalidSnapshot;
 }
 
-void Physics::Impl::ClearSphereGroundedFlags() noexcept {
-    for (std::size_t i = 0; i < maxBodiesCapacity; ++i) {
-        sphereGroundedFlags[i].store(0, std::memory_order_relaxed);
+void Physics::Impl::MarkSphereGrounded(std::uint32_t bodyIdx) noexcept {
+    if (bodyIdx >= maxBodiesCapacity) {
+        return;
     }
+    if (sphereGroundedFlags[bodyIdx].exchange(1, std::memory_order_relaxed) == 0) {
+        const std::uint32_t slot = groundedDirtyCount.fetch_add(1, std::memory_order_relaxed);
+        if (slot < maxBodiesCapacity) {
+            groundedDirtyIndices[slot] = bodyIdx;
+        }
+    }
+}
+
+void Physics::Impl::ClearSphereGroundedFlags() noexcept {
+    const std::uint32_t dirtyCount = std::min<std::uint32_t>(
+        groundedDirtyCount.load(std::memory_order_relaxed),
+        static_cast<std::uint32_t>(maxBodiesCapacity));
+    for (std::uint32_t i = 0; i < dirtyCount; ++i) {
+        sphereGroundedFlags[groundedDirtyIndices[i]].store(0, std::memory_order_relaxed);
+    }
+    groundedDirtyCount.store(0, std::memory_order_relaxed);
 }
 
 void Physics::Impl::PhysicsContactListener::RecordSphereGround(const JPH::Body& inBody1, const JPH::Body& inBody2,
@@ -434,17 +451,11 @@ void Physics::Impl::PhysicsContactListener::RecordSphereGround(const JPH::Body& 
     const float ny = inManifold.mWorldSpaceNormal.GetY();
     if (ny < -0.35f && inBody1.GetMotionType() == JPH::EMotionType::Dynamic &&
         inBody1.GetShape() && inBody1.GetShape()->GetSubType() == JPH::EShapeSubType::Sphere) {
-        const std::uint32_t idx = inBody1.GetID().GetIndex();
-        if (idx < physics_.maxBodiesCapacity) {
-            physics_.sphereGroundedFlags[idx].store(1, std::memory_order_relaxed);
-        }
+        physics_.MarkSphereGrounded(inBody1.GetID().GetIndex());
     }
     if (ny > 0.35f && inBody2.GetMotionType() == JPH::EMotionType::Dynamic &&
         inBody2.GetShape() && inBody2.GetShape()->GetSubType() == JPH::EShapeSubType::Sphere) {
-        const std::uint32_t idx = inBody2.GetID().GetIndex();
-        if (idx < physics_.maxBodiesCapacity) {
-            physics_.sphereGroundedFlags[idx].store(1, std::memory_order_relaxed);
-        }
+        physics_.MarkSphereGrounded(inBody2.GetID().GetIndex());
     }
 }
 

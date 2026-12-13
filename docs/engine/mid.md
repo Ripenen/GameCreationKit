@@ -341,7 +341,7 @@
 - `Illumination` — расширение `Material`: параметры Metallic-Roughness PBR (`metallic`, `roughness`, `ao`, `normalStrength`, `emissive`, `uvScale`), карты (`albedoMap`, `normalMap`, `metallicRoughnessMap`) и двухслойный slope-blend (`slopeBlendEnabled`, `slopeStartCos`, `slopeEndCos`, `slopeAlbedoMap`, `slopeNormalMap`).
 - `GlobalLight` — направленный свет солнца, интенсивность IBL, дальность CSM (`shadowMaxDistance`) и `cascadeSplitLambda`.
 - `LightType` (`enum class LightType : std::uint8_t`) — `Point = 0`, `Spot = 1`.
-- `LocalLight` — точечный или прожекторный локальный источник света для forward PBR прохода (с опциональными динамическими тенями `castShadows`, `shadowBias`).
+- `LocalLight` — точечный или прожекторный локальный источник света для Forward+ PBR прохода (с опциональными динамическими тенями `castShadows`, `shadowBias` и смещением приоритета `float priority = 0.0f` для отбора при превышении лимита источников/слоёв теней).
 - `AtmosphereSettings` — градиенты неба, параметры солнечного диска, экспоненциального и ограничивающего видимость песчаного тумана (`fogColor`, `fogColorWeight`, `fogEnd`, `fogMaxOpacity`, `fogHeightBase`, `fogHeightFalloff`, `fogHeightDensity`, `fogSunScatter`, `fogHorizonHeight`) и процедурных облаков (`bool operator==(const AtmosphereSettings&) const noexcept = default`).
 - `SsaoSettings` — параметры half-res SSAO (`enabled`, `radius`, `bias`, `intensity`).
 - `ToneMappingMode` (`AcesFilmic = 0`, `Neutral = 1`), `PostAaMode` (`Off = 0`, `Fxaa = 1`, `FxaaHigh = 2`, `Smaa = 3`).
@@ -652,14 +652,14 @@
 
 ## `src/engine/mid/PhysicsInternal.hpp`
 
-**Назначение:** Общий внутренний заголовок подсистемы физики: слои/фильтры Jolt (`ObjectLayers`, `BroadPhaseLayers`), адаптер `JoltJobSystemAdapter` (поверх `gck::JobSystem` без strict-aliasing нарушений), отслеживание `BodyId` по поколениям слотов (`DynamicBodySlot`), а также определения `Physics::Impl`, `PhysicsCharacter::Impl`, `PhysicsVehicle::Impl` и `PhysicsRagdoll::Impl`.  
+**Назначение:** Общий внутренний заголовок подсистемы физики: слои/фильтры Jolt (`ObjectLayers`, `BroadPhaseLayers`), адаптер `JoltJobSystemAdapter` (поверх `gck::JobSystem` без strict-aliasing нарушений), отслеживание динамических снимков (`DynamicBodySnapshot`), lock-free список затронутых сферических тел (`groundedDirtyIndices`/`groundedDirtyCount`, `MarkSphereGrounded`/`ClearSphereGroundedFlags`), а также определения `Physics::Impl`, `PhysicsCharacter::Impl`, `PhysicsVehicle::Impl` и `PhysicsRagdoll::Impl`.  
 **Пространство имён:** `gck::detail_phys`, `gck`
 
 ---
 
 ## `src/engine/mid/Physics.cpp`
 
-**Назначение:** Реализация ядра `Physics` поверх Jolt Physics v5.7.0 (`JoltRuntimeLease`, `TempAllocatorImplWithMallocFallback`, твёрдые тела с проверкой `BodyId` и повёрнутым `colliderOffset`, проверка `EPhysicsUpdateError`, контакты шасси/сфер, raycast и интерполяция активных тел без обновления спящих). При `GCK_ENABLE_MCP` `Physics::Step` инструментирован легковесным `detail_mcp::ScopedPhysicsCpuTimer` для учёта времени физики в `profile_frames`.  
+**Назначение:** Реализация ядра `Physics` поверх Jolt Physics v5.7.0 (`JoltRuntimeLease`, `TempAllocatorImplWithMallocFallback`, твёрдые тела с проверкой `BodyId` и повёрнутым `colliderOffset`, проверка `EPhysicsUpdateError`, контакты шасси/сфер с O(K)-сбросом только затронутых `sphereGroundedFlags` через `MarkSphereGrounded`/`ClearSphereGroundedFlags`, raycast и интерполяция активных тел без обновления спящих). При `GCK_ENABLE_MCP` `Physics::Step` инструментирован легковесным `detail_mcp::ScopedPhysicsCpuTimer` для учёта времени физики в `profile_frames`.  
 **Пространство имён:** `gck`
 
 ---
@@ -702,7 +702,7 @@
 **Ключевые типы / макросы:**
 - `TextureCreateRequest3D`, `MeshUploadRequest3D`, `ViewmodelRenderSettings`, `TextureFilter3D` (`Linear = 0`, `Nearest = 1`), `RenderStats3D`.
 - `#ifndef NDEBUG` `DebugViewMode` (`Final`, `ShadowMask`, `Ssao`, `Normals`, `Depth`, `Albedo`, `Roughness`, `LightingOnly`, `ShadowCascades`, `Overdraw`, `Lod`, `Collision`, `BoundingBoxes`, `Skeleton`, `ObjectId`).
-- `SceneRenderer3D` (PIMPL; константы: `ShadowMapSize`, `CascadeCount`, `ShadowMapCount`, `MsaaSamples`, `HdrFormat`, `BloomMipCount`, `MaxMaterialTextures`, `MaxLocalLights`, `MaxLocalShadowSlices`; все публичные методы экспортированы с `GCK_ENGINE_API`).
+- `SceneRenderer3D` (PIMPL; константы: `ShadowMapSize`, `CascadeCount`, `ShadowMapCount`, `MsaaSamples`, `HdrFormat`, `BloomMipCount`, `MaxMaterialTextures`, `MaxLocalLights = 256`, `MaxLocalShadowSlices = 24`; все публичные методы экспортированы с `GCK_ENGINE_API`).
 
 ### Класс `SceneRenderer3D`
 
@@ -714,6 +714,7 @@
 - `GCK_ENGINE_API void SetAtmosphere(const AtmosphereSettings& atmosphere) noexcept` / `GCK_ENGINE_API const AtmosphereSettings& Atmosphere() const noexcept` — настройка неба/тумана/облаков; при изменении цветов неба/земли помечает IBL для inline-перепекания.
 - `GCK_ENGINE_API void Warmup(WindowSize renderViewport, nri::Format swapChainFormat)` — заранее запекает IBL и создаёт offscreen-таргеты/PSO до первого кадра.
 - `GCK_ENGINE_API void SetSsao(...)` / `Ssao()`, `SetPostProcess(...)` / `PostProcess()`, `SetLodBias(...)` / `LodBias()`, `LastFrameStats()` — экспортируемые геттеры и сеттеры параметров проходов и статистики.
+- `GCK_ENGINE_API void SetStaticObjects(std::span<const Object3D> objects)` / `GCK_ENGINE_API void ClearStaticObjects() noexcept` / `GCK_ENGINE_API std::uint32_t StaticObjectCount() const noexcept` — регистрация и очистка неизменяемой геометрии сцены во внутреннем SAH BVH (`StaticSceneBvh3D`) для быстрого иерархического отсечения камерой и тенями (динамические объекты по-прежнему передаются в `RenderOffscreenPasses`).
 - `GCK_ENGINE_API void SetMsaaMode(MsaaMode mode)` / `GetMsaaMode()` / `ActiveMsaaSamples()` / `MaxSupportedMsaaMode()` / `Gpu()` — смена уровня MSAA с пересозданием MSAA PSO и таргетов, доступ к числу сэмплов и `GpuContext`.
 - `GCK_ENGINE_API void AddHdrPass(IHdrRenderPass3D* pass)` / `RemoveHdrPass(IHdrRenderPass3D* pass) noexcept` — регистрация и удаление пользовательских игровых проходов, исполняемых в MSAA HDR-проходе.
 - `GCK_ENGINE_API void SetPresentPass(IPresentPass3D* pass) noexcept` / `IPresentPass3D* PresentPass() const noexcept` — подключение пользовательского прохода презентации / полноэкранной постобработки, получающего offscreen LDR-текстуру вместо стандартного композита.
@@ -728,7 +729,7 @@
 
 ## `src/engine/mid/SceneRenderer3D.cpp`
 
-**Назначение:** Реализация PIMPL-координатора `SceneRenderer3D`, связывающего внутренние подсистемы из `src/engine/mid/renderer3d/` (`ScenePipelines3D`, `SceneFrameBuilder3D`, `SceneDebugOverlay3D`, `ScenePassExecutor3D`, `ResourceStore3D`, `ShadowSystem3D`, `ShadowMap3D`, `LocalShadowMap3D`, `TemporalShadowPass`, `IblBaker`, `PostProcess3D`, `ParticleRenderer3D`, `SkinningPass3D`) и `McpSceneInspector`.  
+**Назначение:** Реализация PIMPL-координатора `SceneRenderer3D`, связывающего внутренние подсистемы из `src/engine/mid/renderer3d/` (`ScenePipelines3D`, `SceneFrameBuilder3D`, `StaticSceneBvh3D`, `LightCullingPass3D`, `SceneDebugOverlay3D`, `ScenePassExecutor3D`, `ResourceStore3D`, `ShadowSystem3D`, `ShadowMap3D`, `LocalShadowMap3D`, `TemporalShadowPass`, `IblBaker`, `PostProcess3D`, `ParticleRenderer3D`, `SkinningPass3D`) и `McpSceneInspector`.  
 **Пространство имён:** `gck`
 
 ### Ключевые внутренние функции и вспомогательные сущности

@@ -270,6 +270,9 @@
 - `inline FrustumPlanes ExtractFrustumPlanes(const Mat4& vp) noexcept` — извлекает 6 нормализованных плоскостей отсечения (Gribb–Hartmann) для правостороннего пространства клиппинга D3D12 `[0, 1]`.
 - `inline bool SphereIntersectsFrustum(const FrustumPlanes& frustum, Vec3 center, float radius) noexcept` — проверяет пересечение ограничивающей сферы со всеми 6 плоскостями фрустума.
 - `inline bool SphereIntersectsShadowFrustum(const FrustumPlanes& frustum, Vec3 center, float radius) noexcept` — проверяет пересечение сферы со всеми плоскостями, кроме ближней (`i == 4`), чтобы учитывать кастеров теней за ближней плоскостью при включённом `depthClamp`.
+- `inline bool AabbIntersectsFrustum(const FrustumPlanes& frustum, Vec3 boundsMin, Vec3 boundsMax) noexcept` — проверяет пересечение AABB со всеми 6 плоскостями фрустума (p-vertex тест).
+- `inline bool AabbIntersectsShadowFrustum(const FrustumPlanes& frustum, Vec3 boundsMin, Vec3 boundsMax) noexcept` — проверяет пересечение AABB с фрустумом тени (без ближней плоскости `i == 4`).
+- `inline bool SphereIntersectsAabb(Vec3 center, float radius, Vec3 boundsMin, Vec3 boundsMax) noexcept` — проверяет пересечение сферы и AABB (используется при отсечении локальных теней в BVH).
 
 ---
 

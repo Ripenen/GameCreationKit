@@ -33,6 +33,7 @@ class ParticleRenderer3D;
 class ResourceStore3D;
 class SceneDebugOverlay3D;
 class SkinningPass3D;
+class StaticSceneBvh3D;
 
 struct InstanceBatch {
     std::uint32_t baseVertex = 0;
@@ -58,6 +59,7 @@ struct SceneFrameBuildInput {
     float vertexSnapGridX = 0.0f;
     float vertexSnapGridY = 0.0f;
     TextureFilter3D textureFilter = TextureFilter3D::Linear;
+    const StaticSceneBvh3D* staticBvh = nullptr;
     std::span<const Object3D> objects;
     std::span<const LocalLight> localLights;
     std::span<const ParticleRenderData> particles;
@@ -89,6 +91,8 @@ struct PreparedSceneFrame {
     const ShadowFrameState* shadowState = nullptr;
     std::array<std::uint32_t, ShadowMapCount> shadowSizes{};
     std::uint32_t activeLocalShadowSlices = 0;
+    std::uint32_t tileCountX = 0;
+    std::uint32_t tileCountY = 0;
     bool hasViewmodelRender = false;
     bool buffersReallocated = false;
     HdrPassContext hdrCtx{};
@@ -147,6 +151,23 @@ private:
         FrustumPlanes frustum{};
     };
 
+    struct ScoredLocalLight {
+        std::uint32_t index = 0;
+        float score = 0.0f;
+        Vec3 linearColor{};
+        Vec3 direction{};
+        float cosInner = 0.0f;
+        float cosOuter = 0.0f;
+        float outerRad = 0.0f;
+    };
+
+    struct TouchedStaticEntry {
+        std::uint32_t itemIndex = 0;
+        bool visible = false;
+        std::uint8_t cascadeMask = 0;
+        std::uint32_t localShadowMask = 0;
+    };
+
     void ClearFrameScratch() noexcept;
     void CullAndUploadLocalLights(const SceneFrameBuildInput& in, const FrustumPlanes& cameraFrustum,
         std::array<LocalShadowSliceInfo, MaxLocalShadowSlices>& outSlices,
@@ -154,7 +175,8 @@ private:
     void BuildBatchGroup(std::vector<InstanceRef>& refs, std::vector<InstanceBatch>& outBatches,
         std::uint32_t* mappedIndices, std::uint32_t& writeCursor, bool sortFrontToBack) const;
     [[nodiscard]] GpuSceneConstants BuildWorldSceneConstants(const SceneFrameBuildInput& in, const Mat4& view,
-        const Mat4& viewProj, const Mat4& invViewProj, std::uint32_t lightCount, float debugViewIndex) const noexcept;
+        const Mat4& viewProj, const Mat4& invViewProj, std::uint32_t lightCount, std::uint32_t tileCountX,
+        std::uint32_t tileCountY, float debugViewIndex) const noexcept;
 
     GpuContext& gpu_;
 
@@ -166,6 +188,14 @@ private:
     MappedStructuredRingBuffer<std::uint32_t> instanceIndices_;
 
     // Per-frame reusable CPU scratch buffers (zero heap allocations in steady state).
+    std::vector<ScoredLocalLight> lightCandidates_;
+    std::vector<TouchedStaticEntry> touchedStatics_;
+    std::vector<std::uint32_t> staticTouchStamp_;
+    std::vector<std::uint32_t> staticTouchedSlot_;
+    std::uint32_t staticFrameStamp_ = 0;
+#ifdef GCK_ENABLE_MCP
+    std::vector<std::uint32_t> mcpEditedStatics_;
+#endif
     std::vector<InstanceRef> cameraRefs_;
     std::vector<InstanceRef> viewmodelRefs_;
     std::array<std::vector<InstanceRef>, ShadowMapCount> cascadeRefs_{};

@@ -25,6 +25,7 @@ struct FrameDescriptorBindings {
     const nri::Descriptor* ssaoSrv = nullptr;
     const nri::Descriptor* temporalShadowSrv = nullptr;
     const nri::Descriptor* localShadowArraySrv = nullptr;
+    const nri::Descriptor* tileLightMasksSrv = nullptr;
 };
 
 // Owns SceneRenderer3D's shared descriptor pool, pipeline layouts, frame descriptor sets, and graphics PSOs.

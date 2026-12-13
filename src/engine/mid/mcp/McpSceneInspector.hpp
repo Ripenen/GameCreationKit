@@ -12,6 +12,7 @@ namespace gck {
 
 namespace detail3d {
 class ResourceStore3D;
+struct StaticSceneItem;
 }
 
 std::optional<Vec3> ParseMcpVec3(const nlohmann::json& arr);
@@ -71,7 +72,8 @@ public:
 
     bool Begin(SceneRenderer3D& renderer, const detail3d::ResourceStore3D& resources,
         const Camera3D& inputCamera, const GlobalLight& inputLight, WindowSize viewport,
-        std::span<const Object3D> objects, std::span<const LocalLight> lights);
+        std::span<const Object3D> objects, std::span<const LocalLight> lights,
+        std::span<const detail3d::StaticSceneItem> staticItems = {});
     void EndFrame(float gpuMs, float simDt) noexcept;
     void Detach(SceneRenderer3D& renderer) noexcept;
     static McpSceneInspector& Active();
@@ -80,6 +82,8 @@ public:
     void SetCamera(const McpCameraCommand& cmd);
     void SetSettings(const McpSettingsCommand& cmd);
     void SetSun(const McpSunCommand& cmd);
+
+    [[nodiscard]] bool HasEdits() const noexcept { return !edits_.empty(); }
 
     const Edit* Find(std::uint64_t id) noexcept {
         if (edits_.empty()) return nullptr;
@@ -91,7 +95,8 @@ public:
 
 private:
     void Inspect(McpSceneRequest& request, const detail3d::ResourceStore3D& resources,
-        std::span<const Object3D> objects, std::span<const LocalLight> lights);
+        std::span<const Object3D> objects, std::span<const LocalLight> lights,
+        std::span<const detail3d::StaticSceneItem> staticItems);
 
     SceneRenderer3D* renderer_ = nullptr;
     WindowSize viewport_{};

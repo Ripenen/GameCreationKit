@@ -22,8 +22,10 @@ inline constexpr nri::Format LdrFormat = nri::Format::RGBA8_UNORM;
 inline constexpr nri::Format ShadowFormat = nri::Format::D16_UNORM;
 inline constexpr std::uint32_t BloomMipCount = 5;
 inline constexpr std::uint32_t MaxMaterialTextures = 256;
-inline constexpr std::uint32_t MaxLocalLights = 64;
+inline constexpr std::uint32_t MaxLocalLights = 256;
 inline constexpr std::uint32_t MaxLocalShadowSlices = 24; // Up to 4 shadowed point lights (6 faces) or mix with spot lights.
+inline constexpr std::uint32_t LightCullTileSize = 16;
+inline constexpr std::uint32_t LightCullTileWords = (MaxLocalLights + 31u) / 32u;
 inline constexpr std::uint32_t BrdfLutSize = 128;
 inline constexpr std::uint32_t IrradianceCubeSize = 32;
 inline constexpr std::uint32_t PrefilterCubeSize = 128;
@@ -55,9 +57,20 @@ struct alignas(16) GpuSceneConstants {
     Vec4 fogColorAndWeight;      // rgb=linear fogColor, w=fogColorWeight
     Vec4 fogRangeAndHeight;      // x=fogEnd, y=fogMaxOpacity, z=fogHeightBase, w=fogHeightFalloff
     Vec4 fogExtraParams;         // x=fogHeightDensity, y=fogSunScatter, z=fogHorizonHeight, w=vertexSnapGridY (0 = disabled)
+    Vec4 forwardPlusParams;      // x=tileCountX (0 = bypass tiled culling), y=tileCountY, z=tileSize, w=reserved
 };
 
-static_assert(sizeof(GpuSceneConstants) == 720, "GpuSceneConstants layout must match HLSL SceneConstants");
+static_assert(sizeof(GpuSceneConstants) == 736, "GpuSceneConstants layout must match HLSL SceneConstants");
+
+struct alignas(16) GpuLightCullConstants {
+    Mat4 view;
+    Vec4 projParams;               // x=1/proj00, y=1/proj11, z=proj22, w=proj23
+    std::uint32_t screenParams[4]; // x=width, y=height, z=tileCountX, w=tileCountY
+    std::uint32_t lightParams[4];  // x=lightCount, y=tileWords, z=reserved, w=reserved
+};
+
+static_assert(sizeof(GpuLightCullConstants) == 112,
+    "GpuLightCullConstants layout must match HLSL LightCullConstants");
 
 struct alignas(16) GpuObjectData {
     Mat4 world;

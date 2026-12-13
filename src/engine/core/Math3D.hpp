@@ -504,4 +504,42 @@ inline bool SphereIntersectsShadowFrustum(const FrustumPlanes& frustum, Vec3 cen
     return true;
 }
 
+inline bool AabbIntersectsFrustum(const FrustumPlanes& frustum, Vec3 boundsMin, Vec3 boundsMax) noexcept {
+    for (const Vec4& p : frustum.planes) {
+        const float px = (p.x >= 0.0f) ? boundsMax.x : boundsMin.x;
+        const float py = (p.y >= 0.0f) ? boundsMax.y : boundsMin.y;
+        const float pz = (p.z >= 0.0f) ? boundsMax.z : boundsMin.z;
+        if (p.x * px + p.y * py + p.z * pz + p.w < 0.0f) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool AabbIntersectsShadowFrustum(const FrustumPlanes& frustum, Vec3 boundsMin, Vec3 boundsMax) noexcept {
+    for (int i = 0; i < 6; ++i) {
+        if (i == 4) {
+            continue;
+        }
+        const Vec4& p = frustum.planes[i];
+        const float px = (p.x >= 0.0f) ? boundsMax.x : boundsMin.x;
+        const float py = (p.y >= 0.0f) ? boundsMax.y : boundsMin.y;
+        const float pz = (p.z >= 0.0f) ? boundsMax.z : boundsMin.z;
+        if (p.x * px + p.y * py + p.z * pz + p.w < 0.0f) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool SphereIntersectsAabb(Vec3 center, float radius, Vec3 boundsMin, Vec3 boundsMax) noexcept {
+    const float cx = std::clamp(center.x, boundsMin.x, boundsMax.x);
+    const float cy = std::clamp(center.y, boundsMin.y, boundsMax.y);
+    const float cz = std::clamp(center.z, boundsMin.z, boundsMax.z);
+    const float dx = center.x - cx;
+    const float dy = center.y - cy;
+    const float dz = center.z - cz;
+    return (dx * dx + dy * dy + dz * dz) <= (radius * radius);
+}
+
 } // namespace gck

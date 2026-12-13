@@ -221,7 +221,7 @@
 
 - `std::optional<Vec3> ParseMcpVec3(const nlohmann::json& arr)` — проверка трёх конечных чисел.
 - `McpSceneRequest`: `static void AppendTools(nlohmann::json& tools)`, `static std::shared_ptr<McpSceneRequest> Parse(std::string_view name, const nlohmann::json& args)`, `nlohmann::json Result() const`.
-- `McpSceneInspector`: `static thread_local McpSceneInspector* current`, `bool Begin(...)`, `void EndFrame(float gpuMs, float simDt) noexcept` (вращение солнца по `simDt`, метрики `PerfMonitor` по wall-clock), `void Detach(SceneRenderer3D& renderer) noexcept`, `static McpSceneInspector& Active()`, `bool ReadState(Window& window, McpGameState& state) const`, `std::optional<RenderStats3D> LastRenderStats() const noexcept`, `void SetCamera(...)`, `void SetSettings(...)`, `void SetSun(...)`, `const Edit* Find(std::uint64_t id) noexcept`.
+- `McpSceneInspector`: `static thread_local McpSceneInspector* current`, `bool Begin(..., std::span<const detail3d::StaticSceneItem> staticItems = {})` (инспектирует как статические объекты BVH, так и динамические `objects`), `void EndFrame(float gpuMs, float simDt) noexcept` (вращение солнца по `simDt`, метрики `PerfMonitor` по wall-clock), `void Detach(SceneRenderer3D& renderer) noexcept`, `static McpSceneInspector& Active()`, `bool ReadState(Window& window, McpGameState& state) const`, `std::optional<RenderStats3D> LastRenderStats() const noexcept`, `void SetCamera(...)`, `void SetSettings(...)`, `void SetSun(...)`, `[[nodiscard]] bool HasEdits() const noexcept`, `const Edit* Find(std::uint64_t id) noexcept`.
 
 ---
 

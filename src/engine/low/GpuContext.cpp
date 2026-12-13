@@ -5,8 +5,10 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <chrono>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -70,6 +72,32 @@ struct DeferredReleaseBatch {
     std::vector<NriPipeline> pipelines;
 };
 
+constexpr std::uint64_t UploadRingCapacityBytes = 16ull * 1024ull * 1024ull;
+constexpr std::size_t InitialUploadCommandSlots = 4;
+constexpr std::size_t MaxUploadCommandSlots = 16;
+
+struct UploadCommandSlot {
+    NriCommandAllocator allocator;
+    NriCommandBuffer commandBuffer;
+    std::uint64_t fenceValue = 0;
+};
+
+struct PendingUploadRingRange {
+    std::uint64_t fenceValue = 0;
+    std::uint64_t bytes = 0;
+};
+
+struct PendingOverflowStaging {
+    std::uint64_t fenceValue = 0;
+    NriBuffer buffer;
+};
+
+struct UploadRingReservation {
+    std::uint64_t offset = 0;
+    std::uint64_t consumedBytes = 0;
+    std::uint64_t nextHead = 0;
+};
+
 } // namespace
 
 void CheckNri(nri::Result result, const char* operation) {
@@ -103,9 +131,10 @@ struct GpuContext::Impl final {
         CheckNri(core.CreateFence(*device, {nri::SWAPCHAIN_SEMAPHORE}, swapChainSemaphore.Out(core)),
             "Create swap chain semaphore");
 
-        CheckNri(core.CreateCommandAllocator(*queue, uploadAllocator.Out(core)), "Create upload command allocator");
-        CheckNri(core.CreateCommandBuffer(*uploadAllocator, uploadCommandBuffer.Out(core)),
-            "Create upload command buffer");
+        uploadCmdSlots.reserve(MaxUploadCommandSlots);
+        for (std::size_t i = 0; i < InitialUploadCommandSlots; ++i) {
+            CreateUploadCommandSlot();
+        }
         CheckNri(core.CreateFence(*device, {}, uploadFence.Out(core)), "Create upload fence");
 
         const auto& devDesc = core.GetDeviceDesc(*device);
@@ -152,10 +181,15 @@ struct GpuContext::Impl final {
 #endif
         readback.Reset();
         DestroyTargets();
-        uploadStaging.Reset();
+        pendingOverflowBuffers.clear();
+        pendingRingRanges.clear();
+        if (uploadRingMapped && uploadRingBuffer) {
+            core.UnmapBuffer(*uploadRingBuffer);
+            uploadRingMapped = nullptr;
+        }
+        uploadRingBuffer.Reset();
         uploadFence.Reset();
-        uploadCommandBuffer.Reset();
-        uploadAllocator.Reset();
+        uploadCmdSlots.clear();
         swapChainSemaphore.Reset();
         frameFence.Reset();
         for (auto& frame : frames) {
@@ -171,6 +205,10 @@ struct GpuContext::Impl final {
     void WaitIdle() {
         if (queue) {
             CheckNri(core.QueueWaitIdle(queue), "Wait for graphics queue idle");
+        }
+        ReclaimCompletedUploads(uploadFenceValue);
+        for (auto& slot : uploadCmdSlots) {
+            slot.fenceValue = 0;
         }
         std::vector<DeferredReleaseBatch> toDestroy;
         {
@@ -207,16 +245,152 @@ struct GpuContext::Impl final {
         return deferredQueue.back();
     }
 
-    void EnsureUploadStagingCapacity(std::uint64_t requiredBytes) {
-        if (requiredBytes <= uploadStagingCapacity) {
+    UploadCommandSlot& CreateUploadCommandSlot() {
+        UploadCommandSlot slot{};
+        CheckNri(core.CreateCommandAllocator(*queue, slot.allocator.Out(core)), "Create upload command allocator");
+        CheckNri(core.CreateCommandBuffer(*slot.allocator, slot.commandBuffer.Out(core)),
+            "Create upload command buffer");
+        uploadCmdSlots.push_back(std::move(slot));
+        return uploadCmdSlots.back();
+    }
+
+    void EnsureUploadRingBuffer() {
+        if (uploadRingBuffer) {
             return;
         }
-        const std::uint64_t newCapacity = std::max<std::uint64_t>(requiredBytes, 256ull * 1024ull);
         NriBuffer buffer;
-        CheckNri(core.CreateCommittedBuffer(*device, nri::MemoryLocation::HOST_UPLOAD, 0.0f, {.size = newCapacity},
-            buffer.Out(core)), "Create upload staging buffer");
-        uploadStaging = std::move(buffer);
-        uploadStagingCapacity = newCapacity;
+        CheckNri(core.CreateCommittedBuffer(*device, nri::MemoryLocation::HOST_UPLOAD, 0.0f,
+            {.size = UploadRingCapacityBytes}, buffer.Out(core)), "Create upload ring staging buffer");
+        auto* mapped = static_cast<std::uint8_t*>(core.MapBuffer(*buffer, 0, UploadRingCapacityBytes));
+        if (!mapped) {
+            throw std::runtime_error("Could not persistently map upload ring staging buffer");
+        }
+        uploadRingBuffer = std::move(buffer);
+        uploadRingMapped = mapped;
+        uploadRingCapacity = UploadRingCapacityBytes;
+        uploadRingHead = 0;
+        uploadRingTail = 0;
+        uploadRingUsed = 0;
+    }
+
+    void ReclaimCompletedUploads(std::uint64_t completedFence) noexcept {
+        while (!pendingRingRanges.empty() && pendingRingRanges.front().fenceValue <= completedFence) {
+            const std::uint64_t freed = pendingRingRanges.front().bytes;
+            pendingRingRanges.pop_front();
+            if (uploadRingCapacity > 0) {
+                uploadRingTail = (uploadRingTail + freed) % uploadRingCapacity;
+            }
+            uploadRingUsed = (freed <= uploadRingUsed) ? (uploadRingUsed - freed) : 0;
+        }
+        if (uploadRingUsed == 0) {
+            uploadRingHead = 0;
+            uploadRingTail = 0;
+        }
+        while (!pendingOverflowBuffers.empty() && pendingOverflowBuffers.front().fenceValue <= completedFence) {
+            pendingOverflowBuffers.pop_front();
+        }
+    }
+
+    UploadCommandSlot& AcquireUploadCommandSlot() {
+        const std::uint64_t completed = core.GetFenceValue(*uploadFence);
+        ReclaimCompletedUploads(completed);
+
+        for (auto& slot : uploadCmdSlots) {
+            if (slot.fenceValue <= completed) {
+                return slot;
+            }
+        }
+        if (uploadCmdSlots.size() < MaxUploadCommandSlots) {
+            return CreateUploadCommandSlot();
+        }
+
+        UploadCommandSlot* oldest = &uploadCmdSlots.front();
+        for (auto& slot : uploadCmdSlots) {
+            if (slot.fenceValue < oldest->fenceValue) {
+                oldest = &slot;
+            }
+        }
+        core.Wait(*uploadFence, oldest->fenceValue);
+        ReclaimCompletedUploads(oldest->fenceValue);
+        return *oldest;
+    }
+
+    UploadRingReservation ReserveUploadRingSlice(std::uint64_t requiredBytes, std::uint64_t startAlignment) {
+        assert(requiredBytes > 0 && requiredBytes <= uploadRingCapacity);
+        for (;;) {
+            ReclaimCompletedUploads(core.GetFenceValue(*uploadFence));
+
+            if (uploadRingUsed == 0) {
+                uploadRingHead = 0;
+                uploadRingTail = 0;
+                return {
+                    .offset = 0,
+                    .consumedBytes = requiredBytes,
+                    .nextHead = (requiredBytes == uploadRingCapacity) ? 0 : requiredBytes,
+                };
+            }
+
+            if (uploadRingUsed < uploadRingCapacity) {
+                if (uploadRingHead > uploadRingTail) {
+                    const std::uint64_t aligned = AlignUp(uploadRingHead, startAlignment);
+                    if (aligned <= uploadRingCapacity && requiredBytes <= uploadRingCapacity - aligned) {
+                        const std::uint64_t end = aligned + requiredBytes;
+                        return {
+                            .offset = aligned,
+                            .consumedBytes = (aligned - uploadRingHead) + requiredBytes,
+                            .nextHead = (end == uploadRingCapacity) ? 0 : end,
+                        };
+                    }
+                    if (requiredBytes <= uploadRingTail) {
+                        const std::uint64_t tailPadding = uploadRingCapacity - uploadRingHead;
+                        return {
+                            .offset = 0,
+                            .consumedBytes = tailPadding + requiredBytes,
+                            .nextHead = requiredBytes,
+                        };
+                    }
+                } else {
+                    const std::uint64_t aligned = AlignUp(uploadRingHead, startAlignment);
+                    if (aligned <= uploadRingTail && requiredBytes <= uploadRingTail - aligned) {
+                        return {
+                            .offset = aligned,
+                            .consumedBytes = (aligned - uploadRingHead) + requiredBytes,
+                            .nextHead = aligned + requiredBytes,
+                        };
+                    }
+                }
+            }
+
+            assert(!pendingRingRanges.empty());
+            const std::uint64_t waitValue = pendingRingRanges.front().fenceValue;
+            core.Wait(*uploadFence, waitValue);
+        }
+    }
+
+    void CommitUploadRingSlice(const UploadRingReservation& reservation, std::uint64_t fenceValue) {
+        uploadRingHead = reservation.nextHead;
+        uploadRingUsed += reservation.consumedBytes;
+        pendingRingRanges.push_back({fenceValue, reservation.consumedBytes});
+    }
+
+    std::uint64_t SubmitUploadCommandSlot(UploadCommandSlot& slot, bool waitForCompletion, const char* opLabel) {
+        nri::CommandBuffer* cmdBuf = slot.commandBuffer.Get();
+        const std::uint64_t signalValue = uploadFenceValue + 1u;
+        const nri::FenceSubmitDesc done{uploadFence.Get(), signalValue, nri::StageBits::ALL};
+        const nri::QueueSubmitDesc submit{
+            .commandBuffers = &cmdBuf,
+            .commandBufferNum = 1,
+            .signalFences = &done,
+            .signalFenceNum = 1,
+        };
+        CheckNri(core.QueueSubmit(*queue, submit), opLabel);
+        uploadFenceValue = signalValue;
+        slot.fenceValue = signalValue;
+        if (waitForCompletion) {
+            core.Wait(*uploadFence, signalValue);
+            ReclaimCompletedUploads(signalValue);
+        }
+        return signalValue;
     }
 
     void CreateTargets(WindowSize newSize) {
@@ -649,12 +823,17 @@ struct GpuContext::Impl final {
     NriFence swapChainSemaphore;
     std::uint64_t submittedFrame = 0;
 
-    NriCommandAllocator uploadAllocator;
-    NriCommandBuffer uploadCommandBuffer;
+    std::vector<UploadCommandSlot> uploadCmdSlots;
     NriFence uploadFence;
     std::uint64_t uploadFenceValue = 0;
-    NriBuffer uploadStaging;
-    std::uint64_t uploadStagingCapacity = 0;
+    NriBuffer uploadRingBuffer;
+    std::uint8_t* uploadRingMapped = nullptr;
+    std::uint64_t uploadRingCapacity = 0;
+    std::uint64_t uploadRingHead = 0;
+    std::uint64_t uploadRingTail = 0;
+    std::uint64_t uploadRingUsed = 0;
+    std::deque<PendingUploadRingRange> pendingRingRanges;
+    std::deque<PendingOverflowStaging> pendingOverflowBuffers;
 
     WindowSize size{};
     nri::Format colorFormat = nri::Format::UNKNOWN;
@@ -848,10 +1027,34 @@ void GpuContext::UploadResources(std::span<const TextureUploadSlice> textures,
         return;
     }
 
-    impl_->EnsureUploadStagingCapacity(totalStagingBytes);
-    auto* mapped = static_cast<std::uint8_t*>(core.MapBuffer(*impl_->uploadStaging, 0, totalStagingBytes));
-    if (!mapped) {
-        throw std::runtime_error("Could not map upload staging buffer");
+    impl_->EnsureUploadRingBuffer();
+
+    // Acquire an upload command slot first so any fence wait/reclaim happens before reserving ring space.
+    UploadCommandSlot& uploadSlot = impl_->AcquireUploadCommandSlot();
+    nri::CommandBuffer& uploadCmd = *uploadSlot.commandBuffer;
+
+    const std::uint64_t batchAlignment = texPlans.empty() ? 16u : sliceAlignment;
+    const bool useOverflowStaging = totalStagingBytes > impl_->uploadRingCapacity;
+    NriBuffer overflowStaging;
+    UploadRingReservation ringReservation{};
+    nri::Buffer* stagingBuffer = nullptr;
+    std::uint64_t stagingBaseOffset = 0;
+    std::uint8_t* mapped = nullptr;
+
+    if (useOverflowStaging) {
+        CheckNri(core.CreateCommittedBuffer(*impl_->device, nri::MemoryLocation::HOST_UPLOAD, 0.0f,
+            {.size = totalStagingBytes}, overflowStaging.Out(core)), "Create overflow upload staging buffer");
+        mapped = static_cast<std::uint8_t*>(core.MapBuffer(*overflowStaging, 0, totalStagingBytes));
+        if (!mapped) {
+            throw std::runtime_error("Could not map overflow upload staging buffer");
+        }
+        stagingBuffer = overflowStaging.Get();
+        stagingBaseOffset = 0;
+    } else {
+        ringReservation = impl_->ReserveUploadRingSlice(totalStagingBytes, batchAlignment);
+        stagingBuffer = impl_->uploadRingBuffer.Get();
+        stagingBaseOffset = ringReservation.offset;
+        mapped = impl_->uploadRingMapped + stagingBaseOffset;
     }
 
     for (const auto& plan : texPlans) {
@@ -871,10 +1074,12 @@ void GpuContext::UploadResources(std::span<const TextureUploadSlice> textures,
         const auto& buf = buffers[plan.sliceIndex];
         std::memcpy(mapped + plan.offset, buf.data, static_cast<std::size_t>(buf.size));
     }
-    core.UnmapBuffer(*impl_->uploadStaging);
+    if (useOverflowStaging) {
+        core.UnmapBuffer(*overflowStaging);
+    }
 
-    core.ResetCommandAllocator(*impl_->uploadAllocator);
-    CheckNri(core.BeginCommandBuffer(*impl_->uploadCommandBuffer, nullptr), "Begin upload command buffer");
+    core.ResetCommandAllocator(*uploadSlot.allocator);
+    CheckNri(core.BeginCommandBuffer(uploadCmd, nullptr), "Begin upload command buffer");
 
     constexpr nri::AccessLayoutStage texCopyDst{
         nri::AccessBits::COPY_DESTINATION, nri::Layout::COPY_DESTINATION, nri::StageBits::COPY};
@@ -937,7 +1142,7 @@ void GpuContext::UploadResources(std::span<const TextureUploadSlice> textures,
     }
 
     if (!preTexBarriers.empty() || !preBufBarriers.empty()) {
-        core.CmdBarrier(*impl_->uploadCommandBuffer, {
+        core.CmdBarrier(uploadCmd, {
             .buffers = preBufBarriers.empty() ? nullptr : preBufBarriers.data(),
             .bufferNum = static_cast<std::uint32_t>(preBufBarriers.size()),
             .textures = preTexBarriers.empty() ? nullptr : preTexBarriers.data(),
@@ -955,14 +1160,15 @@ void GpuContext::UploadResources(std::span<const TextureUploadSlice> textures,
             .layerOffset = static_cast<nri::Dim_t>(tex.layerOffset),
             .planes = nri::PlaneBits::COLOR,
         };
-        const nri::TextureDataLayoutDesc layout{plan.offset, plan.alignedRowPitch, plan.alignedSlicePitch};
-        core.CmdUploadBufferToTexture(*impl_->uploadCommandBuffer, *tex.dst, region, *impl_->uploadStaging, layout);
+        const nri::TextureDataLayoutDesc layout{
+            stagingBaseOffset + plan.offset, plan.alignedRowPitch, plan.alignedSlicePitch};
+        core.CmdUploadBufferToTexture(uploadCmd, *tex.dst, region, *stagingBuffer, layout);
     }
 
     for (const auto& plan : bufPlans) {
         const auto& buf = buffers[plan.sliceIndex];
-        core.CmdCopyBuffer(*impl_->uploadCommandBuffer, *buf.dst, buf.dstOffset, *impl_->uploadStaging,
-            plan.offset, buf.size);
+        core.CmdCopyBuffer(uploadCmd, *buf.dst, buf.dstOffset, *stagingBuffer,
+            stagingBaseOffset + plan.offset, buf.size);
     }
 
     for (const auto& plan : texPlans) {
@@ -1002,26 +1208,21 @@ void GpuContext::UploadResources(std::span<const TextureUploadSlice> textures,
         }
     }
 
-    core.CmdBarrier(*impl_->uploadCommandBuffer, {
+    core.CmdBarrier(uploadCmd, {
         .buffers = postBufBarriers.empty() ? nullptr : postBufBarriers.data(),
         .bufferNum = static_cast<std::uint32_t>(postBufBarriers.size()),
         .textures = postTexBarriers.empty() ? nullptr : postTexBarriers.data(),
         .textureNum = static_cast<std::uint32_t>(postTexBarriers.size()),
     });
 
-    CheckNri(core.EndCommandBuffer(*impl_->uploadCommandBuffer), "End upload command buffer");
+    CheckNri(core.EndCommandBuffer(uploadCmd), "End upload command buffer");
 
-    nri::CommandBuffer* cmdBuf = impl_->uploadCommandBuffer.Get();
-    const nri::FenceSubmitDesc done{impl_->uploadFence.Get(), impl_->uploadFenceValue + 1, nri::StageBits::ALL};
-    const nri::QueueSubmitDesc submit{
-        .commandBuffers = &cmdBuf,
-        .commandBufferNum = 1,
-        .signalFences = &done,
-        .signalFenceNum = 1,
-    };
-    CheckNri(core.QueueSubmit(*impl_->queue, submit), "Submit upload batch");
-    ++impl_->uploadFenceValue;
-    core.Wait(*impl_->uploadFence, impl_->uploadFenceValue);
+    const std::uint64_t signalValue = impl_->SubmitUploadCommandSlot(uploadSlot, false, "Submit upload batch");
+    if (useOverflowStaging) {
+        impl_->pendingOverflowBuffers.push_back({signalValue, std::move(overflowStaging)});
+    } else {
+        impl_->CommitUploadRingSlice(ringReservation, signalValue);
+    }
 }
 
 void GpuContext::ExecuteImmediate(const std::function<void(nri::CommandBuffer&)>& record) {
@@ -1029,22 +1230,14 @@ void GpuContext::ExecuteImmediate(const std::function<void(nri::CommandBuffer&)>
         return;
     }
     auto& core = impl_->core;
-    core.ResetCommandAllocator(*impl_->uploadAllocator);
-    CheckNri(core.BeginCommandBuffer(*impl_->uploadCommandBuffer, nullptr), "Begin immediate command buffer");
-    record(*impl_->uploadCommandBuffer);
-    CheckNri(core.EndCommandBuffer(*impl_->uploadCommandBuffer), "End immediate command buffer");
+    UploadCommandSlot& uploadSlot = impl_->AcquireUploadCommandSlot();
+    nri::CommandBuffer& uploadCmd = *uploadSlot.commandBuffer;
+    core.ResetCommandAllocator(*uploadSlot.allocator);
+    CheckNri(core.BeginCommandBuffer(uploadCmd, nullptr), "Begin immediate command buffer");
+    record(uploadCmd);
+    CheckNri(core.EndCommandBuffer(uploadCmd), "End immediate command buffer");
 
-    nri::CommandBuffer* cmdBuf = impl_->uploadCommandBuffer.Get();
-    const nri::FenceSubmitDesc done{impl_->uploadFence.Get(), impl_->uploadFenceValue + 1, nri::StageBits::ALL};
-    const nri::QueueSubmitDesc submit{
-        .commandBuffers = &cmdBuf,
-        .commandBufferNum = 1,
-        .signalFences = &done,
-        .signalFenceNum = 1,
-    };
-    CheckNri(core.QueueSubmit(*impl_->queue, submit), "Submit immediate commands");
-    ++impl_->uploadFenceValue;
-    core.Wait(*impl_->uploadFence, impl_->uploadFenceValue);
+    impl_->SubmitUploadCommandSlot(uploadSlot, true, "Submit immediate commands");
 }
 
 void GpuContext::CopyBufferRegion(nri::Buffer& dst, std::uint64_t dstOffset, const nri::Buffer& src,
@@ -1054,38 +1247,30 @@ void GpuContext::CopyBufferRegion(nri::Buffer& dst, std::uint64_t dstOffset, con
     }
 
     auto& core = impl_->core;
-    core.ResetCommandAllocator(*impl_->uploadAllocator);
-    CheckNri(core.BeginCommandBuffer(*impl_->uploadCommandBuffer, nullptr), "Begin buffer copy command buffer");
+    UploadCommandSlot& uploadSlot = impl_->AcquireUploadCommandSlot();
+    nri::CommandBuffer& uploadCmd = *uploadSlot.commandBuffer;
+    core.ResetCommandAllocator(*uploadSlot.allocator);
+    CheckNri(core.BeginCommandBuffer(uploadCmd, nullptr), "Begin buffer copy command buffer");
 
     const nri::BufferBarrierDesc preBarrier{
         .buffer = const_cast<nri::Buffer*>(&src),
         .before = srcBefore,
         .after = {nri::AccessBits::COPY_SOURCE, nri::StageBits::COPY},
     };
-    core.CmdBarrier(*impl_->uploadCommandBuffer, {.buffers = &preBarrier, .bufferNum = 1});
+    core.CmdBarrier(uploadCmd, {.buffers = &preBarrier, .bufferNum = 1});
 
-    core.CmdCopyBuffer(*impl_->uploadCommandBuffer, dst, dstOffset, src, srcOffset, size);
+    core.CmdCopyBuffer(uploadCmd, dst, dstOffset, src, srcOffset, size);
 
     const nri::BufferBarrierDesc postBarrier{
         .buffer = &dst,
         .before = {nri::AccessBits::COPY_DESTINATION, nri::StageBits::COPY},
         .after = dstAfter,
     };
-    core.CmdBarrier(*impl_->uploadCommandBuffer, {.buffers = &postBarrier, .bufferNum = 1});
+    core.CmdBarrier(uploadCmd, {.buffers = &postBarrier, .bufferNum = 1});
 
-    CheckNri(core.EndCommandBuffer(*impl_->uploadCommandBuffer), "End buffer copy command buffer");
+    CheckNri(core.EndCommandBuffer(uploadCmd), "End buffer copy command buffer");
 
-    nri::CommandBuffer* cmdBuf = impl_->uploadCommandBuffer.Get();
-    const nri::FenceSubmitDesc done{impl_->uploadFence.Get(), impl_->uploadFenceValue + 1, nri::StageBits::ALL};
-    const nri::QueueSubmitDesc submit{
-        .commandBuffers = &cmdBuf,
-        .commandBufferNum = 1,
-        .signalFences = &done,
-        .signalFenceNum = 1,
-    };
-    CheckNri(core.QueueSubmit(*impl_->queue, submit), "Submit buffer copy");
-    ++impl_->uploadFenceValue;
-    core.Wait(*impl_->uploadFence, impl_->uploadFenceValue);
+    impl_->SubmitUploadCommandSlot(uploadSlot, false, "Submit buffer copy");
 }
 
 void GpuContext::EnsureSwapChain(WindowSize size) {
@@ -1123,6 +1308,7 @@ void GpuContext::RenderAndPresent(WindowSize size, const DrawCommands& draw, con
         core.Wait(*impl_->frameFence, waitValue);
         impl_->CollectRetired(waitValue);
     }
+    impl_->ReclaimCompletedUploads(core.GetFenceValue(*impl_->uploadFence));
 
 #ifdef GCK_ENABLE_MCP
     impl_->ResolveFrameSlotTimings(impl_->frameSlot);

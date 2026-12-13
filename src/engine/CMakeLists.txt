@@ -30,6 +30,7 @@ add_library(Engine SHARED
     mid/PostProcessConfig.cpp
     mid/SceneRenderer3D.cpp
     mid/renderer3d/IblBaker.cpp
+    mid/renderer3d/LightCullingPass3D.cpp
     mid/renderer3d/LocalShadowMap3D.cpp
     "$<$<CONFIG:Debug>:mid/renderer3d/DebugDraw3D.cpp>"
     mid/renderer3d/ParticleRenderer3D.cpp
@@ -43,6 +44,7 @@ add_library(Engine SHARED
     mid/renderer3d/ShadowSystem3D.cpp
     mid/renderer3d/SkinningPass3D.cpp
     mid/renderer3d/SmaaPass.cpp
+    mid/renderer3d/StaticSceneBvh3D.cpp
     mid/renderer3d/TemporalShadowPass.cpp
     mid/SpriteMesh.cpp
     mid/SpriteRenderer.cpp

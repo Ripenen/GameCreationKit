@@ -45,6 +45,36 @@ float3 EvaluatePbrDirect(float3 N, float3 V, float3 L, float3 albedo, float meta
     return (diffuse + specular) * radiance * NdotL;
 }
 
+float3 EvaluateLocalLight(uint li, SurfaceData s, float3 worldPos, float receiveShadow) {
+    GpuLocalLight ll = localLights[li];
+    float3 toLight = ll.positionAndRange.xyz - worldPos;
+    float distSq = dot(toLight, toLight);
+    float range = max(ll.positionAndRange.w, 0.01);
+    float rangeSq = range * range;
+    if (distSq >= rangeSq) {
+        return 0.0;
+    }
+    float d = sqrt(max(distSq, 1e-6));
+    float3 lDir = toLight / d;
+
+    float attenuation = ComputeLocalLightWindowedAttenuation(distSq, range);
+
+    if (ll.dirAndType.w > 0.5) {
+        float theta = dot(-lDir, SafeNormalize(ll.dirAndType.xyz, float3(0.0, -1.0, 0.0)));
+        attenuation *= smoothstep(ll.coneParams.y, ll.coneParams.x, theta);
+    }
+
+    if (attenuation > 1e-5 && ll.coneParams.z >= 0.0 && receiveShadow >= 0.5) {
+        attenuation *= SampleLocalLightShadow(ll, worldPos, s.Ngeom, lDir, d);
+    }
+
+    if (attenuation > 1e-5) {
+        float3 radiance = ll.colorAndPower.rgb * (ll.colorAndPower.w * attenuation);
+        return EvaluatePbrDirect(s.N, s.V, lDir, s.albedo, s.metallic, s.roughness, s.F0, radiance);
+    }
+    return 0.0;
+}
+
 float4 ShadowVertexMain(VertexInput input) : SV_Position {
     uint idx = instanceIndices[baseInstance + input.instanceId];
     ObjectData obj = objects[idx];
@@ -114,33 +144,29 @@ float4 PixelMain(VertexOutput input) : SV_Target0 {
     float3 direct = EvaluatePbrDirect(s.N, s.V, s.L, s.albedo, s.metallic, s.roughness, s.F0, s.directRadiance) *
         s.shadowVisibility;
 
-    // 2. Additional Local Lights (Point & Spot, URP-style inverse-square attenuation).
-    for (uint li = 0u; li < s.lightCount; ++li) {
-        GpuLocalLight ll = localLights[li];
-        float3 toLight = ll.positionAndRange.xyz - input.worldPos;
-        float distSq = dot(toLight, toLight);
-        float range = max(ll.positionAndRange.w, 0.01);
-        float rangeSq = range * range;
-        if (distSq >= rangeSq) {
-            continue;
-        }
-        float d = sqrt(max(distSq, 1e-6));
-        float3 lDir = toLight / d;
-
-        float attenuation = ComputeLocalLightWindowedAttenuation(distSq, range);
-
-        if (ll.dirAndType.w > 0.5) {
-            float theta = dot(-lDir, SafeNormalize(ll.dirAndType.xyz, float3(0.0, -1.0, 0.0)));
-            attenuation *= smoothstep(ll.coneParams.y, ll.coneParams.x, theta);
-        }
-
-        if (attenuation > 1e-5 && ll.coneParams.z >= 0.0 && obj.shadowParams.x >= 0.5) {
-            attenuation *= SampleLocalLightShadow(ll, input.worldPos, s.Ngeom, lDir, d);
-        }
-
-        if (attenuation > 1e-5) {
-            float3 radiance = ll.colorAndPower.rgb * (ll.colorAndPower.w * attenuation);
-            direct += EvaluatePbrDirect(s.N, s.V, lDir, s.albedo, s.metallic, s.roughness, s.F0, radiance);
+    // 2. Additional Local Lights (Tiled 2.5D Forward+ bitmask for world, direct fallback for viewmodel).
+    if (s.lightCount > 0u) {
+        uint tileCountX = (uint)round(forwardPlusParams.x);
+        if (tileCountX > 0u) {
+            uint tileCountY = max((uint)round(forwardPlusParams.y), 1u);
+            uint2 pixelCoord = (uint2)max(input.position.xy, 0.0);
+            uint tileX = min(pixelCoord.x >> 4u, tileCountX - 1u);
+            uint tileY = min(pixelCoord.y >> 4u, tileCountY - 1u);
+            uint tileBase = (tileY * tileCountX + tileX) * LIGHT_CULL_TILE_WORDS;
+            uint wordCount = min((s.lightCount + 31u) >> 5u, LIGHT_CULL_TILE_WORDS);
+            for (uint w = 0u; w < wordCount; ++w) {
+                uint mask = tileLightMasks[tileBase + w];
+                while (mask != 0u) {
+                    uint bit = firstbitlow(mask);
+                    mask &= mask - 1u;
+                    uint li = (w << 5u) | bit;
+                    direct += EvaluateLocalLight(li, s, input.worldPos, obj.shadowParams.x);
+                }
+            }
+        } else {
+            for (uint li = 0u; li < s.lightCount; ++li) {
+                direct += EvaluateLocalLight(li, s, input.worldPos, obj.shadowParams.x);
+            }
         }
     }
 

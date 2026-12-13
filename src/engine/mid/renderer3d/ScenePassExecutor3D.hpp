@@ -15,6 +15,7 @@ class GpuContext;
 
 namespace gck::detail3d {
 
+class LightCullingPass3D;
 class LocalShadowMap3D;
 class ParticleRenderer3D;
 class PostProcess3D;
@@ -37,6 +38,8 @@ struct ScenePassContext {
     ShadowMap3D* shadowMap = nullptr;
     LocalShadowMap3D* localShadowMap = nullptr;
     TemporalShadowPass* temporalShadowPass = nullptr;
+    LightCullingPass3D* lightCullingPass = nullptr;
+    const nri::Descriptor* localLightsSrv = nullptr;
     PostProcess3D* postProcessPass = nullptr;
     ParticleRenderer3D* particlePass = nullptr;
     ParticleRenderer3D* viewmodelParticlePass = nullptr;

@@ -15,6 +15,7 @@ set(gck_smaa_dep "${PROJECT_SOURCE_DIR}/deps/smaa/SMAA.hlsl")
 set(gck_smaa_include_dir "${PROJECT_SOURCE_DIR}/deps/smaa")
 set(gck_ibl_shader "${CMAKE_CURRENT_SOURCE_DIR}/IblBake.hlsl")
 set(gck_skinning_shader "${CMAKE_CURRENT_SOURCE_DIR}/Skinning.hlsl")
+set(gck_light_cull_shader "${CMAKE_CURRENT_SOURCE_DIR}/LightCull.hlsl")
 set(gck_ssao_shader "${CMAKE_CURRENT_SOURCE_DIR}/Ssao.hlsl")
 set(gck_temporal_shadow_shader "${CMAKE_CURRENT_SOURCE_DIR}/TemporalShadow.hlsl")
 set(gck_particle_shader "${CMAKE_CURRENT_SOURCE_DIR}/Particle.hlsl")
@@ -147,6 +148,12 @@ gck_add_shader_batch(
 gck_add_shader_batch(
     SOURCE "${gck_skinning_shader}"
     ENTRIES "SkinningCS|cs_6_0|SkinningMain"
+)
+gck_add_shader_batch(
+    SOURCE "${gck_light_cull_shader}"
+    ENTRIES
+        "LightCullMsaaCS|cs_6_0|LightCullMain"
+        "LightCullSingleCS|cs_6_0|LightCullMain|-DGCK_SINGLE_SAMPLE=1"
 )
 gck_add_shader_batch(
     SOURCE "${gck_ssao_shader}"

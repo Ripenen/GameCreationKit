@@ -54,7 +54,7 @@ void ScenePipelines3D::CreateLayoutsAndPool() {
         {1, 5, nri::DescriptorType::TEXTURE, nri::StageBits::FRAGMENT_SHADER},
         {6, 2, nri::DescriptorType::STRUCTURED_BUFFER, nri::StageBits::VERTEX_SHADER | nri::StageBits::FRAGMENT_SHADER},
         {8, 5, nri::DescriptorType::TEXTURE, nri::StageBits::FRAGMENT_SHADER},
-        {13, 1, nri::DescriptorType::STRUCTURED_BUFFER, nri::StageBits::FRAGMENT_SHADER},
+        {13, 2, nri::DescriptorType::STRUCTURED_BUFFER, nri::StageBits::FRAGMENT_SHADER},
     };
     const nri::DescriptorRangeDesc mainSet1Range{
         0, MaxMaterialTextures, nri::DescriptorType::TEXTURE, nri::StageBits::FRAGMENT_SHADER,
@@ -127,12 +127,12 @@ void ScenePipelines3D::CreateLayoutsAndPool() {
     // Single shared descriptor pool for SceneRenderer3D and all 3D sub-passes
     // (eliminates per-pass D3D12 SetDescriptorHeaps pipeline stalls).
     const nri::DescriptorPoolDesc poolDesc{
-        .descriptorSetMaxNum = 96,
-        .constantBufferMaxNum = 32,
-        .textureMaxNum = 464,
+        .descriptorSetMaxNum = 104,
+        .constantBufferMaxNum = 36,
+        .textureMaxNum = 472,
         .storageTextureMaxNum = 16,
-        .structuredBufferMaxNum = 56,
-        .storageStructuredBufferMaxNum = 8,
+        .structuredBufferMaxNum = 68,
+        .storageStructuredBufferMaxNum = 12,
     };
     CheckNri(core.CreateDescriptorPool(gpu_.Device(), poolDesc, pool_.Out(core)), "Create shared 3D descriptor pool");
 
@@ -360,6 +360,7 @@ void ScenePipelines3D::SyncFrameDescriptors(std::uint32_t frameSlot, const Frame
         b.ssaoSrv,
     };
     const nri::Descriptor* mainBuffers[2] = {b.localLightsSrv, b.instanceIndicesSrv};
+    const nri::Descriptor* localLightExtra[2] = {b.localShadowMatricesSrv, b.tileLightMasksSrv};
     const nri::Descriptor* extraShadows[5] = {
         b.shadowCascadeSrvs[1],
         b.shadowCascadeSrvs[2],
@@ -381,7 +382,7 @@ void ScenePipelines3D::SyncFrameDescriptors(std::uint32_t frameSlot, const Frame
         updates[cursor++] = {.descriptorSet = mainSet, .rangeIndex = 2, .descriptors = sceneTextures, .descriptorNum = 5};
         updates[cursor++] = {.descriptorSet = mainSet, .rangeIndex = 3, .descriptors = mainBuffers, .descriptorNum = 2};
         updates[cursor++] = {.descriptorSet = mainSet, .rangeIndex = 4, .descriptors = extraShadows, .descriptorNum = 5};
-        updates[cursor++] = {.descriptorSet = mainSet, .rangeIndex = 5, .descriptors = &b.localShadowMatricesSrv, .descriptorNum = 1};
+        updates[cursor++] = {.descriptorSet = mainSet, .rangeIndex = 5, .descriptors = localLightExtra, .descriptorNum = 2};
     };
 
     appendPair(shadowSets_[frameSlot], mainSets_[frameSlot], &b.worldSceneCb);

@@ -9,6 +9,7 @@
 #include "mid/renderer3d/ResourceStore3D.hpp"
 #include "mid/renderer3d/SceneDebugOverlay3D.hpp"
 #include "mid/renderer3d/SkinningPass3D.hpp"
+#include "mid/renderer3d/StaticSceneBvh3D.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -82,6 +83,8 @@ GpuObjectData PackObjectData(const ResourceStore3D& resources, const Object3D& o
 SceneFrameBuilder3D::SceneFrameBuilder3D(GpuContext& gpu, std::uint32_t initialObjectCapacity)
     : gpu_(gpu) {
     const std::uint32_t reserveCap = std::max<std::uint32_t>(initialObjectCapacity, 64);
+    lightCandidates_.reserve(MaxLocalLights);
+    touchedStatics_.reserve(reserveCap);
     cameraRefs_.reserve(reserveCap);
     cameraBatches_.reserve(16);
     for (std::uint32_t c = 0; c < ShadowMapCount; ++c) {
@@ -99,6 +102,11 @@ SceneFrameBuilder3D::SceneFrameBuilder3D(GpuContext& gpu, std::uint32_t initialO
 }
 
 void SceneFrameBuilder3D::ClearFrameScratch() noexcept {
+    lightCandidates_.clear();
+    touchedStatics_.clear();
+#ifdef GCK_ENABLE_MCP
+    mcpEditedStatics_.clear();
+#endif
     cameraRefs_.clear();
     cameraBatches_.clear();
     viewmodelRefs_.clear();
@@ -143,11 +151,12 @@ void SceneFrameBuilder3D::CullAndUploadLocalLights(const SceneFrameBuildInput& i
         {0.0f, 1.0f,  0.0f},
     }};
 
-    for (const LocalLight& l : in.localLights) {
-        if (outLightCount >= MaxLocalLights) {
-            break;
-        }
-        if (l.range <= 0.0f || l.intensity <= 0.0f ||
+    const Vec3 cameraPos = in.camera->position;
+    std::uint32_t requestedShadowSlices = 0;
+
+    for (std::uint32_t i = 0; i < in.localLights.size(); ++i) {
+        const LocalLight& l = in.localLights[i];
+        if (!(l.range > 0.0f) || !(l.intensity > 0.0f) ||
             !SphereIntersectsFrustum(cameraFrustum, l.position, l.range)) {
             continue;
         }
@@ -156,6 +165,53 @@ void SceneFrameBuilder3D::CullAndUploadLocalLights(const SceneFrameBuildInput& i
         const float cosInner = std::cos(std::min(l.innerConeRadians, l.outerConeRadians));
         const float cosOuter = std::cos(outerRad);
         const Vec3 linCol = SrgbToLinearVec3({l.color.r, l.color.g, l.color.b});
+
+        // Visual importance heuristic: projected coverage * luminance * distance falloff * 2^priority.
+        const float luma = std::max(0.2126f * linCol.x + 0.7152f * linCol.y + 0.0722f * linCol.z, 0.01f);
+        const float distToCenter = Length(l.position - cameraPos);
+        const float effDist = std::max(distToCenter - l.range * 0.5f, 0.25f);
+        const float coverage = std::clamp(l.range / std::max(distToCenter, 0.25f), 0.05f, 4.0f);
+        const float baseScore = (luma * l.intensity * coverage) / (1.0f + effDist * effDist * 0.02f);
+        const float safePriority = std::isfinite(l.priority) ? std::clamp(l.priority, -16.0f, 16.0f) : 0.0f;
+        const float priorityScale = std::exp2(safePriority);
+        const float finalScore = std::isfinite(baseScore) ? (baseScore * priorityScale) : 0.0f;
+
+        if (in.shadowsEnabled && l.castShadows) {
+            requestedShadowSlices += (l.type == LightType::Spot) ? 1u : 6u;
+        }
+
+        lightCandidates_.push_back({
+            .index = i,
+            .score = finalScore,
+            .linearColor = linCol,
+            .direction = dir,
+            .cosInner = cosInner,
+            .cosOuter = cosOuter,
+            .outerRad = outerRad,
+        });
+    }
+
+    if (lightCandidates_.empty()) {
+        return;
+    }
+
+    const auto higherImportance = [](const ScoredLocalLight& a, const ScoredLocalLight& b) noexcept {
+        if (a.score != b.score) {
+            return a.score > b.score;
+        }
+        return a.index < b.index;
+    };
+
+    if (lightCandidates_.size() > MaxLocalLights) {
+        std::partial_sort(lightCandidates_.begin(), lightCandidates_.begin() + MaxLocalLights,
+            lightCandidates_.end(), higherImportance);
+        lightCandidates_.resize(MaxLocalLights);
+    } else if (requestedShadowSlices > MaxLocalShadowSlices) {
+        std::sort(lightCandidates_.begin(), lightCandidates_.end(), higherImportance);
+    }
+
+    for (const ScoredLocalLight& cand : lightCandidates_) {
+        const LocalLight& l = in.localLights[cand.index];
 
         float shadowBaseSlice = -1.0f;
         if (in.shadowsEnabled && l.castShadows) {
@@ -166,10 +222,12 @@ void SceneFrameBuilder3D::CullAndUploadLocalLights(const SceneFrameBuildInput& i
                 const float nearZ = std::clamp(l.range * 0.005f, 0.04f, 0.10f);
                 const float farZ = std::max(l.range, nearZ + 0.5f);
                 if (l.type == LightType::Spot) {
-                    const float spotFov = std::clamp(outerRad * 2.05f, 0.20f, 2.85f);
-                    const Vec3 up = (std::abs(dir.y) < 0.98f) ? Vec3{0.0f, 1.0f, 0.0f} : Vec3{0.0f, 0.0f, 1.0f};
+                    const float spotFov = std::clamp(cand.outerRad * 2.05f, 0.20f, 2.85f);
+                    const Vec3 up = (std::abs(cand.direction.y) < 0.98f)
+                        ? Vec3{0.0f, 1.0f, 0.0f}
+                        : Vec3{0.0f, 0.0f, 1.0f};
                     const Mat4 vp = Mat4PerspectiveRH_ZO(spotFov, 1.0f, nearZ, farZ) *
-                        Mat4LookAtRH(l.position, l.position + dir, up);
+                        Mat4LookAtRH(l.position, l.position + cand.direction, up);
                     mappedShadowMats[baseSlice] = vp;
                     outSlices[baseSlice] = {l.position, farZ, ExtractFrustumPlanes(vp)};
                 } else {
@@ -188,9 +246,9 @@ void SceneFrameBuilder3D::CullAndUploadLocalLights(const SceneFrameBuildInput& i
 
         mappedLights[outLightCount++] = {
             .positionAndRange = {l.position.x, l.position.y, l.position.z, l.range},
-            .colorAndPower = {linCol.x, linCol.y, linCol.z, l.intensity},
-            .dirAndType = {dir.x, dir.y, dir.z, l.type == LightType::Spot ? 1.0f : 0.0f},
-            .coneParams = {cosInner, cosOuter, shadowBaseSlice, std::max(l.shadowBias, 0.0f)},
+            .colorAndPower = {cand.linearColor.x, cand.linearColor.y, cand.linearColor.z, l.intensity},
+            .dirAndType = {cand.direction.x, cand.direction.y, cand.direction.z, l.type == LightType::Spot ? 1.0f : 0.0f},
+            .coneParams = {cand.cosInner, cand.cosOuter, shadowBaseSlice, std::max(l.shadowBias, 0.0f)},
         };
     }
 }
@@ -265,9 +323,69 @@ PreparedSceneFrame SceneFrameBuilder3D::BuildFrame(const SceneFrameBuildInput& i
     std::uint32_t lightCount = 0;
     CullAndUploadLocalLights(in, cameraFrustum, localShadowSlices, activeLocalShadowSlices, lightCount);
 
-    // 1. Camera + per-cascade CSM + local light frustum culling & upload into mapped object buffer.
+    // 1. Hierarchical BVH culling for static geometry, followed by dynamic object culling & GPU upload.
+    const std::uint32_t staticObjectCount = in.staticBvh ? in.staticBvh->ItemCount() : 0u;
+    if (staticObjectCount > 0u) {
+        if (staticTouchStamp_.size() != staticObjectCount) {
+            staticTouchStamp_.assign(staticObjectCount, 0u);
+            staticTouchedSlot_.resize(staticObjectCount);
+            staticFrameStamp_ = 0u;
+        }
+        if (++staticFrameStamp_ == 0u) {
+            std::fill(staticTouchStamp_.begin(), staticTouchStamp_.end(), 0u);
+            staticFrameStamp_ = 1u;
+        }
+
+        auto touchStatic = [&](std::uint32_t itemIdx) -> TouchedStaticEntry& {
+            if (staticTouchStamp_[itemIdx] != staticFrameStamp_) {
+                staticTouchStamp_[itemIdx] = staticFrameStamp_;
+                staticTouchedSlot_[itemIdx] = static_cast<std::uint32_t>(touchedStatics_.size());
+                touchedStatics_.push_back({itemIdx, false, 0u, 0u});
+            }
+            return touchedStatics_[staticTouchedSlot_[itemIdx]];
+        };
+
+        in.staticBvh->QueryFrustum(cameraFrustum, [&](std::uint32_t itemIdx) {
+            touchStatic(itemIdx).visible = true;
+        });
+
+        if (in.shadowsEnabled) {
+            for (std::uint32_t c = 0; c < ShadowMapCount; ++c) {
+                if ((shadowState.updateMask & (1u << c)) != 0u) {
+                    in.staticBvh->QueryShadowFrustum(shadowState.frustums[c], shadowState.minCasterRadius[c],
+                        [&](std::uint32_t itemIdx) {
+                            touchStatic(itemIdx).cascadeMask |= static_cast<std::uint8_t>(1u << c);
+                        });
+                }
+            }
+            for (std::uint32_t s = 0; s < activeLocalShadowSlices; ++s) {
+                const LocalShadowSliceInfo& sl = localShadowSlices[s];
+                in.staticBvh->QueryLocalShadow(sl.frustum, sl.lightPos, sl.range,
+                    [&](std::uint32_t itemIdx) {
+                        touchStatic(itemIdx).localShadowMask |= (1u << s);
+                    });
+            }
+        }
+
+#ifdef GCK_ENABLE_MCP
+        if (in.mcpInspector && in.mcpInspector->HasEdits()) {
+            const auto staticItems = in.staticBvh->Items();
+            for (std::uint32_t i = 0; i < staticObjectCount; ++i) {
+                if (const auto* edit = in.mcpInspector->Find(staticItems[i].object.mcpId.value)) {
+                    if (edit->transform) {
+                        mcpEditedStatics_.push_back(i);
+                    }
+                }
+            }
+        }
+#endif
+    }
+
     bool buffersReallocated = false;
-    const std::size_t maxTotalObjects = in.objects.size() + in.viewmodelObjects.size();
+    std::size_t maxTotalObjects = touchedStatics_.size() + in.objects.size() + in.viewmodelObjects.size();
+#ifdef GCK_ENABLE_MCP
+    maxTotalObjects += mcpEditedStatics_.size();
+#endif
     if (maxTotalObjects > 0) {
         if (objects_.EnsureCapacity(gpu_, static_cast<std::uint32_t>(maxTotalObjects), 64,
             "Create 3D object structured buffer")) {
@@ -293,28 +411,101 @@ PreparedSceneFrame SceneFrameBuilder3D::BuildFrame(const SceneFrameBuildInput& i
         return skinPass->QueueSkinning(mesh, skin->skinMatrices, skin->jointCount);
     };
 
-    for (const Object3D& obj : in.objects) {
+    auto emitWorldObject = [&](const Object3D& obj, const GpuMesh& mesh, const Transform3D& transform,
+        const Mat4& world, const Mat4& normalMat, Vec3 worldCenter, float worldRadius, const SkinnedPose* skin,
+        bool visible, std::uint8_t cascadeMask, std::uint32_t localShadowMask, const Material* mat,
+        const Shadow* shadow, bool mcpHighlight) {
+        const bool useSkinning = skin != nullptr;
+        const std::uint32_t drawBaseVertex = queueSkinningIfNeeded(mesh, skin);
+        const std::uint32_t objIdx = activeObjectCount++;
+        mappedObjects[objIdx] = PackObjectData(resources, obj, world, normalMat, mat, shadow);
+#ifdef GCK_ENABLE_MCP
+        if (mcpHighlight) {
+            auto& data = mappedObjects[objIdx];
+            data.baseColorAndLit = {1.0f, 0.14f, 0.01f, 0.0f};
+            data.textureIndices[0] = DefaultAlbedoSlot;
+            data.textureIndices[1] = DefaultNormalSlot;
+            data.textureIndices[2] = DefaultOrmSlot;
+            data.materialExtra.x = 2.0f;
+            data.slopeBlendParams.x = 0.0f;
+        }
+#else
+        (void)mcpHighlight;
+#endif
+
+        const float centerDistSq = LengthSq(worldCenter - camera.position);
+        std::uint32_t lodIdx = 0u;
+        if (mesh.lodCount > 1u) {
+            const float dist = std::max(std::sqrt(centerDistSq) - worldRadius * 0.5f, 0.01f);
+            const float screenSize = (worldRadius * projScaleY) / dist;
+            while (lodIdx + 1u < mesh.lodCount && screenSize < mesh.lods[lodIdx].minScreenSize) {
+                ++lodIdx;
+            }
+        }
+
+        if (visible) {
+            ++visibleCount;
+            const MeshLodRange& camLod = mesh.lods[lodIdx];
+            cameraRefs_.push_back(
+                {drawBaseVertex, camLod.baseIndex, camLod.indexCount, objIdx, centerDistSq, useSkinning});
+            renderedTriangles += camLod.indexCount / 3u;
+
+            debugOverlay.PackObjectMeta(mappedObjects[objIdx], obj, objIdx, lodIdx, mesh.lodCount);
+            debugOverlay.CollectWorldObject(transform, world, mesh, worldCenter, worldRadius, skin);
+        }
+
+        const bool receiveShadow = shadow ? shadow->receive : false;
+        for (std::uint32_t c = 0; c < ShadowMapCount; ++c) {
+            if ((cascadeMask & (1u << c)) != 0u) {
+                std::uint32_t shadowLodIdx = lodIdx;
+                if (!receiveShadow && mesh.lodCount > 1u) {
+                    if (c == FarShadowSlot) {
+                        shadowLodIdx = mesh.lodCount - 1u;
+                    } else if (c > 0u) {
+                        shadowLodIdx = std::min(lodIdx + c, mesh.lodCount - 1u);
+                    }
+                }
+                const MeshLodRange& shadowLod = mesh.lods[shadowLodIdx];
+                cascadeRefs_[c].push_back(
+                    {drawBaseVertex, shadowLod.baseIndex, shadowLod.indexCount, objIdx, 0.0f, useSkinning});
+                shadowTriangles += shadowLod.indexCount / 3u;
+            }
+        }
+        if (localShadowMask != 0u) {
+            const MeshLodRange& localShadowLod = mesh.lods[lodIdx];
+            for (std::uint32_t s = 0; s < activeLocalShadowSlices; ++s) {
+                if ((localShadowMask & (1u << s)) != 0u) {
+                    localShadowRefs_[s].push_back({drawBaseVertex, localShadowLod.baseIndex,
+                        localShadowLod.indexCount, objIdx, 0.0f, useSkinning});
+                    shadowTriangles += localShadowLod.indexCount / 3u;
+                }
+            }
+        }
+    };
+
+    auto cullAndEmitDynamicObject = [&](const Object3D& obj) {
         const GpuMesh* mesh = resources.FindMesh(obj.Mesh());
         if (!mesh) {
             assert(false && "3D object references an invalid or unregistered MeshHandle");
-            continue;
+            return;
         }
 
 #ifdef GCK_ENABLE_MCP
         const auto* edit = in.mcpInspector ? in.mcpInspector->Find(obj.mcpId.value) : nullptr;
         if (edit && !edit->visible) {
-            continue;
+            return;
         }
         const auto& transform = edit && edit->transform ? *edit->transform : obj.transform;
+        const bool mcpHighlight = edit != nullptr && edit->highlight;
 #else
         const auto& transform = obj.transform;
+        const bool mcpHighlight = false;
 #endif
         ObjectGeometry geometry;
         if (!BuildObjectGeometry(obj, *mesh, transform, geometry)) {
-            continue;
+            return;
         }
         const auto& [world, normalMat, worldCenter, worldRadius, skin] = geometry;
-        const bool useSkinning = skin != nullptr;
         const bool visible = SphereIntersectsFrustum(cameraFrustum, worldCenter, worldRadius);
 
         const Material* mat = obj.material.get();
@@ -345,72 +536,53 @@ PreparedSceneFrame SceneFrameBuilder3D::BuildFrame(const SceneFrameBuildInput& i
         }
 
         if (!visible && cascadeMask == 0 && localShadowMask == 0) {
-            continue;
+            return;
         }
 
-        const std::uint32_t drawBaseVertex = queueSkinningIfNeeded(*mesh, skin);
-        const std::uint32_t objIdx = activeObjectCount++;
-        mappedObjects[objIdx] = PackObjectData(resources, obj, world, normalMat, mat, shadow);
+        emitWorldObject(obj, *mesh, transform, world, normalMat, worldCenter, worldRadius, skin,
+            visible, cascadeMask, localShadowMask, mat, shadow, mcpHighlight);
+    };
+
+    if (staticObjectCount > 0u) {
+        const auto staticItems = in.staticBvh->Items();
+        for (const TouchedStaticEntry& entry : touchedStatics_) {
+            const StaticSceneItem& item = staticItems[entry.itemIndex];
+            const Object3D& obj = item.object;
+            const GpuMesh* mesh = resources.FindMesh(obj.Mesh());
+            if (!mesh) {
+                continue;
+            }
 #ifdef GCK_ENABLE_MCP
-        if (edit && edit->highlight) {
-            auto& data = mappedObjects[objIdx];
-            data.baseColorAndLit = {1.0f, 0.14f, 0.01f, 0.0f};
-            data.textureIndices[0] = DefaultAlbedoSlot;
-            data.textureIndices[1] = DefaultNormalSlot;
-            data.textureIndices[2] = DefaultOrmSlot;
-            data.materialExtra.x = 2.0f;
-            data.slopeBlendParams.x = 0.0f;
+            const auto* edit = in.mcpInspector ? in.mcpInspector->Find(obj.mcpId.value) : nullptr;
+            if (edit && (!edit->visible || edit->transform)) {
+                continue;
+            }
+            const bool mcpHighlight = edit != nullptr && edit->highlight;
+#else
+            const bool mcpHighlight = false;
+#endif
+            const SkinnedPose* skin = mesh->hasSkinning ? obj.GetExtension<SkinnedPose>() : nullptr;
+            if (skin && (!skin->skinMatrices || skin->jointCount == 0u)) {
+                skin = nullptr;
+            }
+            const Material* mat = obj.material.get();
+            const Shadow* shadow = obj.GetExtension<Shadow>();
+            if (!shadow && mat) {
+                shadow = mat->GetExtension<Shadow>();
+            }
+            emitWorldObject(obj, *mesh, obj.transform, item.world, item.normalMatrix, item.worldCenter,
+                item.worldRadius, skin, entry.visible, entry.cascadeMask, entry.localShadowMask, mat, shadow,
+                mcpHighlight);
+        }
+#ifdef GCK_ENABLE_MCP
+        for (const std::uint32_t itemIdx : mcpEditedStatics_) {
+            cullAndEmitDynamicObject(staticItems[itemIdx].object);
         }
 #endif
+    }
 
-        const float centerDistSq = LengthSq(worldCenter - camera.position);
-        std::uint32_t lodIdx = 0u;
-        if (mesh->lodCount > 1u) {
-            const float dist = std::max(std::sqrt(centerDistSq) - worldRadius * 0.5f, 0.01f);
-            const float screenSize = (worldRadius * projScaleY) / dist;
-            while (lodIdx + 1u < mesh->lodCount && screenSize < mesh->lods[lodIdx].minScreenSize) {
-                ++lodIdx;
-            }
-        }
-
-        if (visible) {
-            ++visibleCount;
-            const MeshLodRange& camLod = mesh->lods[lodIdx];
-            cameraRefs_.push_back(
-                {drawBaseVertex, camLod.baseIndex, camLod.indexCount, objIdx, centerDistSq, useSkinning});
-            renderedTriangles += camLod.indexCount / 3u;
-
-            debugOverlay.PackObjectMeta(mappedObjects[objIdx], obj, objIdx, lodIdx, mesh->lodCount);
-            debugOverlay.CollectWorldObject(transform, world, *mesh, worldCenter, worldRadius, skin);
-        }
-
-        const bool receiveShadow = shadow ? shadow->receive : false;
-        for (std::uint32_t c = 0; c < ShadowMapCount; ++c) {
-            if ((cascadeMask & (1u << c)) != 0u) {
-                std::uint32_t shadowLodIdx = lodIdx;
-                if (!receiveShadow && mesh->lodCount > 1u) {
-                    if (c == FarShadowSlot) {
-                        shadowLodIdx = mesh->lodCount - 1u;
-                    } else if (c > 0u) {
-                        shadowLodIdx = std::min(lodIdx + c, mesh->lodCount - 1u);
-                    }
-                }
-                const MeshLodRange& shadowLod = mesh->lods[shadowLodIdx];
-                cascadeRefs_[c].push_back(
-                    {drawBaseVertex, shadowLod.baseIndex, shadowLod.indexCount, objIdx, 0.0f, useSkinning});
-                shadowTriangles += shadowLod.indexCount / 3u;
-            }
-        }
-        if (localShadowMask != 0u) {
-            const MeshLodRange& localShadowLod = mesh->lods[lodIdx];
-            for (std::uint32_t s = 0; s < activeLocalShadowSlices; ++s) {
-                if ((localShadowMask & (1u << s)) != 0u) {
-                    localShadowRefs_[s].push_back({drawBaseVertex, localShadowLod.baseIndex,
-                        localShadowLod.indexCount, objIdx, 0.0f, useSkinning});
-                    shadowTriangles += localShadowLod.indexCount / 3u;
-                }
-            }
-        }
+    for (const Object3D& obj : in.objects) {
+        cullAndEmitDynamicObject(obj);
     }
 
     // Viewmodel frustum & culling.
@@ -497,10 +669,12 @@ PreparedSceneFrame SceneFrameBuilder3D::BuildFrame(const SceneFrameBuildInput& i
         totalShadowDraws += static_cast<std::uint32_t>(localShadowBatches_[s].size());
     }
 
-    // 3. Upload SceneConstants with pre-linearized colors & sun disc cosines.
+    // 3. Upload SceneConstants with pre-linearized colors, sun disc cosines, and Forward+ tile grid.
     debugOverlay.CollectPhysicsColliders(camera.position);
+    const std::uint32_t tileCountX = (in.viewport.width + LightCullTileSize - 1u) / LightCullTileSize;
+    const std::uint32_t tileCountY = (in.viewport.height + LightCullTileSize - 1u) / LightCullTileSize;
     const GpuSceneConstants sceneData = BuildWorldSceneConstants(
-        in, view, viewProj, invViewProj, lightCount, debugOverlay.ShaderDebugViewIndex());
+        in, view, viewProj, invViewProj, lightCount, tileCountX, tileCountY, debugOverlay.ShaderDebugViewIndex());
     sceneConstants_.Write(in.frameSlot, sceneData, 0);
 
     // 4. Prepare viewmodel particles, viewmodel constants, custom HDR passes, and world particles.
@@ -528,6 +702,7 @@ PreparedSceneFrame SceneFrameBuilder3D::BuildFrame(const SceneFrameBuildInput& i
         vmSceneData.cascadeSplits.w = 1.0f; // Bypass world-depth temporal shadow buffer.
         vmSceneData.skyZenithAndFogDensity.w = 0.0f;
         vmSceneData.fogRangeAndHeight.y = 0.0f;
+        vmSceneData.forwardPlusParams.x = 0.0f; // Bypass world-depth Forward+ tile masks for viewmodel projection.
         sceneConstants_.Write(in.frameSlot, vmSceneData, 1);
     }
 
@@ -564,11 +739,13 @@ PreparedSceneFrame SceneFrameBuilder3D::BuildFrame(const SceneFrameBuildInput& i
     out.shadowState = in.shadowState;
     out.shadowSizes = in.shadowSizes;
     out.activeLocalShadowSlices = activeLocalShadowSlices;
+    out.tileCountX = tileCountX;
+    out.tileCountY = tileCountY;
     out.hasViewmodelRender = hasViewmodelRender;
     out.buffersReallocated = buffersReallocated;
     out.hdrCtx = hdrCtx;
     out.stats = {
-        .totalObjects = static_cast<std::uint32_t>(in.objects.size() + in.viewmodelObjects.size()),
+        .totalObjects = static_cast<std::uint32_t>(staticObjectCount + in.objects.size() + in.viewmodelObjects.size()),
         .visibleObjects = visibleCount,
         .instancedDrawCalls = static_cast<std::uint32_t>(cameraBatches_.size() + viewmodelBatches_.size()),
         .shadowDrawCalls = totalShadowDraws,
@@ -591,7 +768,8 @@ PreparedSceneFrame SceneFrameBuilder3D::BuildFrame(const SceneFrameBuildInput& i
 }
 
 GpuSceneConstants SceneFrameBuilder3D::BuildWorldSceneConstants(const SceneFrameBuildInput& in, const Mat4& view,
-    const Mat4& viewProj, const Mat4& invViewProj, std::uint32_t lightCount, float debugViewIndex) const noexcept {
+    const Mat4& viewProj, const Mat4& invViewProj, std::uint32_t lightCount, std::uint32_t tileCountX,
+    std::uint32_t tileCountY, float debugViewIndex) const noexcept {
     const Camera3D& camera = *in.camera;
     const GlobalLight& light = *in.light;
     const AtmosphereSettings& atmosphere = *in.atmosphere;
@@ -689,6 +867,12 @@ GpuSceneConstants SceneFrameBuilder3D::BuildWorldSceneConstants(const SceneFrame
         atmosphere.fogSunScatter,
         atmosphere.fogHorizonHeight,
         in.vertexSnapGridY,
+    };
+    sceneData.forwardPlusParams = {
+        static_cast<float>(tileCountX),
+        static_cast<float>(tileCountY),
+        static_cast<float>(LightCullTileSize),
+        0.0f,
     };
     return sceneData;
 }

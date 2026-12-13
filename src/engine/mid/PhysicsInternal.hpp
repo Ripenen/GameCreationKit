@@ -265,6 +265,7 @@ struct Physics::Impl final {
 
     void TrackDynamicBody(JPH::BodyID id, Vec3 pos, Quat rot, bool isSphere);
     void UntrackDynamicBody(JPH::BodyID id) noexcept;
+    void MarkSphereGrounded(std::uint32_t bodyIdx) noexcept;
     void ClearSphereGroundedFlags() noexcept;
 
     // Destruction order: physicsSystem -> jobSystem -> tempAllocator -> runtimeLease.
@@ -283,6 +284,8 @@ struct Physics::Impl final {
     std::vector<detail_phys::DynamicBodySnapshot> dynamicBodies;
     std::vector<std::uint32_t> bodyIndexToSnapshot;
     std::unique_ptr<std::atomic<std::uint8_t>[]> sphereGroundedFlags;
+    std::unique_ptr<std::uint32_t[]> groundedDirtyIndices;
+    std::atomic<std::uint32_t> groundedDirtyCount{0};
     std::size_t maxBodiesCapacity = 0;
     std::mutex collisionMutex;
     std::vector<PhysicsVehicle::Impl*> vehicles;

@@ -90,7 +90,7 @@ public:
     static constexpr nri::Format HdrFormat = nri::Format::RGBA16_SFLOAT;
     static constexpr std::uint32_t BloomMipCount = 5;
     static constexpr std::uint32_t MaxMaterialTextures = 256;
-    static constexpr std::uint32_t MaxLocalLights = 64;
+    static constexpr std::uint32_t MaxLocalLights = 256;
     static constexpr std::uint32_t MaxLocalShadowSlices = 24;
 
     GCK_ENGINE_API static std::unique_ptr<SceneRenderer3D> Create(GpuContext& gpu, std::uint32_t initialObjectCapacity = 64);
@@ -159,6 +159,12 @@ public:
 
     GCK_ENGINE_API void SetLodBias(float bias) noexcept;
     GCK_ENGINE_API float LodBias() const noexcept;
+
+    // Registers immutable/static world geometry into an internal BVH for fast camera and shadow culling.
+    // Replaces any previously registered static objects; pass empty span or call ClearStaticObjects() to clear.
+    GCK_ENGINE_API void SetStaticObjects(std::span<const Object3D> objects);
+    GCK_ENGINE_API void ClearStaticObjects() noexcept;
+    GCK_ENGINE_API std::uint32_t StaticObjectCount() const noexcept;
 
     GCK_ENGINE_API RenderStats3D LastFrameStats() const noexcept;
 

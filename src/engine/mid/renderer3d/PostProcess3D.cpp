@@ -26,6 +26,15 @@
 #include <vector>
 
 namespace gck::detail3d {
+namespace {
+
+constexpr nri::AccessLayoutStage kDepthShaderRead{
+    nri::AccessBits::SHADER_RESOURCE,
+    nri::Layout::SHADER_RESOURCE,
+    nri::StageBits::FRAGMENT_SHADER | nri::StageBits::COMPUTE_SHADER,
+};
+
+} // namespace
 
 PostProcess3D::PostProcess3D(GpuContext& gpu, nri::DescriptorPool* sharedPool)
     : gpu_(gpu), sharedPool_(sharedPool) {
@@ -666,8 +675,7 @@ void PostProcess3D::TransitionDepthForPrepass(nri::CommandBuffer& commands) {
         .before = !depthReady_
             ? nri::AccessLayoutStage{nri::AccessBits::NONE, nri::Layout::UNDEFINED, nri::StageBits::NONE}
             : (depthInShaderRead_
-                  ? nri::AccessLayoutStage{nri::AccessBits::SHADER_RESOURCE, nri::Layout::SHADER_RESOURCE,
-                        nri::StageBits::FRAGMENT_SHADER}
+                  ? kDepthShaderRead
                   : nri::AccessLayoutStage{nri::AccessBits::DEPTH_STENCIL_ATTACHMENT,
                         nri::Layout::DEPTH_STENCIL_ATTACHMENT, nri::StageBits::DEPTH_STENCIL_ATTACHMENT}),
         .after = {nri::AccessBits::DEPTH_STENCIL_ATTACHMENT_WRITE, nri::Layout::DEPTH_STENCIL_ATTACHMENT,
@@ -711,7 +719,7 @@ void PostProcess3D::ExecuteSsao(nri::CommandBuffer& commands, std::uint32_t fram
             .texture = hdrDepthMsaaTexture_.Get(),
             .before = {nri::AccessBits::DEPTH_STENCIL_ATTACHMENT_WRITE, nri::Layout::DEPTH_STENCIL_ATTACHMENT,
                 nri::StageBits::DEPTH_STENCIL_ATTACHMENT},
-            .after = {nri::AccessBits::SHADER_RESOURCE, nri::Layout::SHADER_RESOURCE, nri::StageBits::FRAGMENT_SHADER},
+            .after = kDepthShaderRead,
             .mipNum = 1,
             .layerNum = 1,
             .planes = nri::PlaneBits::DEPTH,
@@ -875,7 +883,7 @@ void PostProcess3D::EnsureDepthInShaderRead(nri::CommandBuffer& commands) {
         .texture = hdrDepthMsaaTexture_.Get(),
         .before = {nri::AccessBits::DEPTH_STENCIL_ATTACHMENT_WRITE, nri::Layout::DEPTH_STENCIL_ATTACHMENT,
             nri::StageBits::DEPTH_STENCIL_ATTACHMENT},
-        .after = {nri::AccessBits::SHADER_RESOURCE, nri::Layout::SHADER_RESOURCE, nri::StageBits::FRAGMENT_SHADER},
+        .after = kDepthShaderRead,
         .mipNum = 1,
         .layerNum = 1,
         .planes = nri::PlaneBits::DEPTH,
@@ -922,7 +930,7 @@ void PostProcess3D::CapturePresentDepth(nri::CommandBuffer& commands, std::uint3
                 .texture = hdrDepthMsaaTexture_.Get(),
                 .before = {nri::AccessBits::DEPTH_STENCIL_ATTACHMENT, nri::Layout::DEPTH_STENCIL_ATTACHMENT,
                     nri::StageBits::DEPTH_STENCIL_ATTACHMENT},
-                .after = {nri::AccessBits::SHADER_RESOURCE, nri::Layout::SHADER_RESOURCE, nri::StageBits::FRAGMENT_SHADER},
+                .after = kDepthShaderRead,
                 .mipNum = 1,
                 .layerNum = 1,
                 .planes = nri::PlaneBits::DEPTH,
@@ -998,8 +1006,7 @@ void PostProcess3D::TransitionForHdrPass(nri::CommandBuffer& commands) {
         {
             .texture = hdrDepthMsaaTexture_.Get(),
             .before = depthInShaderRead_
-                ? nri::AccessLayoutStage{nri::AccessBits::SHADER_RESOURCE, nri::Layout::SHADER_RESOURCE,
-                      nri::StageBits::FRAGMENT_SHADER}
+                ? kDepthShaderRead
                 : nri::AccessLayoutStage{nri::AccessBits::DEPTH_STENCIL_ATTACHMENT_WRITE,
                       nri::Layout::DEPTH_STENCIL_ATTACHMENT, nri::StageBits::DEPTH_STENCIL_ATTACHMENT},
             .after = {nri::AccessBits::DEPTH_STENCIL_ATTACHMENT, nri::Layout::DEPTH_STENCIL_ATTACHMENT,

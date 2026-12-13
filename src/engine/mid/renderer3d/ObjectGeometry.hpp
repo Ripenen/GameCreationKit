@@ -60,4 +60,21 @@ inline bool BuildObjectGeometry(const Object3D& obj, const GpuMesh& mesh, const 
     return true;
 }
 
+inline void ComputeWorldAabb(const Mat4& world, Vec3 localMin, Vec3 localMax, Vec3& outMin, Vec3& outMax) noexcept {
+    const Vec3 localCenter = (localMin + localMax) * 0.5f;
+    const Vec3 localExt = (localMax - localMin) * 0.5f;
+    const Vec4 wc = world * Vec4{localCenter.x, localCenter.y, localCenter.z, 1.0f};
+    const Vec3 worldExt{
+        std::abs(world.cols[0].x) * localExt.x + std::abs(world.cols[1].x) * localExt.y +
+            std::abs(world.cols[2].x) * localExt.z,
+        std::abs(world.cols[0].y) * localExt.x + std::abs(world.cols[1].y) * localExt.y +
+            std::abs(world.cols[2].y) * localExt.z,
+        std::abs(world.cols[0].z) * localExt.x + std::abs(world.cols[1].z) * localExt.y +
+            std::abs(world.cols[2].z) * localExt.z,
+    };
+    const Vec3 center{wc.x, wc.y, wc.z};
+    outMin = center - worldExt;
+    outMax = center + worldExt;
+}
+
 } // namespace gck::detail3d

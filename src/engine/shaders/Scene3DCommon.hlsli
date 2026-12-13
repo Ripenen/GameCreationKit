@@ -6,6 +6,7 @@
 
 static const uint CASCADE_COUNT = 3u;
 static const uint FAR_SHADOW_SLOT = 3u;
+static const uint LIGHT_CULL_TILE_WORDS = 8u; // 256-bit tile light mask (matches MaxLocalLights = 256)
 
 cbuffer SceneConstants : register(b0, space0) {
     float4x4 view;
@@ -29,6 +30,7 @@ cbuffer SceneConstants : register(b0, space0) {
     float4 fogColorAndWeight;        // rgb = linear fogColor, w = fogColorWeight
     float4 fogRangeAndHeight;        // x = fogEnd, y = fogMaxOpacity, z = fogHeightBase, w = fogHeightFalloff
     float4 fogExtraParams;           // x = fogHeightDensity, y = fogSunScatter, z = fogHorizonHeight, w = vertexSnapGridY (0 = disabled)
+    float4 forwardPlusParams;        // x = tileCountX (0 = bypass tiled culling), y = tileCountY, z = tileSize, w = reserved
 };
 
 struct ObjectData {
@@ -64,6 +66,7 @@ Texture2D<float> farShadowMap : register(t10, space0);
 Texture2D<float2> temporalShadowMap : register(t11, space0);
 Texture2DArray<float> localShadowMaps : register(t12, space0);
 StructuredBuffer<float4x4> localShadowViewProj : register(t13, space0);
+StructuredBuffer<uint> tileLightMasks : register(t14, space0);
 
 Texture2D<float4> materialTextures[256] : register(t0, space2);
 

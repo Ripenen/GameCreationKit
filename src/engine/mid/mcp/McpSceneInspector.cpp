@@ -3,6 +3,7 @@
 #include "GameApi.hpp"
 #include "mid/mcp/McpToolRegistry.hpp"
 #include "mid/renderer3d/ObjectGeometry.hpp"
+#include "mid/renderer3d/StaticSceneBvh3D.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -206,7 +207,8 @@ thread_local McpSceneInspector* McpSceneInspector::current = nullptr;
 
 bool McpSceneInspector::Begin(SceneRenderer3D& renderer, const detail3d::ResourceStore3D& resources,
     const Camera3D& inputCamera, const GlobalLight& inputLight, WindowSize viewport,
-    std::span<const Object3D> objects, std::span<const LocalLight> lights) {
+    std::span<const Object3D> objects, std::span<const LocalLight> lights,
+    std::span<const detail3d::StaticSceneItem> staticItems) {
     if (rendered_ || !viewport.width || !viewport.height) return false;
     rendered_ = true;
     if (renderer_ && renderer_ != &renderer) Detach(*renderer_);
@@ -222,7 +224,7 @@ bool McpSceneInspector::Begin(SceneRenderer3D& renderer, const detail3d::Resourc
     if (pending) {
         auto request = std::move(pending);
         try {
-            Inspect(*request, resources, objects, lights);
+            Inspect(*request, resources, objects, lights, staticItems);
             request->executed = true;
         } catch (...) {
             request->error = std::current_exception();
@@ -255,7 +257,8 @@ void McpSceneInspector::Detach(SceneRenderer3D& renderer) noexcept {
 }
 
 void McpSceneInspector::Inspect(McpSceneRequest& r, const detail3d::ResourceStore3D& resources,
-    std::span<const Object3D> objects, std::span<const LocalLight> lights) {
+    std::span<const Object3D> objects, std::span<const LocalLight> lights,
+    std::span<const detail3d::StaticSceneItem> staticItems) {
     if (r.tool == Tool::Lights) {
         r.sun = light;
         r.total = lights.size();
@@ -285,19 +288,19 @@ void McpSceneInspector::Inspect(McpSceneRequest& r, const detail3d::ResourceStor
     }
 
     const bool page = r.tool == Tool::List || r.tool == Tool::Find;
-    for (const auto& obj : objects) {
+    const auto inspectObject = [&](const Object3D& obj) -> bool {
         const auto id = obj.mcpId.value;
-        if (!id || (r.id && r.id != id)) continue;
+        if (!id || (r.id && r.id != id)) return false;
         const auto* edit = Find(id);
         const bool visible = !edit || edit->visible;
         if (page) {
-            if (r.visible && visible != *r.visible) continue;
+            if (r.visible && visible != *r.visible) return false;
             const auto& src = obj.mcpSource;
             if (!r.query.empty() && !(src && (Contains(src->name, r.query) || Contains(src->assetPath, r.query))) &&
-                !(obj.material && Contains(obj.material->name, r.query))) continue;
-            if (r.total++ < r.offset || r.items.size() >= r.limit) continue;
+                !(obj.material && Contains(obj.material->name, r.query))) return false;
+            if (r.total++ < r.offset || r.items.size() >= r.limit) return false;
         }
-        if (r.tool == Tool::Pick && !visible) continue;
+        if (r.tool == Tool::Pick && !visible) return false;
         if (r.tool == Tool::Transform || r.tool == Tool::Visibility || r.tool == Tool::Highlight) {
             auto& target = edits_[id];
             if (r.tool == Tool::Transform) {
@@ -322,14 +325,14 @@ void McpSceneInspector::Inspect(McpSceneRequest& r, const detail3d::ResourceStor
             }
         }
         if (r.tool == Tool::Pick) {
-            if (!valid) continue;
+            if (!valid) return false;
             const Vec3 delta = geometry.center - camera.position;
             const float along = Dot(delta, ray);
             const float disc = geometry.radius * geometry.radius - LengthSq(delta - ray * along);
-            if (disc < 0) continue;
+            if (disc < 0) return false;
             const float root = std::sqrt(disc);
             const float t = along - root >= nearLimit ? along - root : along + root;
-            if (t < nearLimit || t >= nearest) continue;
+            if (t < nearLimit || t >= nearest) return false;
             nearest = t;
             r.items.clear();
         }
@@ -337,7 +340,14 @@ void McpSceneInspector::Inspect(McpSceneRequest& r, const detail3d::ResourceStor
             valid ? geometry.center : transform.position, valid ? geometry.radius : 0.0f,
             !edit || edit->visible, edit && edit->highlight,
             obj.material ? obj.material->baseColor : Color3f{}, obj.colorTint});
-        if (r.id) break;
+        return r.id != 0;
+    };
+
+    for (const auto& item : staticItems) {
+        if (inspectObject(item.object)) return;
+    }
+    for (const auto& obj : objects) {
+        if (inspectObject(obj)) return;
     }
 }
 
