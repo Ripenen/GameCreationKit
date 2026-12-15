@@ -136,6 +136,18 @@ bool ConfigAsset::HasKey(std::string_view key) const noexcept {
     return FindEntry(key) != nullptr;
 }
 
+std::size_t ConfigAsset::GetArrayCount(std::string_view arrayKey) const noexcept {
+    if (!loaded_ || arrayKey.empty()) {
+        return 0u;
+    }
+    std::string countKey;
+    countKey.reserve(arrayKey.size() + 6u);
+    countKey.append(arrayKey);
+    countKey.append(".count");
+    const std::int64_t count = GetInt(countKey, 0);
+    return (count > 0) ? static_cast<std::size_t>(count) : 0u;
+}
+
 bool ConfigAsset::GetBool(std::string_view key, bool defaultValue) const noexcept {
     const GcfgEntry* e = FindEntry(key);
     if (!e) {

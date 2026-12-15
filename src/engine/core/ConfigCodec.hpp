@@ -31,7 +31,8 @@ constexpr bool ConfigKeysEqualCI(std::string_view a, std::string_view b) noexcep
 
 // Compiles a UTF-8 JSON document (with optional // and /* */ comments and trailing commas)
 // into a sorted binary .gcfg blob. Nested objects flatten via dot notation ("section.key");
-// numeric arrays of length 2..4 become Vec2..Vec4 entries.
+// arrays flatten via "<key>.count" + "<key>.0", "<key>.1", ... (and "<key>.0.field" for objects),
+// while numeric arrays of length 2..4 also emit Vec2..Vec4 entries directly at "<key>".
 bool CompileJsonToGcfg(
     std::string_view jsonText,
     std::vector<std::uint8_t>& outBytes,

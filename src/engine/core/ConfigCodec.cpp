@@ -194,33 +194,53 @@ private:
         return true;
     }
 
-    bool ParseNumericArray(const std::string& fullKey, std::vector<FlatEntry>& outEntries, std::string& outError) {
+    bool ParseArray(const std::string& fullKey, std::vector<FlatEntry>& outEntries, std::string& outError, int depth) {
+        if (depth > kMaxDepth) {
+            return Fail("Config JSON nesting depth exceeds maximum", outError);
+        }
         if (Peek() != '[') {
             return Fail("Expected '['", outError);
         }
         ++pos_;
-        float comps[4]{};
+
         std::size_t count = 0;
-        SkipWsAndComments();
-        if (Peek() == ']') {
-            return Fail("Empty arrays are not supported in .gcfg (expected 2..4 numbers for Vec2..Vec4)", outError);
-        }
+        bool allNumeric = true;
+        float numericComps[4]{};
+        std::vector<FlatEntry> collected;
+
         while (true) {
             SkipWsAndComments();
             if (Peek() == ']') {
                 ++pos_;
                 break;
             }
-            if (count >= 4) {
-                return Fail("Config numeric arrays support at most 4 components (Vec2..Vec4)", outError);
-            }
-            double dv = 0.0;
-            std::int64_t iv = 0;
-            bool isFloat = false;
-            if (!ParseNumberToken(dv, iv, isFloat, outError)) {
+
+            const std::string elemKey = fullKey + "." + std::to_string(count);
+            std::vector<FlatEntry> elemEntries;
+            if (!ParseValue(elemKey, elemEntries, outError, depth + 1)) {
                 return false;
             }
-            comps[count++] = static_cast<float>(dv);
+
+            if (allNumeric && count < 4 && elemEntries.size() == 1 && elemEntries[0].key == elemKey) {
+                const GcfgValueType elemType = elemEntries[0].type;
+                if (elemType == GcfgValueType::Float) {
+                    std::memcpy(&numericComps[count], elemEntries[0].payload, sizeof(float));
+                } else if (elemType == GcfgValueType::Int64) {
+                    std::int64_t iv = 0;
+                    std::memcpy(&iv, elemEntries[0].payload, sizeof(iv));
+                    numericComps[count] = static_cast<float>(iv);
+                } else {
+                    allNumeric = false;
+                }
+            } else {
+                allNumeric = false;
+            }
+
+            for (FlatEntry& e : elemEntries) {
+                collected.push_back(std::move(e));
+            }
+            ++count;
+
             SkipWsAndComments();
             if (Peek() == ',') {
                 ++pos_;
@@ -230,21 +250,35 @@ private:
                 ++pos_;
                 break;
             }
-            return Fail("Expected ',' or ']' in numeric array", outError);
+            return Fail("Expected ',' or ']' in array for \"" + fullKey + "\"", outError);
         }
 
-        if (count < 2 || count > 4) {
-            return Fail("Config numeric arrays must have 2, 3, or 4 elements (Vec2/Vec3/Vec4)", outError);
+        // Always emit <fullKey>.count so ConfigAsset::GetArrayCount works for empty, string, and object arrays.
+        {
+            FlatEntry countEntry{};
+            countEntry.key = fullKey + ".count";
+            countEntry.keyHash = HashConfigKey(countEntry.key);
+            countEntry.type = GcfgValueType::Int64;
+            const std::int64_t countVal = static_cast<std::int64_t>(count);
+            std::memcpy(countEntry.payload, &countVal, sizeof(countVal));
+            outEntries.push_back(std::move(countEntry));
         }
 
-        FlatEntry entry{};
-        entry.key = fullKey;
-        entry.keyHash = HashConfigKey(fullKey);
-        entry.type = (count == 2) ? GcfgValueType::Vec2
-                   : (count == 3) ? GcfgValueType::Vec3
-                                  : GcfgValueType::Vec4;
-        std::memcpy(entry.payload, comps, count * sizeof(float));
-        outEntries.push_back(std::move(entry));
+        // Preserve Vec2..Vec4 compatibility at <fullKey> for 2..4-element numeric arrays.
+        if (allNumeric && count >= 2 && count <= 4) {
+            FlatEntry vecEntry{};
+            vecEntry.key = fullKey;
+            vecEntry.keyHash = HashConfigKey(fullKey);
+            vecEntry.type = (count == 2) ? GcfgValueType::Vec2
+                          : (count == 3) ? GcfgValueType::Vec3
+                                         : GcfgValueType::Vec4;
+            std::memcpy(vecEntry.payload, numericComps, count * sizeof(float));
+            outEntries.push_back(std::move(vecEntry));
+        }
+
+        for (FlatEntry& e : collected) {
+            outEntries.push_back(std::move(e));
+        }
         return true;
     }
 
@@ -255,7 +289,7 @@ private:
             return ParseObject(fullKey, outEntries, outError, depth + 1);
         }
         if (c == '[') {
-            return ParseNumericArray(fullKey, outEntries, outError);
+            return ParseArray(fullKey, outEntries, outError, depth + 1);
         }
         if (c == '"') {
             FlatEntry entry{};
