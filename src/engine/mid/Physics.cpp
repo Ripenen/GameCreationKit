@@ -8,10 +8,12 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <numbers>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_set>
 
 namespace gck {
 namespace {
@@ -189,6 +191,138 @@ BodyId AddShapeBody(JPH::PhysicsSystem& system, const Transform3D& transform, co
     return BodyId{joltId.GetIndexAndSequenceNumber()};
 }
 
+JPH::ShapeRefC CreateConvexHullOrFallbackBox(std::span<const Vec3> points, float maxConvexRadius) {
+    Vec3 minP{1e30f, 1e30f, 1e30f};
+    Vec3 maxP{-1e30f, -1e30f, -1e30f};
+    std::vector<Vec3> filtered;
+    filtered.reserve(std::min<std::size_t>(points.size(), 512u));
+
+    struct CellKey {
+        std::int64_t x;
+        std::int64_t y;
+        std::int64_t z;
+        bool operator==(const CellKey&) const noexcept = default;
+    };
+    struct CellKeyHash {
+        std::size_t operator()(const CellKey& c) const noexcept {
+            std::size_t h = std::hash<std::int64_t>{}(c.x);
+            h ^= std::hash<std::int64_t>{}(c.y) + 0x9e3779b97f4a7c15ull + (h << 6u) + (h >> 2u);
+            h ^= std::hash<std::int64_t>{}(c.z) + 0x9e3779b97f4a7c15ull + (h << 6u) + (h >> 2u);
+            return h;
+        }
+    };
+    std::unordered_set<CellKey, CellKeyHash> seenCells;
+    seenCells.reserve(std::min<std::size_t>(points.size(), 512u));
+    constexpr float kInvCell = 500.0f; // 2 mm welding cell.
+
+    for (const Vec3& p : points) {
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
+            continue;
+        }
+        minP.x = std::min(minP.x, p.x);
+        minP.y = std::min(minP.y, p.y);
+        minP.z = std::min(minP.z, p.z);
+        maxP.x = std::max(maxP.x, p.x);
+        maxP.y = std::max(maxP.y, p.y);
+        maxP.z = std::max(maxP.z, p.z);
+
+        const CellKey key{
+            static_cast<std::int64_t>(std::llround(p.x * kInvCell)),
+            static_cast<std::int64_t>(std::llround(p.y * kInvCell)),
+            static_cast<std::int64_t>(std::llround(p.z * kInvCell)),
+        };
+        if (seenCells.insert(key).second) {
+            filtered.push_back(p);
+        }
+    }
+
+    if (filtered.empty()) {
+        minP = {-0.05f, -0.05f, -0.05f};
+        maxP = {0.05f, 0.05f, 0.05f};
+    }
+
+    const Vec3 ext{
+        std::max(maxP.x - minP.x, 0.0f),
+        std::max(maxP.y - minP.y, 0.0f),
+        std::max(maxP.z - minP.z, 0.0f),
+    };
+    const float minExtent = std::min({ext.x, ext.y, ext.z});
+
+    if (filtered.size() >= 4u && minExtent >= 0.015f) {
+        JPH::Array<JPH::Vec3> joltPts;
+        if (filtered.size() > 180u) {
+            // Downsample to extreme hull vertices along 96 golden-spiral directions so Jolt stays < 256 points.
+            constexpr std::uint32_t kDirs = 96u;
+            const float goldenAngle = std::numbers::pi_v<float> * (3.0f - std::sqrt(5.0f));
+            std::vector<std::size_t> bestIdx;
+            bestIdx.reserve(kDirs);
+            for (std::uint32_t i = 0; i < kDirs; ++i) {
+                const float y = 1.0f - (static_cast<float>(i) / static_cast<float>(kDirs - 1u)) * 2.0f;
+                const float r = std::sqrt(std::max(0.0f, 1.0f - y * y));
+                const float theta = goldenAngle * static_cast<float>(i);
+                const Vec3 dir{std::cos(theta) * r, y, std::sin(theta) * r};
+                float bestDot = -1e30f;
+                std::size_t chosen = 0u;
+                for (std::size_t k = 0; k < filtered.size(); ++k) {
+                    const float d = Dot(filtered[k], dir);
+                    if (d > bestDot) {
+                        bestDot = d;
+                        chosen = k;
+                    }
+                }
+                bestIdx.push_back(chosen);
+            }
+            std::sort(bestIdx.begin(), bestIdx.end());
+            bestIdx.erase(std::unique(bestIdx.begin(), bestIdx.end()), bestIdx.end());
+            joltPts.reserve(bestIdx.size());
+            for (const std::size_t idx : bestIdx) {
+                joltPts.push_back(ToJolt(filtered[idx]));
+            }
+        } else {
+            joltPts.reserve(filtered.size());
+            for (const Vec3& p : filtered) {
+                joltPts.push_back(ToJolt(p));
+            }
+        }
+
+        const float convexRadius = std::clamp(maxConvexRadius, 0.002f, minExtent * 0.25f);
+        JPH::ConvexHullShapeSettings hullSettings(joltPts, convexRadius);
+        hullSettings.mHullTolerance = 2.0e-3f;
+        JPH::ShapeSettings::ShapeResult res = hullSettings.Create();
+        if (res.HasError()) {
+            hullSettings.mHullTolerance = 1.5e-2f;
+            hullSettings.mMaxConvexRadius = 0.005f;
+            res = hullSettings.Create();
+        }
+        if (!res.HasError()) {
+            return res.Get();
+        }
+    }
+
+    const Vec3 halfExtents{
+        std::max(ext.x * 0.5f, 0.02f),
+        std::max(ext.y * 0.5f, 0.02f),
+        std::max(ext.z * 0.5f, 0.02f),
+    };
+    const float boxConvexRadius = std::min({JPH::cDefaultConvexRadius, halfExtents.x * 0.25f,
+        halfExtents.y * 0.25f, halfExtents.z * 0.25f});
+    const JPH::ShapeSettings::ShapeResult boxRes =
+        JPH::BoxShapeSettings(ToJolt(halfExtents), boxConvexRadius).Create();
+    if (boxRes.HasError()) {
+        throw std::runtime_error("Jolt fallback BoxShape creation failed: " + std::string(boxRes.GetError()));
+    }
+
+    const Vec3 aabbCenter = (minP + maxP) * 0.5f;
+    if (LengthSq(aabbCenter) > 1e-6f) {
+        const JPH::ShapeSettings::ShapeResult rtRes =
+            JPH::RotatedTranslatedShapeSettings(ToJolt(aabbCenter), JPH::Quat::sIdentity(), boxRes.Get()).Create();
+        if (!rtRes.HasError()) {
+            return rtRes.Get();
+        }
+    }
+    return boxRes.Get();
+}
+
 #ifndef NDEBUG
 std::mutex gDebugPhysicsMutex;
 std::vector<const Physics*> gDebugPhysicsInstances;
@@ -276,6 +410,39 @@ void EmitJoltShapeDebug(const JPH::Shape* shape, Vec3 worldPos, Quat worldRot, V
             const Quat childRot = QuatNormalize(q * FromJolt(subRotJ));
             EmitJoltShapeDebug(subShape.mShape.GetPtr(), childPos, childRot, scale,
                 motionType, layer, isActive, isCharacter, cameraPos, outShapes);
+        }
+    } else if (sub == JPH::EShapeSubType::ConvexHull) {
+        const auto* hull = static_cast<const JPH::ConvexHullShape*>(shape);
+        const JPH::Vec3 com = hull->GetCenterOfMass();
+        const JPH::uint numFaces = hull->GetNumFaces();
+        std::array<JPH::uint, 64> faceVerts{};
+        for (JPH::uint f = 0; f < numFaces; ++f) {
+            const JPH::uint count = std::min<JPH::uint>(
+                hull->GetFaceVertices(f, static_cast<JPH::uint>(faceVerts.size()), faceVerts.data()),
+                static_cast<JPH::uint>(faceVerts.size()));
+            if (count < 2u) {
+                continue;
+            }
+            for (JPH::uint i = 0; i < count; ++i) {
+                const JPH::uint idxA = faceVerts[i];
+                const JPH::uint idxB = faceVerts[(i + 1u) % count];
+                if (idxA >= idxB) {
+                    continue; // Each manifold edge appears once in ascending vertex order.
+                }
+                const Vec3 la = FromJolt(hull->GetPoint(idxA) + com);
+                const Vec3 lb = FromJolt(hull->GetPoint(idxB) + com);
+                const Vec3 wa = worldPos + QuatRotate(q, {la.x * scale.x, la.y * scale.y, la.z * scale.z});
+                const Vec3 wb = worldPos + QuatRotate(q, {lb.x * scale.x, lb.y * scale.y, lb.z * scale.z});
+                outShapes.push_back({
+                    .type = DebugColliderShape::Type::WireSegment,
+                    .position = wa,
+                    .params = wb,
+                    .motionType = motionType,
+                    .layer = layer,
+                    .isActive = isActive,
+                    .isCharacter = isCharacter,
+                });
+            }
         }
     } else if (sub == JPH::EShapeSubType::HeightField) {
         const auto* hf = static_cast<const JPH::HeightFieldShape*>(shape);
@@ -630,6 +797,39 @@ BodyId Physics::AddSphere(Object3D& object, const SphereColliderDesc& desc) {
     return id;
 }
 
+BodyId Physics::AddConvexHull(const Transform3D& transform, const ConvexHullColliderDesc& desc) {
+    const JPH::ShapeRefC shape = CreateConvexHullOrFallbackBox(desc.points, desc.maxConvexRadius);
+    const BodyId id = AddShapeBody(impl_->physicsSystem, transform, shape.GetPtr(), RigidBodyCommonDesc{
+        .offset = desc.offset,
+        .motionType = desc.motionType,
+        .friction = desc.friction,
+        .restitution = desc.restitution,
+        .linearDamping = desc.linearDamping,
+        .angularDamping = desc.angularDamping,
+        .mass = desc.mass,
+        .linearVelocity = desc.linearVelocity,
+        .angularVelocity = desc.angularVelocity,
+        .layer = desc.layer,
+    });
+    if (desc.motionType == MotionType::Dynamic) {
+        const Quat normRot = QuatNormalize(transform.rotation);
+        impl_->TrackDynamicBody(JPH::BodyID(id.value), transform.position + QuatRotate(normRot, desc.offset),
+            normRot, false);
+    }
+    return id;
+}
+
+BodyId Physics::AddConvexHull(Object3D& object, const ConvexHullColliderDesc& desc) {
+    const BodyId id = AddConvexHull(object.transform, desc);
+    object.AddExtension<RigidBody>(RigidBody{
+        .bodyId = id,
+        .motionType = desc.motionType,
+        .colliderOffset = desc.offset,
+        .syncTransform = desc.motionType != MotionType::Static,
+    });
+    return id;
+}
+
 BodyId Physics::AddHeightField(const HeightFieldColliderDesc& desc) {
     if (desc.sampleCount < 4u ||
         desc.samples.size() < static_cast<std::size_t>(desc.sampleCount) * desc.sampleCount) {
@@ -661,6 +861,138 @@ BodyId Physics::AddHeightField(const HeightFieldColliderDesc& desc) {
         throw std::runtime_error("Jolt heightfield physics body capacity exceeded");
     }
     return BodyId{joltId.GetIndexAndSequenceNumber()};
+}
+
+JPH::ShapeRefC CreateConvexHullOrFallbackBox(std::span<const Vec3> points, float maxConvexRadius) {
+    Vec3 minP{1e30f, 1e30f, 1e30f};
+    Vec3 maxP{-1e30f, -1e30f, -1e30f};
+    std::vector<Vec3> filtered;
+    filtered.reserve(std::min<std::size_t>(points.size(), 512u));
+
+    struct CellKey {
+        std::int64_t x;
+        std::int64_t y;
+        std::int64_t z;
+        bool operator==(const CellKey&) const noexcept = default;
+    };
+    struct CellKeyHash {
+        std::size_t operator()(const CellKey& c) const noexcept {
+            std::size_t h = std::hash<std::int64_t>{}(c.x);
+            h ^= std::hash<std::int64_t>{}(c.y) + 0x9e3779b97f4a7c15ull + (h << 6u) + (h >> 2u);
+            h ^= std::hash<std::int64_t>{}(c.z) + 0x9e3779b97f4a7c15ull + (h << 6u) + (h >> 2u);
+            return h;
+        }
+    };
+    std::unordered_set<CellKey, CellKeyHash> seenCells;
+    seenCells.reserve(std::min<std::size_t>(points.size(), 512u));
+    constexpr float kInvCell = 500.0f; // 2 mm welding cell.
+
+    for (const Vec3& p : points) {
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
+            continue;
+        }
+        minP.x = std::min(minP.x, p.x);
+        minP.y = std::min(minP.y, p.y);
+        minP.z = std::min(minP.z, p.z);
+        maxP.x = std::max(maxP.x, p.x);
+        maxP.y = std::max(maxP.y, p.y);
+        maxP.z = std::max(maxP.z, p.z);
+
+        const CellKey key{
+            static_cast<std::int64_t>(std::llround(p.x * kInvCell)),
+            static_cast<std::int64_t>(std::llround(p.y * kInvCell)),
+            static_cast<std::int64_t>(std::llround(p.z * kInvCell)),
+        };
+        if (seenCells.insert(key).second) {
+            filtered.push_back(p);
+        }
+    }
+
+    if (filtered.empty()) {
+        minP = {-0.05f, -0.05f, -0.05f};
+        maxP = {0.05f, 0.05f, 0.05f};
+    }
+
+    const Vec3 ext{
+        std::max(maxP.x - minP.x, 0.0f),
+        std::max(maxP.y - minP.y, 0.0f),
+        std::max(maxP.z - minP.z, 0.0f),
+    };
+    const float minExtent = std::min({ext.x, ext.y, ext.z});
+
+    if (filtered.size() >= 4u && minExtent >= 0.015f) {
+        JPH::Array<JPH::Vec3> joltPts;
+        if (filtered.size() > 180u) {
+            // Downsample to extreme hull vertices along 96 golden-spiral directions so Jolt stays < 256 points.
+            constexpr std::uint32_t kDirs = 96u;
+            const float goldenAngle = std::numbers::pi_v<float> * (3.0f - std::sqrt(5.0f));
+            std::vector<std::size_t> bestIdx;
+            bestIdx.reserve(kDirs);
+            for (std::uint32_t i = 0; i < kDirs; ++i) {
+                const float y = 1.0f - (static_cast<float>(i) / static_cast<float>(kDirs - 1u)) * 2.0f;
+                const float r = std::sqrt(std::max(0.0f, 1.0f - y * y));
+                const float theta = goldenAngle * static_cast<float>(i);
+                const Vec3 dir{std::cos(theta) * r, y, std::sin(theta) * r};
+                float bestDot = -1e30f;
+                std::size_t chosen = 0u;
+                for (std::size_t k = 0; k < filtered.size(); ++k) {
+                    const float d = Dot(filtered[k], dir);
+                    if (d > bestDot) {
+                        bestDot = d;
+                        chosen = k;
+                    }
+                }
+                bestIdx.push_back(chosen);
+            }
+            std::sort(bestIdx.begin(), bestIdx.end());
+            bestIdx.erase(std::unique(bestIdx.begin(), bestIdx.end()), bestIdx.end());
+            joltPts.reserve(bestIdx.size());
+            for (const std::size_t idx : bestIdx) {
+                joltPts.push_back(ToJolt(filtered[idx]));
+            }
+        } else {
+            joltPts.reserve(filtered.size());
+            for (const Vec3& p : filtered) {
+                joltPts.push_back(ToJolt(p));
+            }
+        }
+
+        const float convexRadius = std::clamp(maxConvexRadius, 0.002f, minExtent * 0.25f);
+        JPH::ConvexHullShapeSettings hullSettings(joltPts, convexRadius);
+        hullSettings.mHullTolerance = 2.0e-3f;
+        JPH::ShapeSettings::ShapeResult res = hullSettings.Create();
+        if (res.HasError()) {
+            hullSettings.mHullTolerance = 1.5e-2f;
+            hullSettings.mMaxConvexRadius = 0.005f;
+            res = hullSettings.Create();
+        }
+        if (!res.HasError()) {
+            return res.Get();
+        }
+    }
+
+    const Vec3 halfExtents{
+        std::max(ext.x * 0.5f, 0.02f),
+        std::max(ext.y * 0.5f, 0.02f),
+        std::max(ext.z * 0.5f, 0.02f),
+    };
+    const float boxConvexRadius = std::min({JPH::cDefaultConvexRadius, halfExtents.x * 0.25f,
+        halfExtents.y * 0.25f, halfExtents.z * 0.25f});
+    const JPH::ShapeSettings::ShapeResult boxRes =
+        JPH::BoxShapeSettings(ToJolt(halfExtents), boxConvexRadius).Create();
+    if (boxRes.HasError()) {
+        throw std::runtime_error("Jolt fallback BoxShape creation failed: " + std::string(boxRes.GetError()));
+    }
+
+    const Vec3 aabbCenter = (minP + maxP) * 0.5f;
+    if (LengthSq(aabbCenter) > 1e-6f) {
+        const JPH::ShapeSettings::ShapeResult rtRes =
+            JPH::RotatedTranslatedShapeSettings(ToJolt(aabbCenter), JPH::Quat::sIdentity(), boxRes.Get()).Create();
+        if (!rtRes.HasError()) {
+            return rtRes.Get();
+        }
+    }
+    return boxRes.Get();
 }
 
 void Physics::RemoveBody(BodyId id) {
@@ -711,6 +1043,39 @@ void Physics::SetBodyTransform(BodyId id, Vec3 position, Quat rotation, Vec3 lin
             snap.wasActive = true;
         }
     }
+}
+
+bool Physics::TryGetBodyVelocity(BodyId id, Vec3& outLinearVelocity, Vec3& outAngularVelocity) const noexcept {
+    if (!id.IsValid()) {
+        return false;
+    }
+    const JPH::BodyLockRead lock(impl_->physicsSystem.GetBodyLockInterface(), JPH::BodyID(id.value));
+    if (!lock.Succeeded()) {
+        return false;
+    }
+    const JPH::Body& body = lock.GetBody();
+    const JPH::Vec3 lin = body.GetLinearVelocity();
+    const JPH::Vec3 ang = body.GetAngularVelocity();
+    outLinearVelocity = {lin.GetX(), lin.GetY(), lin.GetZ()};
+    outAngularVelocity = {ang.GetX(), ang.GetY(), ang.GetZ()};
+    return true;
+}
+
+void Physics::ActivateBodiesInBounds(Vec3 boundsMin, Vec3 boundsMax) {
+    const Vec3 lo{
+        std::min(boundsMin.x, boundsMax.x),
+        std::min(boundsMin.y, boundsMax.y),
+        std::min(boundsMin.z, boundsMax.z),
+    };
+    const Vec3 hi{
+        std::max(boundsMin.x, boundsMax.x),
+        std::max(boundsMin.y, boundsMax.y),
+        std::max(boundsMin.z, boundsMax.z),
+    };
+    const JPH::AABox box(ToJolt(lo), ToJolt(hi));
+    const JPH::BroadPhaseLayerFilter bpFilter{};
+    const ExcludeSensorObjectLayerFilter objFilter{};
+    impl_->physicsSystem.GetBodyInterface().ActivateBodiesInAABox(box, bpFilter, objFilter);
 }
 
 void Physics::AddImpulse(BodyId id, Vec3 impulse) {

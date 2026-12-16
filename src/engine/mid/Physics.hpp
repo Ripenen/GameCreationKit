@@ -73,6 +73,21 @@ struct SphereColliderDesc {
     ColliderLayer layer = ColliderLayer::Default;
 };
 
+struct ConvexHullColliderDesc {
+    std::span<const Vec3> points;
+    Vec3 offset{0.0f, 0.0f, 0.0f};
+    MotionType motionType = MotionType::Dynamic;
+    float friction = 0.55f;
+    float restitution = 0.15f;
+    float linearDamping = 0.05f;
+    float angularDamping = 0.08f;
+    float mass = 0.0f; // <= 0 uses Jolt's automatic mass calculation from shape volume & density.
+    float maxConvexRadius = 0.02f;
+    Vec3 linearVelocity{0.0f, 0.0f, 0.0f};
+    Vec3 angularVelocity{0.0f, 0.0f, 0.0f};
+    ColliderLayer layer = ColliderLayer::Default;
+};
+
 struct HeightFieldColliderDesc {
     std::span<const float> samples;
     std::uint32_t sampleCount = 0; // Grid resolution N (N x N row-major samples, x + z * N).
@@ -330,12 +345,14 @@ public:
     Physics(const Physics&) = delete;
     Physics& operator=(const Physics&) = delete;
 
-    // Creates a box or sphere rigid body from the object's Transform3D and attaches a RigidBody extension.
+    // Creates a box, sphere, or convex hull rigid body from the object's Transform3D and attaches a RigidBody extension.
     GCK_ENGINE_API BodyId AddBox(Object3D& object, const BoxColliderDesc& desc);
     GCK_ENGINE_API BodyId AddSphere(Object3D& object, const SphereColliderDesc& desc);
+    GCK_ENGINE_API BodyId AddConvexHull(Object3D& object, const ConvexHullColliderDesc& desc);
     // ECS-friendly overloads creating rigid bodies directly from a Transform3D without Object3D.
     GCK_ENGINE_API BodyId AddBox(const Transform3D& transform, const BoxColliderDesc& desc);
     GCK_ENGINE_API BodyId AddSphere(const Transform3D& transform, const SphereColliderDesc& desc);
+    GCK_ENGINE_API BodyId AddConvexHull(const Transform3D& transform, const ConvexHullColliderDesc& desc);
     // Creates a static Jolt HeightFieldShape collider body covering an N x N sample grid.
     GCK_ENGINE_API BodyId AddHeightField(const HeightFieldColliderDesc& desc);
     GCK_ENGINE_API void RemoveBody(BodyId id);
@@ -343,6 +360,8 @@ public:
 
     GCK_ENGINE_API void SetBodyTransform(BodyId id, Vec3 position, Quat rotation,
         Vec3 linearVelocity = {}, Vec3 angularVelocity = {});
+    GCK_ENGINE_API bool TryGetBodyVelocity(BodyId id, Vec3& outLinearVelocity, Vec3& outAngularVelocity) const noexcept;
+    GCK_ENGINE_API void ActivateBodiesInBounds(Vec3 boundsMin, Vec3 boundsMax);
     GCK_ENGINE_API void AddImpulse(BodyId id, Vec3 impulse);
     GCK_ENGINE_API void AddImpulseAtPoint(BodyId id, Vec3 impulse, Vec3 worldPoint);
 

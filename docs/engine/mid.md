@@ -587,7 +587,7 @@
 **Ключевые типы / макросы:**
 - `MotionType` (`Static`, `Kinematic`, `Dynamic`), `ColliderLayer` (`Default`, `Sensor`, `CharacterOnly`, `Ragdoll`), `BodyId` (`Invalid = 0xFFFFFFFFu`, `IsValid()`).
 - `RigidBody` — расширение `Object3D` (`bodyId`, `motionType`, `colliderOffset`, `syncTransform`).
-- Описания коллайдеров и запросов: `BoxColliderDesc` (с полем `ColliderLayer layer`), `SphereColliderDesc` (с полем `ColliderLayer layer`), `HeightFieldColliderDesc`, `RaycastHit`.
+- Описания коллайдеров и запросов: `BoxColliderDesc` (с полем `ColliderLayer layer`), `SphereColliderDesc` (с полем `ColliderLayer layer`), `ConvexHullColliderDesc` (выпуклая оболочка по набору точек `points`, опциональный `maxConvexRadius`), `HeightFieldColliderDesc`, `RaycastHit`.
 - Персонаж: `CharacterGroundState` (`OnGround`, `OnSteepGround`, `InAir`), `CharacterPhysicsDesc`, `CharacterPhysicsState`, `PhysicsCharacter`.
 - Транспорт: `VehicleDesc` (чистая физическая модель шасси/подвески/шин без аркадных помощников), `VehicleWheelContact`, `VehicleCollisionImpact`, `VehicleTelemetry`, `PhysicsVehicle`.
 - Рэгдолл: `RagdollJointType` (`SwingTwist`, `Hinge`), `RagdollPartDesc` (поддерживает асимметричные конусы `parentTwistAxis`/`parentPlaneAxis` и шарнирные пределы `hingeMinRadians`/`hingeMaxRadians`), `RagdollDesc`, `PhysicsRagdoll`.
@@ -630,11 +630,13 @@
 
 - `GCK_ENGINE_API static std::unique_ptr<Physics> Create(const PhysicsSettings& settings = {})` — инициализирует Jolt `PhysicsSystem`, временный аллокатор и общий `JobSystem` (если передан).
 - `GCK_ENGINE_API ~Physics()` — деструктор.
-- `GCK_ENGINE_API BodyId AddBox(Object3D& object, const BoxColliderDesc& desc)` / `GCK_ENGINE_API BodyId AddSphere(Object3D& object, const SphereColliderDesc& desc)` — создают `BoxShape` / `SphereShape`, прикрепляя `RigidBody` к `object`.
-- `GCK_ENGINE_API BodyId AddBox(const Transform3D& transform, const BoxColliderDesc& desc)` / `GCK_ENGINE_API BodyId AddSphere(const Transform3D& transform, const SphereColliderDesc& desc)` — ECS-совместимые перегрузки без `Object3D`.
+- `GCK_ENGINE_API BodyId AddBox(Object3D& object, const BoxColliderDesc& desc)` / `GCK_ENGINE_API BodyId AddSphere(Object3D& object, const SphereColliderDesc& desc)` / `GCK_ENGINE_API BodyId AddConvexHull(Object3D& object, const ConvexHullColliderDesc& desc)` — создают `BoxShape` / `SphereShape` / `ConvexHullShape` (с фолбэком на `BoxShape` для слишком тонких фрагментов), прикрепляя `RigidBody` к `object`.
+- `GCK_ENGINE_API BodyId AddBox(const Transform3D& transform, const BoxColliderDesc& desc)` / `GCK_ENGINE_API BodyId AddSphere(const Transform3D& transform, const SphereColliderDesc& desc)` / `GCK_ENGINE_API BodyId AddConvexHull(const Transform3D& transform, const ConvexHullColliderDesc& desc)` — ECS-совместимые перегрузки без `Object3D`.
 - `GCK_ENGINE_API BodyId AddHeightField(const HeightFieldColliderDesc& desc)` — создаёт статический коллайдер `HeightFieldShape` для сетки `N × N`.
 - `GCK_ENGINE_API void RemoveBody(BodyId id)` и `GCK_ENGINE_API void RemoveBody(Object3D& object)` — удаляет и уничтожает тело (вторая перегрузка также снимает `RigidBody` с `object`).
 - `GCK_ENGINE_API void SetBodyTransform(BodyId id, Vec3 position, Quat rotation, Vec3 linearVelocity = {}, Vec3 angularVelocity = {})` — устанавливает позицию, ориентацию, скорости и синхронизирует снимок интерполяции.
+- `GCK_ENGINE_API bool TryGetBodyVelocity(BodyId id, Vec3& outLinearVelocity, Vec3& outAngularVelocity) const noexcept` — читает текущую линейную и угловую скорость тела под read-lock.
+- `GCK_ENGINE_API void ActivateBodiesInBounds(Vec3 boundsMin, Vec3 boundsMax)` — пробуждает спящие тела (слои `NonMoving`/`Moving`) внутри заданного AABB.
 - `GCK_ENGINE_API void AddImpulse(BodyId id, Vec3 impulse)` / `GCK_ENGINE_API void AddImpulseAtPoint(BodyId id, Vec3 impulse, Vec3 worldPoint)` — прикладывает импульс к телу (в центр масс или в точку).
 - `GCK_ENGINE_API std::optional<RaycastHit> Raycast(Vec3 origin, Vec3 direction, float maxDistance, BodyId ignoreBody = {}, bool hitSensors = true) const noexcept` — выполняет луч-запрос в узкой фазе Jolt с опциональным исключением одного тела и фильтрацией сенсорных хитбоксов (`hitSensors`).
 - `GCK_ENGINE_API std::unique_ptr<PhysicsCharacter> CreateCharacter(const CharacterPhysicsDesc& desc)` — создаёт виртуальный коллайдер персонажа.
@@ -646,7 +648,7 @@
 - `GCK_ENGINE_API bool TryGetInterpolatedTransform(BodyId id, Vec3& outPosition, Quat& outRotation) const noexcept` — читает интерполированную мировую позу тела по `BodyId` без `Object3D` (используется `PhysicsSyncSystem`).
 - `GCK_ENGINE_API void SyncToObjects(std::span<Object3D> objects) const noexcept` — записывает интерполированные позы твёрдых тел в `Object3D::transform`.
 - `GCK_ENGINE_API std::uint32_t BodyCount() const noexcept` / `GCK_ENGINE_API std::uint32_t ActiveBodyCount() const noexcept` — общее число тел и число активных тел.
-- `#ifndef NDEBUG`: `DebugColliderShape` (`Box`/`Sphere`/`Capsule`/`WireSegment`), `GCK_ENGINE_API void CollectDebugColliders(std::vector<DebugColliderShape>& outShapes, Vec3 cameraPos, float maxDistance = 120.0f) const` (распаковывает Jolt-формы, составные коллайдеры, heightfield вокруг камеры и капсулы `PhysicsCharacter`) и `GCK_ENGINE_API static const Physics* ActiveDebugInstance() noexcept`.
+- `#ifndef NDEBUG`: `DebugColliderShape` (`Box`/`Sphere`/`Capsule`/`WireSegment`), `GCK_ENGINE_API void CollectDebugColliders(std::vector<DebugColliderShape>& outShapes, Vec3 cameraPos, float maxDistance = 120.0f) const` (распаковывает Jolt-формы включая рёбра `ConvexHullShape`, составные коллайдеры, heightfield вокруг камеры и капсулы `PhysicsCharacter`) и `GCK_ENGINE_API static const Physics* ActiveDebugInstance() noexcept`.
 
 ---
 
@@ -659,7 +661,7 @@
 
 ## `src/engine/mid/Physics.cpp`
 
-**Назначение:** Реализация ядра `Physics` поверх Jolt Physics v5.7.0 (`JoltRuntimeLease`, `TempAllocatorImplWithMallocFallback`, твёрдые тела с проверкой `BodyId` и повёрнутым `colliderOffset`, проверка `EPhysicsUpdateError`, контакты шасси/сфер с O(K)-сбросом только затронутых `sphereGroundedFlags` через `MarkSphereGrounded`/`ClearSphereGroundedFlags`, raycast и интерполяция активных тел без обновления спящих). При `GCK_ENABLE_MCP` `Physics::Step` инструментирован легковесным `detail_mcp::ScopedPhysicsCpuTimer` для учёта времени физики в `profile_frames`.  
+**Назначение:** Реализация ядра `Physics` поверх Jolt Physics v5.7.0 (`JoltRuntimeLease`, `TempAllocatorImplWithMallocFallback`, твёрдые тела `Box`/`Sphere`/`ConvexHull`/`HeightField` с проверкой `BodyId` и повёрнутым `colliderOffset`, проверка `EPhysicsUpdateError`, контакты шасси/сфер с O(K)-сбросом только затронутых `sphereGroundedFlags` через `MarkSphereGrounded`/`ClearSphereGroundedFlags`, raycast, чтение скоростей/пробуждение тел в AABB и интерполяция активных тел без обновления спящих). При `GCK_ENABLE_MCP` `Physics::Step` инструментирован легковесным `detail_mcp::ScopedPhysicsCpuTimer` для учёта времени физики в `profile_frames`.  
 **Пространство имён:** `gck`
 
 ---
