@@ -47,6 +47,7 @@ struct CharacterControllerConfig {
     float stickToFloorDistance = 0.45f;
     float mass = 75.0f;
     float maxPushStrength = 260.0f;
+    bool allowClimbDynamicBodies = true;
 
     // Look controls
     float mouseSensitivity = 0.0022f;
@@ -107,6 +108,7 @@ public:
     bool ConsumeDashTriggered() noexcept { return std::exchange(dashTriggered_, false); }
     void SetMoveSpeedScale(float scale) noexcept { moveSpeedScale_ = std::clamp(scale, 0.2f, 2.5f); }
     float MoveSpeedScale() const noexcept { return moveSpeedScale_; }
+    Vec3 MoveInput() const noexcept { return moveInput_; }
 
 private:
     CharacterControllerConfig config_{};

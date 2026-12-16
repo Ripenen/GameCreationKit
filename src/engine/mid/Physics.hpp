@@ -121,6 +121,7 @@ struct CharacterPhysicsDesc {
     float stickToFloorDistance = 0.45f;
     float mass = 75.0f;
     float maxPushStrength = 160.0f;
+    bool allowClimbDynamicBodies = true;
 };
 
 struct CharacterPhysicsState {

@@ -36,6 +36,7 @@ CharacterController::CharacterController(Physics& physics, Vec3 spawnFeetPositio
         .stickToFloorDistance = config_.stickToFloorDistance,
         .mass = config_.mass,
         .maxPushStrength = config_.maxPushStrength,
+        .allowClimbDynamicBodies = config_.allowClimbDynamicBodies,
     };
     character_ = physics.CreateCharacter(physDesc);
     lastState_ = character_->State();

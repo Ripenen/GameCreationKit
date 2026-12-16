@@ -28,6 +28,9 @@ JPH::RefConst<JPH::Shape> BuildFeetOriginCapsule(float totalHeight, float radius
 
 class CharacterContactListenerImpl final : public JPH::CharacterContactListener {
 public:
+    const JPH::PhysicsSystem* physicsSystem = nullptr;
+    bool allowClimbDynamic = true;
+
     void OnAdjustBodyVelocity(const JPH::CharacterVirtual*, const JPH::Body& inBody2,
         JPH::Vec3&, JPH::Vec3& ioAngularVelocity) override {
         // Ignore angular surface velocity of rolling spheres and tipping dynamic crates so the
@@ -39,30 +42,47 @@ public:
 
     void OnContactAdded(const JPH::CharacterVirtual* inCharacter, const JPH::CharacterContact& inContact,
         JPH::CharacterContactSettings& ioSettings) override {
-        ConfigureContact(inCharacter, inContact, ioSettings);
+        ConfigureContact(inCharacter, inContact, ioSettings, allowClimbDynamic);
     }
 
     void OnContactPersisted(const JPH::CharacterVirtual* inCharacter, const JPH::CharacterContact& inContact,
         JPH::CharacterContactSettings& ioSettings) override {
-        ConfigureContact(inCharacter, inContact, ioSettings);
+        ConfigureContact(inCharacter, inContact, ioSettings, allowClimbDynamic);
+    }
+
+    void OnContactSolve(const JPH::CharacterVirtual*, const JPH::BodyID& inBodyID2, const JPH::SubShapeID&,
+        JPH::RVec3Arg, JPH::Vec3Arg inContactNormal, JPH::Vec3Arg, const JPH::PhysicsMaterial*,
+        JPH::Vec3Arg inCharacterVelocity, JPH::Vec3& ioNewCharacterVelocity) override {
+        if (allowClimbDynamic || physicsSystem == nullptr) {
+            return;
+        }
+        if (physicsSystem->GetBodyInterfaceNoLock().GetMotionType(inBodyID2) != JPH::EMotionType::Dynamic) {
+            return;
+        }
+        if (inCharacterVelocity.GetY() <= 0.25f && inContactNormal.GetY() > 0.05f &&
+            ioNewCharacterVelocity.GetY() > 0.0f) {
+            ioNewCharacterVelocity.SetY(std::min(inCharacterVelocity.GetY(), 0.0f));
+        }
     }
 
 private:
     static void ConfigureContact(const JPH::CharacterVirtual* character, const JPH::CharacterContact& contact,
-        JPH::CharacterContactSettings& ioSettings) noexcept {
+        JPH::CharacterContactSettings& ioSettings, bool allowClimbDynamic) noexcept {
         if (contact.mMotionTypeB != JPH::EMotionType::Dynamic) {
             return;
         }
         // Standing on top or beveled edge of a dynamic body must not inject horizontal/tipping
         // impulses from gravity velocity or motionless grazing contact.
-        if (contact.mContactNormal.GetY() > 0.35f) {
+        const float topNormalThreshold = allowClimbDynamic ? 0.35f : 0.88f;
+        if (contact.mContactNormal.GetY() > topNormalThreshold) {
             ioSettings.mCanReceiveImpulses = false;
             return;
         }
         const JPH::Vec3 vel = character->GetLinearVelocity();
         const float horizInto = -(vel.GetX() * contact.mContactNormal.GetX() +
             vel.GetZ() * contact.mContactNormal.GetZ());
-        if (horizInto <= 0.15f) {
+        const float minPushSpeed = allowClimbDynamic ? 0.15f : 0.12f;
+        if (horizInto <= minPushSpeed) {
             ioSettings.mCanReceiveImpulses = false;
         }
     }
@@ -103,6 +123,8 @@ struct PhysicsCharacter::Impl final {
             JPH::Quat::sIdentity(),
             0,
             &physics.physicsSystem);
+        contactListener.physicsSystem = &physics.physicsSystem;
+        contactListener.allowClimbDynamic = desc.allowClimbDynamicBodies;
         character->SetListener(&contactListener);
 
         updateSettings.mStickToFloorStepDown = JPH::Vec3(0.0f, -std::max(desc.stickToFloorDistance, 0.0f), 0.0f);
