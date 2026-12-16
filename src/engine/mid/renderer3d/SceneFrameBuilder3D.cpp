@@ -38,6 +38,7 @@ GpuObjectData PackObjectData(const ResourceStore3D& resources, const Object3D& o
     const float normalStrength = illum ? illum->normalStrength : 1.0f;
     const float emissive = illum ? illum->emissive : 0.0f;
     const float uvScale = illum ? illum->uvScale : 1.0f;
+    const float opacity = illum ? std::clamp(illum->opacity, 0.0f, 1.0f) : 1.0f;
     const float slopeNormalStrength = illum ? illum->slopeNormalStrength : 1.0f;
 
     const std::uint32_t albedoIdx =
@@ -66,7 +67,7 @@ GpuObjectData PackObjectData(const ResourceStore3D& resources, const Object3D& o
         .baseColorAndLit = {linearBase.x, linearBase.y, linearBase.z, litEnabled ? 1.0f : 0.0f},
         .pbrParams = {metallic, roughness, ao, normalStrength},
         .shadowParams = {receiveShadow ? 1.0f : 0.0f, bias, normalBias, strength},
-        .materialExtra = {emissive, uvScale, slopeNormalStrength, 0.0f},
+        .materialExtra = {emissive, uvScale, slopeNormalStrength, opacity},
         .textureIndices = {albedoIdx, normalIdx, ormIdx, 0u},
         .slopeBlendParams = {
             slopeBlendEnabled ? 1.0f : 0.0f,
@@ -78,6 +79,14 @@ GpuObjectData PackObjectData(const ResourceStore3D& resources, const Object3D& o
     };
 }
 
+bool IsTranslucent(const Object3D& obj, const Material* mat) noexcept {
+    const Illumination* illum = obj.GetExtension<Illumination>();
+    if (!illum && mat) {
+        illum = mat->GetExtension<Illumination>();
+    }
+    return illum && illum->opacity < 0.995f;
+}
+
 } // namespace
 
 SceneFrameBuilder3D::SceneFrameBuilder3D(GpuContext& gpu, std::uint32_t initialObjectCapacity)
@@ -86,7 +95,9 @@ SceneFrameBuilder3D::SceneFrameBuilder3D(GpuContext& gpu, std::uint32_t initialO
     lightCandidates_.reserve(MaxLocalLights);
     touchedStatics_.reserve(reserveCap);
     cameraRefs_.reserve(reserveCap);
+    translucentRefs_.reserve(32);
     cameraBatches_.reserve(16);
+    translucentBatches_.reserve(16);
     for (std::uint32_t c = 0; c < ShadowMapCount; ++c) {
         cascadeRefs_[c].reserve(reserveCap);
         cascadeBatches_[c].reserve(16);
@@ -108,7 +119,9 @@ void SceneFrameBuilder3D::ClearFrameScratch() noexcept {
     mcpEditedStatics_.clear();
 #endif
     cameraRefs_.clear();
+    translucentRefs_.clear();
     cameraBatches_.clear();
+    translucentBatches_.clear();
     viewmodelRefs_.clear();
     viewmodelBatches_.clear();
     for (std::uint32_t c = 0; c < ShadowMapCount; ++c) {
@@ -299,6 +312,37 @@ void SceneFrameBuilder3D::BuildBatchGroup(std::vector<InstanceRef>& refs, std::v
     }
 }
 
+void SceneFrameBuilder3D::BuildTranslucentBatches(std::vector<InstanceRef>& refs,
+    std::vector<InstanceBatch>& outBatches, std::uint32_t* mappedIndices, std::uint32_t& writeCursor) const {
+    if (refs.empty()) {
+        return;
+    }
+    std::sort(refs.begin(), refs.end(), [](const InstanceRef& a, const InstanceRef& b) noexcept {
+        return a.distSq > b.distSq;
+    });
+    std::size_t i = 0;
+    while (i < refs.size()) {
+        const InstanceRef& key = refs[i];
+        const std::uint32_t batchStart = writeCursor;
+        float minDistSq = key.distSq;
+        while (i < refs.size() && refs[i].isSkinned == key.isSkinned && refs[i].baseVertex == key.baseVertex &&
+            refs[i].baseIndex == key.baseIndex && refs[i].indexCount == key.indexCount) {
+            minDistSq = std::min(minDistSq, refs[i].distSq);
+            mappedIndices[writeCursor++] = refs[i].objectIndex;
+            ++i;
+        }
+        outBatches.push_back({
+            key.baseVertex,
+            key.baseIndex,
+            key.indexCount,
+            batchStart,
+            writeCursor - batchStart,
+            minDistSq,
+            key.isSkinned,
+        });
+    }
+}
+
 PreparedSceneFrame SceneFrameBuilder3D::BuildFrame(const SceneFrameBuildInput& in) {
     ClearFrameScratch();
 
@@ -414,7 +458,7 @@ PreparedSceneFrame SceneFrameBuilder3D::BuildFrame(const SceneFrameBuildInput& i
     auto emitWorldObject = [&](const Object3D& obj, const GpuMesh& mesh, const Transform3D& transform,
         const Mat4& world, const Mat4& normalMat, Vec3 worldCenter, float worldRadius, const SkinnedPose* skin,
         bool visible, std::uint8_t cascadeMask, std::uint32_t localShadowMask, const Material* mat,
-        const Shadow* shadow, bool mcpHighlight) {
+        const Shadow* shadow, bool translucent, bool mcpHighlight) {
         const bool useSkinning = skin != nullptr;
         const std::uint32_t drawBaseVertex = queueSkinningIfNeeded(mesh, skin);
         const std::uint32_t objIdx = activeObjectCount++;
@@ -446,8 +490,13 @@ PreparedSceneFrame SceneFrameBuilder3D::BuildFrame(const SceneFrameBuildInput& i
         if (visible) {
             ++visibleCount;
             const MeshLodRange& camLod = mesh.lods[lodIdx];
-            cameraRefs_.push_back(
-                {drawBaseVertex, camLod.baseIndex, camLod.indexCount, objIdx, centerDistSq, useSkinning});
+            const InstanceRef ref{
+                drawBaseVertex, camLod.baseIndex, camLod.indexCount, objIdx, centerDistSq, useSkinning};
+            if (translucent) {
+                translucentRefs_.push_back(ref);
+            } else {
+                cameraRefs_.push_back(ref);
+            }
             renderedTriangles += camLod.indexCount / 3u;
 
             debugOverlay.PackObjectMeta(mappedObjects[objIdx], obj, objIdx, lodIdx, mesh.lodCount);
@@ -509,11 +558,12 @@ PreparedSceneFrame SceneFrameBuilder3D::BuildFrame(const SceneFrameBuildInput& i
         const bool visible = SphereIntersectsFrustum(cameraFrustum, worldCenter, worldRadius);
 
         const Material* mat = obj.material.get();
+        const bool translucent = IsTranslucent(obj, mat);
         const Shadow* shadow = obj.GetExtension<Shadow>();
         if (!shadow && mat) {
             shadow = mat->GetExtension<Shadow>();
         }
-        const bool castShadow = in.shadowsEnabled && shadow && shadow->cast;
+        const bool castShadow = !translucent && in.shadowsEnabled && shadow && shadow->cast;
 
         std::uint8_t cascadeMask = 0;
         std::uint32_t localShadowMask = 0;
@@ -540,7 +590,7 @@ PreparedSceneFrame SceneFrameBuilder3D::BuildFrame(const SceneFrameBuildInput& i
         }
 
         emitWorldObject(obj, *mesh, transform, world, normalMat, worldCenter, worldRadius, skin,
-            visible, cascadeMask, localShadowMask, mat, shadow, mcpHighlight);
+            visible, cascadeMask, localShadowMask, mat, shadow, translucent, mcpHighlight);
     };
 
     if (staticObjectCount > 0u) {
@@ -566,13 +616,16 @@ PreparedSceneFrame SceneFrameBuilder3D::BuildFrame(const SceneFrameBuildInput& i
                 skin = nullptr;
             }
             const Material* mat = obj.material.get();
+            const bool translucent = IsTranslucent(obj, mat);
             const Shadow* shadow = obj.GetExtension<Shadow>();
             if (!shadow && mat) {
                 shadow = mat->GetExtension<Shadow>();
             }
+            const std::uint8_t cascadeMask = translucent ? 0u : entry.cascadeMask;
+            const std::uint32_t localShadowMask = translucent ? 0u : entry.localShadowMask;
             emitWorldObject(obj, *mesh, obj.transform, item.world, item.normalMatrix, item.worldCenter,
-                item.worldRadius, skin, entry.visible, entry.cascadeMask, entry.localShadowMask, mat, shadow,
-                mcpHighlight);
+                item.worldRadius, skin, entry.visible, cascadeMask, localShadowMask, mat, shadow,
+                translucent, mcpHighlight);
         }
 #ifdef GCK_ENABLE_MCP
         for (const std::uint32_t itemIdx : mcpEditedStatics_) {
@@ -641,7 +694,7 @@ PreparedSceneFrame SceneFrameBuilder3D::BuildFrame(const SceneFrameBuildInput& i
     }
 
     // 2. Group per-pass refs by vertex source/mesh and write compact 4-byte instance indirection indices.
-    std::size_t totalInstanceEntries = cameraRefs_.size() + viewmodelRefs_.size();
+    std::size_t totalInstanceEntries = cameraRefs_.size() + translucentRefs_.size() + viewmodelRefs_.size();
     for (std::uint32_t c = 0; c < ShadowMapCount; ++c) {
         totalInstanceEntries += cascadeRefs_[c].size();
     }
@@ -658,6 +711,7 @@ PreparedSceneFrame SceneFrameBuilder3D::BuildFrame(const SceneFrameBuildInput& i
     std::uint32_t writeCursor = 0;
 
     BuildBatchGroup(cameraRefs_, cameraBatches_, mappedIndices, writeCursor, true);
+    BuildTranslucentBatches(translucentRefs_, translucentBatches_, mappedIndices, writeCursor);
     BuildBatchGroup(viewmodelRefs_, viewmodelBatches_, mappedIndices, writeCursor, true);
     std::uint32_t totalShadowDraws = 0;
     for (std::uint32_t c = 0; c < ShadowMapCount; ++c) {
@@ -747,7 +801,8 @@ PreparedSceneFrame SceneFrameBuilder3D::BuildFrame(const SceneFrameBuildInput& i
     out.stats = {
         .totalObjects = static_cast<std::uint32_t>(staticObjectCount + in.objects.size() + in.viewmodelObjects.size()),
         .visibleObjects = visibleCount,
-        .instancedDrawCalls = static_cast<std::uint32_t>(cameraBatches_.size() + viewmodelBatches_.size()),
+        .instancedDrawCalls = static_cast<std::uint32_t>(
+            cameraBatches_.size() + translucentBatches_.size() + viewmodelBatches_.size()),
         .shadowDrawCalls = totalShadowDraws,
         .renderedTriangles = renderedTriangles,
         .shadowTriangles = shadowTriangles,
@@ -757,6 +812,7 @@ PreparedSceneFrame SceneFrameBuilder3D::BuildFrame(const SceneFrameBuildInput& i
         .skinnedVertices = skinPtr ? skinPtr->DispatchedVertexCount() : 0u,
     };
     out.cameraBatches = cameraBatches_;
+    out.translucentBatches = translucentBatches_;
     out.viewmodelBatches = viewmodelBatches_;
     for (std::uint32_t c = 0; c < ShadowMapCount; ++c) {
         out.cascadeBatches[c] = cascadeBatches_[c];
@@ -875,6 +931,14 @@ GpuSceneConstants SceneFrameBuilder3D::BuildWorldSceneConstants(const SceneFrame
         0.0f,
     };
     return sceneData;
+}
+
+bool IsTranslucent(const Object3D& obj, const Material* mat) noexcept {
+    const Illumination* illum = obj.GetExtension<Illumination>();
+    if (!illum && mat) {
+        illum = mat->GetExtension<Illumination>();
+    }
+    return illum && illum->opacity < 0.995f;
 }
 
 } // namespace gck::detail3d

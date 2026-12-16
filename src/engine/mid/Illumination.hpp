@@ -18,6 +18,7 @@ struct Illumination {
     float normalStrength = 1.0f;   // Tangent-space normal map strength.
     float emissive = 0.0f;         // Linear HDR emissive radiance multiplier.
     float uvScale = 1.0f;          // UV tiling factor.
+    float opacity = 1.0f;          // [0..1] < 0.995 routes object to back-to-front alpha-blended translucent pass.
 
     // Optional PBR texture handles (invalid handle = use neutral default texture):
     TextureHandle albedoMap{};            // sRGB RGBA8 albedo texture.

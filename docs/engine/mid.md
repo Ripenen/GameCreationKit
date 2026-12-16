@@ -239,9 +239,9 @@
 - `GCK_ENGINE_API void SyncCamera(Camera3D& camera, float interpolationAlpha, float deltaTime)` — сглаживает высоту глаз и переносит интерполированную позицию/углы в `Camera3D`.
 - `GCK_ENGINE_API void Teleport(Vec3 feetPosition, float yawRadians, float pitchRadians, Camera3D& camera)` — мгновенно перемещает персонажа, сбрасывает таймеры ввода (восстанавливая заряды рывка) и синхронизирует камеру.
 - `Vec3 FeetPosition() const noexcept`, `Vec3 EyePosition() const noexcept`, `Vec3 Velocity() const noexcept`, `GCK_ENGINE_API float HorizontalSpeed() const noexcept` — запросы позиции и скорости.
-- `float YawRadians() const noexcept`, `float PitchRadians() const noexcept`, `CharacterGroundState GroundState() const noexcept`, `bool IsGrounded() const noexcept`, `bool IsOnSteepSlope() const noexcept`, `bool IsCrouched() const noexcept`, `bool IsSprinting() const noexcept` — запросы состояния персонажа.
+- `float YawRadians() const noexcept`, `float PitchRadians() const noexcept`, `CharacterGroundState GroundState() const noexcept`, `bool IsGrounded() const noexcept`, `bool IsOnSteepSlope() const noexcept`, `bool IsCrouched() const noexcept`, `bool IsSprinting() const noexcept`, `bool IsSliding() const noexcept`, `float SlideProgress() const noexcept`, `bool IsWallRunning() const noexcept`, `float WallRunSide() const noexcept`, `Vec3 WallNormal() const noexcept`, `bool ConsumeWallJumpTriggered() noexcept`, `bool ConsumeSlideTriggered() noexcept` — запросы состояния и паркур-событий персонажа.
 - `bool IsDashing() const noexcept`, `float DashProgress() const noexcept`, `float DashLateralSign() const noexcept`, `Vec3 DashDirection() const noexcept`, `int DashCharges() const noexcept`, `int DashMaxCharges() const noexcept`, `float DashRechargeFraction() const noexcept`, `bool ConsumeDashTriggered() noexcept` — состояние и счётчик зарядов рывка персонажа.
-- `void SetMoveSpeedScale(float scale) noexcept`, `float MoveSpeedScale() const noexcept`, `Vec3 MoveInput() const noexcept` — множитель скорости передвижения (`[0.2, 2.5]`) и текущий мировой вектор намерения движения (`WASD`); флаг `CharacterControllerConfig::allowClimbDynamicBodies` управляет возможностью забираться на динамические тела.
+- `void SetMoveSpeedScale(float scale) noexcept`, `float MoveSpeedScale() const noexcept`, `Vec3 MoveInput() const noexcept` — множитель скорости передвижения (`[0.2, 2.5]`) и текущий мировой вектор намерения движения (`WASD`); флаги `CharacterControllerConfig::allowClimbDynamicBodies`, `dynamicStandableMinMass` и `enableParkour` управляют взаимодействием с динамическими телами, подкатом, бегом и отскоком от стен.
 
 ---
 
@@ -338,7 +338,7 @@
 **Назначение:** Структуры настройки PBR-освещения материалов, глобального и локального света, атмосферы/неба/тумана, SSAO и пост-обработки.  
 **Пространство имён:** `gck`  
 **Ключевые типы / макросы:**
-- `Illumination` — расширение `Material`: параметры Metallic-Roughness PBR (`metallic`, `roughness`, `ao`, `normalStrength`, `emissive`, `uvScale`), карты (`albedoMap`, `normalMap`, `metallicRoughnessMap`) и двухслойный slope-blend (`slopeBlendEnabled`, `slopeStartCos`, `slopeEndCos`, `slopeAlbedoMap`, `slopeNormalMap`).
+- `Illumination` — расширение `Material`: параметры Metallic-Roughness PBR (`metallic`, `roughness`, `ao`, `normalStrength`, `emissive`, `uvScale`, `opacity` для полупрозрачного прохода), карты (`albedoMap`, `normalMap`, `metallicRoughnessMap`) и двухслойный slope-blend (`slopeBlendEnabled`, `slopeStartCos`, `slopeEndCos`, `slopeAlbedoMap`, `slopeNormalMap`).
 - `GlobalLight` — направленный свет солнца, интенсивность IBL, дальность CSM (`shadowMaxDistance`) и `cascadeSplitLambda`.
 - `LightType` (`enum class LightType : std::uint8_t`) — `Point = 0`, `Spot = 1`.
 - `LocalLight` — точечный или прожекторный локальный источник света для Forward+ PBR прохода (с опциональными динамическими тенями `castShadows`, `shadowBias` и смещением приоритета `float priority = 0.0f` для отбора при превышении лимита источников/слоёв теней).
@@ -588,7 +588,7 @@
 - `MotionType` (`Static`, `Kinematic`, `Dynamic`), `ColliderLayer` (`Default`, `Sensor`, `CharacterOnly`, `Ragdoll`), `BodyId` (`Invalid = 0xFFFFFFFFu`, `IsValid()`).
 - `RigidBody` — расширение `Object3D` (`bodyId`, `motionType`, `colliderOffset`, `syncTransform`).
 - Описания коллайдеров и запросов: `BoxColliderDesc` (с полем `ColliderLayer layer`), `SphereColliderDesc` (с полем `ColliderLayer layer`), `ConvexHullColliderDesc` (выпуклая оболочка по набору точек `points`, опциональный `maxConvexRadius`), `HeightFieldColliderDesc`, `RaycastHit`.
-- Персонаж: `CharacterGroundState` (`OnGround`, `OnSteepGround`, `InAir`), `CharacterPhysicsDesc` (с флагом `allowClimbDynamicBodies`), `CharacterPhysicsState`, `PhysicsCharacter`.
+- Персонаж: `CharacterGroundState` (`OnGround`, `OnSteepGround`, `InAir`), `CharacterPhysicsDesc` (с флагом `allowClimbDynamicBodies` и `dynamicStandableMinMass`), `CharacterPhysicsState`, `PhysicsCharacter`.
 - Транспорт: `VehicleDesc` (чистая физическая модель шасси/подвески/шин без аркадных помощников), `VehicleWheelContact`, `VehicleCollisionImpact`, `VehicleTelemetry`, `PhysicsVehicle`.
 - Рэгдолл: `RagdollJointType` (`SwingTwist`, `Hinge`), `RagdollPartDesc` (поддерживает асимметричные конусы `parentTwistAxis`/`parentPlaneAxis` и шарнирные пределы `hingeMinRadians`/`hingeMaxRadians`), `RagdollDesc`, `PhysicsRagdoll`.
 - Настройки и мир: `PhysicsSettings`, `Physics`.
@@ -668,7 +668,7 @@
 
 ## `src/engine/mid/PhysicsCharacter.cpp`
 
-**Назначение:** Реализация виртуального контроллера персонажа `PhysicsCharacter` поверх `JPH::CharacterVirtual` (`CharacterContactListenerImpl`, `OnContactSolve` с запретом восхождения на динамические тела при `!allowClimbDynamicBodies`, обновление с учётом `CharacterPhysicsDesc::mass`, присед, телепорт и интерполяция позиции).  
+**Назначение:** Реализация виртуального контроллера персонажа `PhysicsCharacter` поверх `JPH::CharacterVirtual` (`CharacterContactListenerImpl`, `OnContactSolve` с запретом восхождения на динамические тела при `!allowClimbDynamicBodies` и поддержкой ходьбы сверху по тяжёлым динамическим объектам с массой `>= dynamicStandableMinMass`, обновление с учётом `CharacterPhysicsDesc::mass`, присед, телепорт и интерполяция позиции).  
 **Пространство имён:** `gck`
 
 ---

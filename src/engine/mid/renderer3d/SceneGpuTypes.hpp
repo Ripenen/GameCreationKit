@@ -78,7 +78,7 @@ struct alignas(16) GpuObjectData {
     Vec4 baseColorAndLit;                 // rgb=sRGB base*tint, a=litEnabled
     Vec4 pbrParams;                       // x=metallic, y=roughness, z=ao, w=normalStrength
     Vec4 shadowParams;                    // x=receive, y=bias, z=normalBias, w=strength
-    Vec4 materialExtra;                   // x=emissive, y=uvScale, z=slopeNormalStrength, w=reserved
+    Vec4 materialExtra;                   // x=emissive, y=uvScale, z=slopeNormalStrength, w=opacity
     std::uint32_t textureIndices[4];      // x=albedo, y=normal, z=orm, w=debugLodPacked (lodIdx | (lodCount << 8))
     Vec4 slopeBlendParams;                // x=enabled (0/1), y=slopeUvScale, z=slopeStartCos, w=slopeEndCos
     std::uint32_t slopeTextureIndices[4]; // x=slopeAlbedo, y=slopeNormal, z=debugObjectId, w=reserved

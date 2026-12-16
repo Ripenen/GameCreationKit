@@ -189,6 +189,7 @@ void ScenePipelines3D::RecreateMsaaPipelines(std::uint8_t msaaSamples) {
     const auto& core = gpu_.Core();
     if (depthPrepassPipeline_) gpu_.DeferRelease(std::move(depthPrepassPipeline_));
     if (mainPipeline_) gpu_.DeferRelease(std::move(mainPipeline_));
+    if (translucentPipeline_) gpu_.DeferRelease(std::move(translucentPipeline_));
     if (skyboxPipeline_) gpu_.DeferRelease(std::move(skyboxPipeline_));
 #ifndef NDEBUG
     if (wireframePipeline_) gpu_.DeferRelease(std::move(wireframePipeline_));
@@ -254,6 +255,43 @@ void ScenePipelines3D::RecreateMsaaPipelines(std::uint8_t msaaSamples) {
         };
         CheckNri(core.CreateGraphicsPipeline(gpu_.Device(), desc, mainPipeline_.Out(core)),
             "Create 3D HDR PBR pipeline");
+    }
+
+    {
+        const nri::ShaderDesc shaders[] = {
+            {nri::StageBits::VERTEX_SHADER, Scene3DVS, sizeof(Scene3DVS)},
+            {nri::StageBits::FRAGMENT_SHADER, Scene3DPS, sizeof(Scene3DPS)},
+        };
+        const nri::ColorAttachmentDesc translucentHdr{
+            .format = HdrFormat,
+            .colorBlend = {.srcFactor = nri::BlendFactor::SRC_ALPHA,
+                .dstFactor = nri::BlendFactor::ONE_MINUS_SRC_ALPHA, .op = nri::BlendOp::ADD},
+            .alphaBlend = {.srcFactor = nri::BlendFactor::ONE,
+                .dstFactor = nri::BlendFactor::ONE_MINUS_SRC_ALPHA, .op = nri::BlendOp::ADD},
+            .colorWriteMask = nri::ColorWriteBits::RGBA,
+            .blendEnabled = true,
+        };
+        const nri::GraphicsPipelineDesc desc{
+            .pipelineLayout = mainLayout_.Get(),
+            .vertexInput = &Vertex3DInput,
+            .inputAssembly = {.topology = nri::Topology::TRIANGLE_LIST},
+            .rasterization = {
+                .fillMode = nri::FillMode::SOLID,
+                .cullMode = nri::CullMode::BACK,
+                .frontCounterClockwise = true,
+            },
+            .multisample = multisample,
+            .outputMerger = {
+                .colors = &translucentHdr,
+                .colorNum = 1,
+                .depth = {.compareOp = nri::CompareOp::LESS_EQUAL, .write = false},
+                .depthStencilFormat = GpuContext::DepthFormat,
+            },
+            .shaders = shaders,
+            .shaderNum = 2,
+        };
+        CheckNri(core.CreateGraphicsPipeline(gpu_.Device(), desc, translucentPipeline_.Out(core)),
+            "Create 3D translucent HDR PBR pipeline");
     }
 
     {

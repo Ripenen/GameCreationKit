@@ -122,6 +122,7 @@ struct CharacterPhysicsDesc {
     float mass = 75.0f;
     float maxPushStrength = 160.0f;
     bool allowClimbDynamicBodies = true;
+    float dynamicStandableMinMass = 0.0f; // > 0 allows standing/walking on top of heavy dynamic bodies (>= minMass kg).
 };
 
 struct CharacterPhysicsState {

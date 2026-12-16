@@ -67,6 +67,7 @@ public:
         return mainPipeline_.Get();
 #endif
     }
+    [[nodiscard]] nri::Pipeline* TranslucentPipeline() const noexcept { return translucentPipeline_.Get(); }
     [[nodiscard]] nri::Pipeline* SkyboxPipeline() const noexcept { return skyboxPipeline_.Get(); }
     [[nodiscard]] nri::Pipeline* WireframePipeline() const noexcept {
 #ifndef NDEBUG
@@ -98,6 +99,7 @@ private:
     NriPipeline localShadowPipeline_;
     NriPipeline depthPrepassPipeline_;
     NriPipeline mainPipeline_;
+    NriPipeline translucentPipeline_;
     NriPipeline skyboxPipeline_;
 #ifndef NDEBUG
     NriPipeline wireframePipeline_;

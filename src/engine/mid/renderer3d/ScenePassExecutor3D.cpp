@@ -255,6 +255,12 @@ void ExecuteMainHdrPass(nri::CommandBuffer& commands, const ScenePassContext& ct
         core.CmdDraw(commands, {.vertexNum = 3, .instanceNum = 1});
     }
 
+    if (!frame.translucentBatches.empty() && !debugOverlay.UseOverdrawPipeline()) {
+        const ScopedGpuProfileScope transScope(*ctx.gpu, commands, "Translucent");
+        core.CmdSetPipeline(commands, *pipelines.TranslucentPipeline());
+        draw.Draw(commands, frame.translucentBatches, 0u);
+    }
+
     if (debugOverlay.Wireframe() && !frame.cameraBatches.empty() && pipelines.WireframePipeline()) {
         const ScopedGpuProfileScope dbgScope(*ctx.gpu, commands, "Debug Overlay");
         core.CmdSetPipeline(commands, *pipelines.WireframePipeline());

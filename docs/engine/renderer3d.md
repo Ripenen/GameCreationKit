@@ -70,9 +70,9 @@
 ### Класс `ScenePipelines3D`
 
 - `ScenePipelines3D(GpuContext& gpu, std::uint8_t initialMsaaSamples)` / `~ScenePipelines3D() = default` (пайплайны уничтожаются до layouts и пула).
-- `void RecreateMsaaPipelines(std::uint8_t msaaSamples)` — пересоздаёт MSAA PSO (`depthPrepass`, `main`, `skybox`, в Debug также `wireframe` и `overdraw`) с отложенным `DeferRelease` всех прежних пайплайнов.
+- `void RecreateMsaaPipelines(std::uint8_t msaaSamples)` — пересоздаёт MSAA PSO (`depthPrepass`, `main`, `translucent`, `skybox`, в Debug также `wireframe` и `overdraw`) с отложенным `DeferRelease` всех прежних пайплайнов.
 - `void MarkDescriptorsDirty() noexcept` / `void SyncFrameDescriptors(std::uint32_t frameSlot, const FrameDescriptorBindings& bindings)` — единое обновление 20 диапазонов world и viewmodel наборов за один вызов `UpdateDescriptorRanges`.
-- Геттеры пула, layouts, наборов дескрипторов и PSO (`MainGeometryPipeline(bool useOverdraw)` скрывает выбор `overdrawPipeline_` в Debug).
+- Геттеры пула, layouts, наборов дескрипторов и PSO (`MainGeometryPipeline(bool useOverdraw)` скрывает выбор `overdrawPipeline_` в Debug, `TranslucentPipeline()` возвращает альфа-смешанный HDR PBR PSO).
 
 ---
 
@@ -99,7 +99,7 @@
 
 ## `src/engine/mid/renderer3d/SceneFrameBuilder3D.cpp`
 
-**Назначение:** Реализация `SceneFrameBuilder3D`: `(anon) PackObjectData`, `ClearFrameScratch`, `CullAndUploadLocalLights` (скоринг и сортировка по важности при превышении лимита источников или слоёв теней), `BuildBatchGroup`, `BuildWorldSceneConstants` и `BuildFrame` (иерархические запросы к `StaticSceneBvh3D` с дедупликацией по кадровому штампу, общий хелпер эмиссии объектов и MCP-переопределения `McpSceneInspector::Find`).  
+**Назначение:** Реализация `SceneFrameBuilder3D`: `(anon) PackObjectData` (включая `opacity` в `materialExtra.w`), `IsTranslucent`, `ClearFrameScratch`, `CullAndUploadLocalLights` (скоринг и сортировка по важности при превышении лимита источников или слоёв теней), `BuildBatchGroup`, `BuildTranslucentBatches` (back-to-front сортировка полупрозрачных объектов), `BuildWorldSceneConstants` и `BuildFrame` (иерархические запросы к `StaticSceneBvh3D` с дедупликацией по кадровому штампу, общий хелпер эмиссии объектов и MCP-переопределения `McpSceneInspector::Find`).  
 **Пространство имён:** `gck::detail3d`
 
 ---
@@ -114,7 +114,7 @@
 
 ## `src/engine/mid/renderer3d/ScenePassExecutor3D.cpp`
 
-**Назначение:** Реализация `ExecuteSceneOffscreenPasses`: общий хелпер батчевой отрисовки `BatchDrawState::Draw`, `SetFullViewportAndScissor`, `DrawParticlesProfiled` и поэтапные функции `ExecuteSkinningPass`, `ExecuteShadowPasses` (CSM + Local Shadows), `ExecuteDepthPrepass`, `ExecuteTemporalShadowPass`, `ExecuteLightCullingPass` (Pass 3c: Tiled 2.5D Forward+ compute-отсечение локального света), `ExecuteMainHdrPass` (Geometry + Skybox + Wireframe + `IHdrRenderPass3D` + Particles + Debug), `ExecuteViewmodelPass` (Pass 4b/4c + `CapturePresentDepth`) и пост-обработка `ExecuteResolveAndBloom`, все инструментированные `ScopedGpuProfileScope`.  
+**Назначение:** Реализация `ExecuteSceneOffscreenPasses`: общий хелпер батчевой отрисовки `BatchDrawState::Draw`, `SetFullViewportAndScissor`, `DrawParticlesProfiled` и поэтапные функции `ExecuteSkinningPass`, `ExecuteShadowPasses` (CSM + Local Shadows), `ExecuteDepthPrepass`, `ExecuteTemporalShadowPass`, `ExecuteLightCullingPass` (Pass 3c: Tiled 2.5D Forward+ compute-отсечение локального света), `ExecuteMainHdrPass` (Geometry + Skybox + Translucent + Wireframe + `IHdrRenderPass3D` + Particles + Debug), `ExecuteViewmodelPass` (Pass 4b/4c + `CapturePresentDepth`) и пост-обработка `ExecuteResolveAndBloom`, все инструментированные `ScopedGpuProfileScope`.  
 **Пространство имён:** `gck::detail3d`
 
 ---

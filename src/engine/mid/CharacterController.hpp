@@ -48,6 +48,27 @@ struct CharacterControllerConfig {
     float mass = 75.0f;
     float maxPushStrength = 260.0f;
     bool allowClimbDynamicBodies = true;
+    float dynamicStandableMinMass = 0.0f;
+
+    // Opt-in parkour mechanics (slide, wall-run, wall-jump)
+    bool enableParkour = false;
+    float slideMinEntrySpeed = 7.5f;
+    float slideInitialSpeed = 15.2f;
+    float slideMinSpeed = 4.6f;
+    float slideDuration = 0.68f;
+    float slideFriction = 11.5f;
+    float slideSteerRate = 2.6f;
+    float slideEyeHeight = 0.68f;
+    float slideCooldown = 0.26f;
+    float wallDetectDistance = 0.72f;
+    float wallRunMinSpeed = 4.5f;
+    float wallRunSpeed = 12.2f;
+    float wallRunMaxDuration = 1.15f;
+    float wallRunGravity = 3.2f;
+    float wallJumpUpSpeed = 8.4f;
+    float wallJumpAwaySpeed = 8.6f;
+    float wallJumpForwardSpeed = 10.8f;
+    float wallReattachCooldown = 0.24f;
 
     // Look controls
     float mouseSensitivity = 0.0022f;
@@ -89,6 +110,17 @@ public:
     bool IsOnSteepSlope() const noexcept { return lastState_.groundState == CharacterGroundState::OnSteepGround; }
     bool IsCrouched() const noexcept { return lastState_.crouched; }
     bool IsSprinting() const noexcept { return sprinting_; }
+    bool IsSliding() const noexcept { return sliding_; }
+    float SlideProgress() const noexcept {
+        return (sliding_ && config_.slideDuration > 1e-4f)
+            ? (1.0f - std::clamp(slideTimer_ / config_.slideDuration, 0.0f, 1.0f))
+            : 0.0f;
+    }
+    bool IsWallRunning() const noexcept { return wallRunning_; }
+    float WallRunSide() const noexcept { return wallRunning_ ? wallRunSide_ : 0.0f; }
+    Vec3 WallNormal() const noexcept { return wallRunNormal_; }
+    bool ConsumeWallJumpTriggered() noexcept { return std::exchange(wallJumpTriggered_, false); }
+    bool ConsumeSlideTriggered() noexcept { return std::exchange(slideTriggered_, false); }
     bool IsDashing() const noexcept { return dashTimer_ > 0.0f; }
     float DashProgress() const noexcept {
         return (dashTimer_ > 0.0f && config_.dashDuration > 1e-4f)
@@ -112,6 +144,7 @@ public:
 
 private:
     CharacterControllerConfig config_{};
+    const Physics* physics_ = nullptr;
     std::unique_ptr<PhysicsCharacter> character_;
     CharacterPhysicsState lastState_{};
 
@@ -132,9 +165,31 @@ private:
     bool dashTriggered_ = false;
     bool wantSprint_ = false;
     bool wantCrouch_ = false;
+    bool holdControl_ = false;
+    bool prevHoldControl_ = false;
+    bool holdJump_ = false;
+    bool prevHoldJump_ = false;
     bool crouchToggled_ = false;
     bool sprinting_ = false;
     float moveSpeedScale_ = 1.0f;
+
+    // Parkour runtime state
+    bool sliding_ = false;
+    bool slideFromControl_ = false;
+    bool slideTriggered_ = false;
+    float slideTimer_ = 0.0f;
+    float slideCooldownTimer_ = 0.0f;
+    float slideBufferTimer_ = 0.0f;
+    float slideSpeed_ = 0.0f;
+    Vec3 slideDir_{0.0f, 0.0f, -1.0f};
+
+    bool wallRunning_ = false;
+    bool wallJumpTriggered_ = false;
+    float wallRunSide_ = 0.0f;
+    float wallRunTimer_ = 0.0f;
+    float wallReattachTimer_ = 0.0f;
+    Vec3 wallRunNormal_{0.0f, 0.0f, 0.0f};
+    Vec3 lastWallNormal_{0.0f, 0.0f, 0.0f};
 };
 
 } // namespace gck

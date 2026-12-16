@@ -144,10 +144,11 @@ float4 PixelMain(VertexOutput input) : SV_Target0 {
     float3 direct = EvaluatePbrDirect(s.N, s.V, s.L, s.albedo, s.metallic, s.roughness, s.F0, s.directRadiance) *
         s.shadowVisibility;
 
-    // 2. Additional Local Lights (Tiled 2.5D Forward+ bitmask for world, direct fallback for viewmodel).
+    // 2. Additional Local Lights (Tiled 2.5D Forward+ bitmask for opaque world, direct loop for viewmodel/translucent).
+    float opacity = saturate(obj.materialExtra.w);
     if (s.lightCount > 0u) {
         uint tileCountX = (uint)round(forwardPlusParams.x);
-        if (tileCountX > 0u) {
+        if (tileCountX > 0u && opacity >= 0.995) {
             uint tileCountY = max((uint)round(forwardPlusParams.y), 1u);
             uint2 pixelCoord = (uint2)max(input.position.xy, 0.0);
             uint tileX = min(pixelCoord.x >> 4u, tileCountX - 1u);
@@ -164,7 +165,8 @@ float4 PixelMain(VertexOutput input) : SV_Target0 {
                 }
             }
         } else {
-            for (uint li = 0u; li < s.lightCount; ++li) {
+            uint directLimit = (opacity < 0.995) ? min(s.lightCount, 16u) : s.lightCount;
+            for (uint li = 0u; li < directLimit; ++li) {
                 direct += EvaluateLocalLight(li, s, input.worldPos, obj.shadowParams.x);
             }
         }
@@ -185,7 +187,12 @@ float4 PixelMain(VertexOutput input) : SV_Target0 {
 
     float3 linearColor = ambientIbl + direct + s.albedo * s.emissive;
     linearColor = ApplyAtmosphericFog(linearColor, input.worldPos, s.V, s.dist);
-    return float4(linearColor, 1.0);
+    float outAlpha = 1.0;
+    if (opacity < 0.995) {
+        float fresnelEdge = pow(saturate(1.0 - NdotV), 3.0);
+        outAlpha = saturate(opacity + fresnelEdge * 0.48);
+    }
+    return float4(linearColor, outAlpha);
 }
 
 SkyboxVertexOutput SkyboxVertexMain(uint vertexId : SV_VertexID) {

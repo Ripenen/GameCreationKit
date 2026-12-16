@@ -39,7 +39,7 @@ struct ObjectData {
     float4 baseColorAndLit;    // rgb = linear base color * tint, a = illumination enabled (1.0 or 0.0)
     float4 pbrParams;          // x = metallic, y = roughness, z = ao, w = normalStrength
     float4 shadowParams;       // x = receiveShadow (1.0 or 0.0), y = depthBias, z = normalBias, w = strength
-    float4 materialExtra;      // x = emissive, y = uvScale, z = slopeNormalStrength, w = reserved
+    float4 materialExtra;      // x = emissive, y = uvScale, z = slopeNormalStrength, w = opacity
     uint4 textureIndices;      // x = albedoIdx, y = normalIdx, z = ormIdx, w = debugLodPacked (lodIdx | (lodCount << 8))
     float4 slopeBlendParams;   // x = enabled (0/1), y = slopeUvScale, z = slopeStartCos, w = slopeEndCos
     uint4 slopeTextureIndices; // x = slopeAlbedoIdx, y = slopeNormalIdx, z = debugObjectId, w = reserved
@@ -374,7 +374,7 @@ float4 EvaluateUnlit(VertexOutput input, ObjectData obj) {
     float3 texAlbedo = SampleMaterialTex(obj.textureIndices.x, baseUv).rgb;
     float emissive = max(obj.materialExtra.x, 0.0);
     float scale = emissive > 0.0 ? emissive : 1.0;
-    return float4(baseTint * texAlbedo * scale, 1.0);
+    return float4(baseTint * texAlbedo * scale, saturate(obj.materialExtra.w));
 }
 
 float ComputeSlopeMask(float3 geomNormal, ObjectData obj) {
@@ -503,7 +503,7 @@ SurfaceData EvaluateSurface(VertexOutput input, ObjectData obj) {
     s.directRadiance = lightColor.rgb * lightDir.w;
 
     float ssao = 1.0;
-    if (featureFlags.x > 0.5) {
+    if (featureFlags.x > 0.5 && obj.materialExtra.w >= 0.995) {
         float2 screenUv = input.position.xy * float2(skyHorizonColor.w, groundHorizonColor.w);
         ssao = ssaoMap.SampleLevel(iblSampler, screenUv, 0);
     }

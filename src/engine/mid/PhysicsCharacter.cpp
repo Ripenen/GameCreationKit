@@ -30,6 +30,7 @@ class CharacterContactListenerImpl final : public JPH::CharacterContactListener 
 public:
     const JPH::PhysicsSystem* physicsSystem = nullptr;
     bool allowClimbDynamic = true;
+    float standableMinMass = 0.0f;
 
     void OnAdjustBodyVelocity(const JPH::CharacterVirtual*, const JPH::Body& inBody2,
         JPH::Vec3&, JPH::Vec3& ioAngularVelocity) override {
@@ -59,6 +60,15 @@ public:
         if (physicsSystem->GetBodyInterfaceNoLock().GetMotionType(inBodyID2) != JPH::EMotionType::Dynamic) {
             return;
         }
+        if (inContactNormal.GetY() >= 0.76f && standableMinMass > 0.0f) {
+            const JPH::BodyLockRead lock(physicsSystem->GetBodyLockInterfaceNoLock(), inBodyID2);
+            if (lock.Succeeded() && lock.GetBody().GetMotionProperties() != nullptr) {
+                const float invMass = lock.GetBody().GetMotionProperties()->GetInverseMass();
+                if (invMass > 0.0f && invMass <= (1.0f / standableMinMass)) {
+                    return;
+                }
+            }
+        }
         if (inCharacterVelocity.GetY() <= 0.25f && inContactNormal.GetY() > 0.05f &&
             ioNewCharacterVelocity.GetY() > 0.0f) {
             ioNewCharacterVelocity.SetY(std::min(inCharacterVelocity.GetY(), 0.0f));
@@ -73,7 +83,7 @@ private:
         }
         // Standing on top or beveled edge of a dynamic body must not inject horizontal/tipping
         // impulses from gravity velocity or motionless grazing contact.
-        const float topNormalThreshold = allowClimbDynamic ? 0.35f : 0.88f;
+        const float topNormalThreshold = allowClimbDynamic ? 0.35f : 0.76f;
         if (contact.mContactNormal.GetY() > topNormalThreshold) {
             ioSettings.mCanReceiveImpulses = false;
             return;
@@ -125,6 +135,7 @@ struct PhysicsCharacter::Impl final {
             &physics.physicsSystem);
         contactListener.physicsSystem = &physics.physicsSystem;
         contactListener.allowClimbDynamic = desc.allowClimbDynamicBodies;
+        contactListener.standableMinMass = std::max(desc.dynamicStandableMinMass, 0.0f);
         character->SetListener(&contactListener);
 
         updateSettings.mStickToFloorStepDown = JPH::Vec3(0.0f, -std::max(desc.stickToFloorDistance, 0.0f), 0.0f);

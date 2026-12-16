@@ -99,6 +99,7 @@ struct PreparedSceneFrame {
     RenderStats3D stats{};
 
     std::span<const InstanceBatch> cameraBatches;
+    std::span<const InstanceBatch> translucentBatches;
     std::span<const InstanceBatch> viewmodelBatches;
     std::array<std::span<const InstanceBatch>, ShadowMapCount> cascadeBatches{};
     std::array<std::span<const InstanceBatch>, MaxLocalShadowSlices> localShadowBatches{};
@@ -174,6 +175,8 @@ private:
         std::uint32_t& outActiveSlices, std::uint32_t& outLightCount);
     void BuildBatchGroup(std::vector<InstanceRef>& refs, std::vector<InstanceBatch>& outBatches,
         std::uint32_t* mappedIndices, std::uint32_t& writeCursor, bool sortFrontToBack) const;
+    void BuildTranslucentBatches(std::vector<InstanceRef>& refs, std::vector<InstanceBatch>& outBatches,
+        std::uint32_t* mappedIndices, std::uint32_t& writeCursor) const;
     [[nodiscard]] GpuSceneConstants BuildWorldSceneConstants(const SceneFrameBuildInput& in, const Mat4& view,
         const Mat4& viewProj, const Mat4& invViewProj, std::uint32_t lightCount, std::uint32_t tileCountX,
         std::uint32_t tileCountY, float debugViewIndex) const noexcept;
@@ -197,10 +200,12 @@ private:
     std::vector<std::uint32_t> mcpEditedStatics_;
 #endif
     std::vector<InstanceRef> cameraRefs_;
+    std::vector<InstanceRef> translucentRefs_;
     std::vector<InstanceRef> viewmodelRefs_;
     std::array<std::vector<InstanceRef>, ShadowMapCount> cascadeRefs_{};
     std::array<std::vector<InstanceRef>, MaxLocalShadowSlices> localShadowRefs_{};
     std::vector<InstanceBatch> cameraBatches_;
+    std::vector<InstanceBatch> translucentBatches_;
     std::vector<InstanceBatch> viewmodelBatches_;
     std::array<std::vector<InstanceBatch>, ShadowMapCount> cascadeBatches_{};
     std::array<std::vector<InstanceBatch>, MaxLocalShadowSlices> localShadowBatches_{};
