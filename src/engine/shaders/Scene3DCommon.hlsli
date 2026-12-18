@@ -68,7 +68,7 @@ Texture2DArray<float> localShadowMaps : register(t12, space0);
 StructuredBuffer<float4x4> localShadowViewProj : register(t13, space0);
 StructuredBuffer<uint> tileLightMasks : register(t14, space0);
 
-Texture2D<float4> materialTextures[256] : register(t0, space2);
+Texture2D<float4> materialTextures[4096] : register(t0, space2);
 
 cbuffer DrawConstants : register(b0, space1) {
     uint baseInstance;

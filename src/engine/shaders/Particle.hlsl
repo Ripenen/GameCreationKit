@@ -22,7 +22,7 @@ struct ParticleData {
 };
 
 StructuredBuffer<ParticleData> particles : register(t0, space0);
-Texture2D<float4> materialTextures[256] : register(t0, space2);
+Texture2D<float4> materialTextures[4096] : register(t0, space2);
 
 cbuffer ParticleDrawConstants : register(b0, space1) {
     uint baseParticle;

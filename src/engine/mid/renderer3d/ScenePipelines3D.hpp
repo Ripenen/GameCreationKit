@@ -31,7 +31,8 @@ struct FrameDescriptorBindings {
 // Owns SceneRenderer3D's shared descriptor pool, pipeline layouts, frame descriptor sets, and graphics PSOs.
 class ScenePipelines3D final {
 public:
-    ScenePipelines3D(GpuContext& gpu, std::uint8_t initialMsaaSamples);
+    ScenePipelines3D(GpuContext& gpu, std::uint8_t initialMsaaSamples,
+        std::uint32_t maxMaterialTextures = DefaultMaxMaterialTextures);
     ~ScenePipelines3D() = default;
 
     ScenePipelines3D(const ScenePipelines3D&) = delete;
@@ -82,6 +83,7 @@ private:
     void CreateShadowPipelines();
 
     GpuContext& gpu_;
+    std::uint32_t maxMaterialTextures_ = DefaultMaxMaterialTextures;
     std::array<bool, GpuContext::FramesInFlight> frameSetsDirty_{{true, true}};
 
     // Destruction order: pipelines destroyed before layouts and descriptor pool.

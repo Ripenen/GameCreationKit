@@ -81,6 +81,11 @@ enum class DebugViewMode : std::uint8_t {
 };
 #endif
 
+struct SceneRenderer3DConfig {
+    std::uint32_t initialObjectCapacity = 64;
+    std::uint32_t maxMaterialTextures = 1024; // Clamped to [MinMaterialTextures, MaxMaterialTexturesLimit]
+};
+
 class SceneRenderer3D final {
 public:
     static constexpr std::uint32_t ShadowMapSize = 2048;
@@ -89,12 +94,19 @@ public:
     static constexpr std::uint8_t MsaaSamples = 4;
     static constexpr nri::Format HdrFormat = nri::Format::RGBA16_SFLOAT;
     static constexpr std::uint32_t BloomMipCount = 5;
-    static constexpr std::uint32_t MaxMaterialTextures = 256;
+    static constexpr std::uint32_t MinMaterialTextures = 16;
+    static constexpr std::uint32_t DefaultMaxMaterialTextures = 1024;
+    static constexpr std::uint32_t MaxMaterialTexturesLimit = 4096;
+    static constexpr std::uint32_t MaxMaterialTextures = DefaultMaxMaterialTextures;
     static constexpr std::uint32_t MaxLocalLights = 256;
     static constexpr std::uint32_t MaxLocalShadowSlices = 24;
 
+    GCK_ENGINE_API static std::unique_ptr<SceneRenderer3D> Create(GpuContext& gpu,
+        const SceneRenderer3DConfig& config);
     GCK_ENGINE_API static std::unique_ptr<SceneRenderer3D> Create(GpuContext& gpu, std::uint32_t initialObjectCapacity = 64);
     GCK_ENGINE_API ~SceneRenderer3D();
+
+    GCK_ENGINE_API std::uint32_t MaterialTextureCapacity() const noexcept;
 
     SceneRenderer3D(const SceneRenderer3D&) = delete;
     SceneRenderer3D& operator=(const SceneRenderer3D&) = delete;

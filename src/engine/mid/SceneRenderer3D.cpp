@@ -34,6 +34,9 @@ static_assert(SceneRenderer3D::ShadowMapCount == detail3d::ShadowMapCount);
 static_assert(SceneRenderer3D::MsaaSamples == detail3d::MsaaSamples);
 static_assert(SceneRenderer3D::HdrFormat == detail3d::HdrFormat);
 static_assert(SceneRenderer3D::BloomMipCount == detail3d::BloomMipCount);
+static_assert(SceneRenderer3D::MinMaterialTextures == detail3d::MinMaterialTextures);
+static_assert(SceneRenderer3D::DefaultMaxMaterialTextures == detail3d::DefaultMaxMaterialTextures);
+static_assert(SceneRenderer3D::MaxMaterialTexturesLimit == detail3d::MaxMaterialTexturesLimit);
 static_assert(SceneRenderer3D::MaxMaterialTextures == detail3d::MaxMaterialTextures);
 static_assert(SceneRenderer3D::MaxLocalLights == detail3d::MaxLocalLights);
 static_assert(SceneRenderer3D::MaxLocalShadowSlices == detail3d::MaxLocalShadowSlices);
@@ -60,12 +63,14 @@ std::uint8_t DetectMaxMsaaSamples(GpuContext& gpu) noexcept {
 } // namespace
 
 struct SceneRenderer3D::Impl final {
-    Impl(GpuContext& gpuRef, std::uint32_t initialObjectCapacity)
+    Impl(GpuContext& gpuRef, const SceneRenderer3DConfig& config)
         : gpu(gpuRef),
           maxMsaaSamples(DetectMaxMsaaSamples(gpuRef)),
           msaaSamples(std::min(SceneRenderer3D::MsaaSamples, maxMsaaSamples)),
-          pipelines(gpuRef, msaaSamples),
-          frameBuilder(gpuRef, initialObjectCapacity),
+          maxMaterialTextures(std::clamp(config.maxMaterialTextures, SceneRenderer3D::MinMaterialTextures,
+              SceneRenderer3D::MaxMaterialTexturesLimit)),
+          pipelines(gpuRef, msaaSamples, maxMaterialTextures),
+          frameBuilder(gpuRef, config.initialObjectCapacity),
           debugOverlay(gpuRef, msaaSamples),
           shadowMap(std::make_unique<ShadowMap3D>(gpuRef)),
           localShadowMap(std::make_unique<LocalShadowMap3D>(gpuRef, 512u)),
@@ -73,7 +78,7 @@ struct SceneRenderer3D::Impl final {
           temporalShadowPass(std::make_unique<TemporalShadowPass>(gpuRef, pipelines.DescriptorPool())),
           lightCullingPass(std::make_unique<LightCullingPass3D>(gpuRef, pipelines.DescriptorPool())),
           ibl(std::make_unique<IblBaker>(gpuRef, pipelines.DescriptorPool())),
-          resources(std::make_unique<ResourceStore3D>(gpuRef, pipelines.MaterialTextureSet())),
+          resources(std::make_unique<ResourceStore3D>(gpuRef, pipelines.MaterialTextureSet(), maxMaterialTextures)),
           postProcessPass(std::make_unique<PostProcess3D>(gpuRef, pipelines.DescriptorPool())),
           particlePass(std::make_unique<ParticleRenderer3D>(gpuRef, pipelines.DescriptorPool(),
               pipelines.MaterialTextureSet())),
@@ -150,6 +155,7 @@ struct SceneRenderer3D::Impl final {
     GpuContext& gpu;
     std::uint8_t maxMsaaSamples = SceneRenderer3D::MsaaSamples;
     std::uint8_t msaaSamples = SceneRenderer3D::MsaaSamples;
+    std::uint32_t maxMaterialTextures = SceneRenderer3D::DefaultMaxMaterialTextures;
     ShadowQuality shadowQuality = ShadowQuality::Medium;
     float lodBias = 1.0f;
     float vertexSnapGridX = 0.0f;
@@ -192,8 +198,17 @@ struct SceneRenderer3D::Impl final {
 
 SceneRenderer3D::SceneRenderer3D(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
+std::unique_ptr<SceneRenderer3D> SceneRenderer3D::Create(GpuContext& gpu,
+    const SceneRenderer3DConfig& config) {
+    return std::unique_ptr<SceneRenderer3D>(new SceneRenderer3D(std::make_unique<Impl>(gpu, config)));
+}
+
 std::unique_ptr<SceneRenderer3D> SceneRenderer3D::Create(GpuContext& gpu, std::uint32_t initialObjectCapacity) {
-    return std::unique_ptr<SceneRenderer3D>(new SceneRenderer3D(std::make_unique<Impl>(gpu, initialObjectCapacity)));
+    return Create(gpu, SceneRenderer3DConfig{.initialObjectCapacity = initialObjectCapacity});
+}
+
+std::uint32_t SceneRenderer3D::MaterialTextureCapacity() const noexcept {
+    return impl_->resources->MaxMaterialTextures();
 }
 
 SceneRenderer3D::~SceneRenderer3D() {

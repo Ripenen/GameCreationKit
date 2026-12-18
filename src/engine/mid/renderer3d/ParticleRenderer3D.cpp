@@ -54,8 +54,9 @@ void ParticleRenderer3D::CreateLayouts(nri::DescriptorPool* sharedPool) {
         {0, 1, nri::DescriptorType::STRUCTURED_BUFFER, nri::StageBits::VERTEX_SHADER},
     };
     const nri::DescriptorRangeDesc set1Range{
-        0, MaxMaterialTextures, nri::DescriptorType::TEXTURE, nri::StageBits::FRAGMENT_SHADER,
-        nri::DescriptorRangeBits::ARRAY,
+        0, MaxMaterialTexturesLimit, nri::DescriptorType::TEXTURE, nri::StageBits::FRAGMENT_SHADER,
+        nri::DescriptorRangeBits::ARRAY | nri::DescriptorRangeBits::PARTIALLY_BOUND |
+            nri::DescriptorRangeBits::VARIABLE_SIZED_ARRAY,
     };
     const nri::DescriptorSetDesc setsDesc[] = {
         {0, set0Ranges, 2},

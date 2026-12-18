@@ -66,8 +66,12 @@ struct PreparedMeshBatchItem {
 
 } // namespace
 
-ResourceStore3D::ResourceStore3D(GpuContext& gpu, nri::DescriptorSet* materialTextureSet)
-    : gpu_(gpu), materialTextureSet_(materialTextureSet) {
+ResourceStore3D::ResourceStore3D(GpuContext& gpu, nri::DescriptorSet* materialTextureSet,
+    std::uint32_t maxMaterialTextures)
+    : gpu_(gpu),
+      materialTextureSet_(materialTextureSet),
+      maxMaterialTextures_(std::clamp(maxMaterialTextures, MinMaterialTextures, MaxMaterialTexturesLimit)),
+      textureSlots_(maxMaterialTextures_) {
     CreateDefaultTextures();
     EnsureMeshBufferCapacity(2048, 6144);
 }
@@ -144,8 +148,8 @@ void ResourceStore3D::CreateDefaultTextures() {
         slot.occupied = true;
     }
 
-    std::array<const nri::Descriptor*, MaxMaterialTextures> initialDescriptors{};
-    initialDescriptors.fill(textureSlots_[DefaultAlbedoSlot].srv.Get());
+    std::vector<const nri::Descriptor*> initialDescriptors(
+        maxMaterialTextures_, textureSlots_[DefaultAlbedoSlot].srv.Get());
     initialDescriptors[DefaultAlbedoSlot] = textureSlots_[DefaultAlbedoSlot].srv.Get();
     initialDescriptors[DefaultNormalSlot] = textureSlots_[DefaultNormalSlot].srv.Get();
     initialDescriptors[DefaultOrmSlot] = textureSlots_[DefaultOrmSlot].srv.Get();
@@ -155,7 +159,7 @@ void ResourceStore3D::CreateDefaultTextures() {
         .rangeIndex = 0,
         .baseDescriptor = 0,
         .descriptors = initialDescriptors.data(),
-        .descriptorNum = MaxMaterialTextures,
+        .descriptorNum = maxMaterialTextures_,
     };
     core.UpdateDescriptorRanges(&update, 1);
 }
@@ -537,7 +541,7 @@ std::uint32_t ResourceStore3D::AcquireTextureSlot() {
         freeTextureSlots_.pop_back();
         return slot;
     }
-    if (nextTextureSlot_ < MaxMaterialTextures) {
+    if (nextTextureSlot_ < maxMaterialTextures_) {
         return nextTextureSlot_++;
     }
     if (!pendingTextureSlotFrees_.empty()) {
@@ -550,7 +554,7 @@ std::uint32_t ResourceStore3D::AcquireTextureSlot() {
         }
     }
     throw std::runtime_error("SceneRenderer3D material texture capacity exceeded (max " +
-        std::to_string(MaxMaterialTextures) + ")");
+        std::to_string(maxMaterialTextures_) + ")");
 }
 
 TextureHandle ResourceStore3D::LoadTexture(std::string_view assetPath, bool srgb) {
@@ -921,7 +925,7 @@ std::uint32_t ResourceStore3D::UnloadTextures(std::span<const TextureHandle> han
     std::uint32_t unloaded = 0;
 
     for (TextureHandle handle : handles) {
-        if (!handle.IsValid() || handle.slot < 3 || handle.slot >= MaxMaterialTextures) {
+        if (!handle.IsValid() || handle.slot < 3 || handle.slot >= maxMaterialTextures_) {
             continue;
         }
         TextureSlot& slot = textureSlots_[handle.slot];
@@ -966,7 +970,7 @@ std::uint32_t ResourceStore3D::UnloadTextures(std::span<const TextureHandle> han
 }
 
 std::uint32_t ResourceStore3D::ResolveTextureSlot(TextureHandle handle, std::uint32_t fallbackSlot) const noexcept {
-    if (!handle.IsValid() || handle.slot >= MaxMaterialTextures) {
+    if (!handle.IsValid() || handle.slot >= maxMaterialTextures_) {
         return fallbackSlot;
     }
     const TextureSlot& slot = textureSlots_[handle.slot];

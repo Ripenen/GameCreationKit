@@ -29,7 +29,6 @@ int RunEngine(IGame& game, const wchar_t* windowTitle) {
     std::unique_ptr<GpuContext> gpu = GpuContext::Create(*window);
 
     const EngineContextView engine{*window, *gpu, jobs};
-    game.Initialize(engine);
 
     struct ShutdownGuard {
         IGame& target;
@@ -42,6 +41,8 @@ int RunEngine(IGame& game, const wchar_t* windowTitle) {
             target.Shutdown();
         }
     } shutdownGuard{game, *gpu};
+
+    game.Initialize(engine);
 
 #ifdef GCK_ENABLE_MCP
     McpServer mcp(*gpu, window->NativeHandle(), game);

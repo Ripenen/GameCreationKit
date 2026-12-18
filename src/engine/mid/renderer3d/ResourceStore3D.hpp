@@ -54,8 +54,11 @@ struct GpuMesh {
 // with O(1) generational handles (zero string hashing on the hot rendering path).
 class ResourceStore3D final {
 public:
-    ResourceStore3D(GpuContext& gpu, nri::DescriptorSet* materialTextureSet);
+    ResourceStore3D(GpuContext& gpu, nri::DescriptorSet* materialTextureSet,
+        std::uint32_t maxMaterialTextures = DefaultMaxMaterialTextures);
     ~ResourceStore3D() = default;
+
+    std::uint32_t MaxMaterialTextures() const noexcept { return maxMaterialTextures_; }
 
     ResourceStore3D(const ResourceStore3D&) = delete;
     ResourceStore3D& operator=(const ResourceStore3D&) = delete;
@@ -174,7 +177,8 @@ private:
     std::vector<PendingMeshFree> pendingMeshFrees_;
 
     // Material texture array (slots 0..2 reserved for built-in neutral defaults)
-    std::array<TextureSlot, MaxMaterialTextures> textureSlots_{};
+    std::uint32_t maxMaterialTextures_ = DefaultMaxMaterialTextures;
+    std::vector<TextureSlot> textureSlots_;
     std::uint32_t nextTextureSlot_ = 3;
     std::vector<std::uint32_t> freeTextureSlots_;
     std::vector<PendingTextureSlotFree> pendingTextureSlotFrees_;

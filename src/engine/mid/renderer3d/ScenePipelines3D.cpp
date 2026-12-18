@@ -13,10 +13,14 @@
 #include <Scene3DWireframeVS.hpp>
 #endif
 
+#include <algorithm>
+
 namespace gck::detail3d {
 
-ScenePipelines3D::ScenePipelines3D(GpuContext& gpu, std::uint8_t initialMsaaSamples)
-    : gpu_(gpu) {
+ScenePipelines3D::ScenePipelines3D(GpuContext& gpu, std::uint8_t initialMsaaSamples,
+    std::uint32_t maxMaterialTextures)
+    : gpu_(gpu),
+      maxMaterialTextures_(std::clamp(maxMaterialTextures, MinMaterialTextures, MaxMaterialTexturesLimit)) {
     CreateLayoutsAndPool();
     CreateShadowPipelines();
     RecreateMsaaPipelines(initialMsaaSamples);
@@ -57,8 +61,9 @@ void ScenePipelines3D::CreateLayoutsAndPool() {
         {13, 2, nri::DescriptorType::STRUCTURED_BUFFER, nri::StageBits::FRAGMENT_SHADER},
     };
     const nri::DescriptorRangeDesc mainSet1Range{
-        0, MaxMaterialTextures, nri::DescriptorType::TEXTURE, nri::StageBits::FRAGMENT_SHADER,
-        nri::DescriptorRangeBits::ARRAY,
+        0, MaxMaterialTexturesLimit, nri::DescriptorType::TEXTURE, nri::StageBits::FRAGMENT_SHADER,
+        nri::DescriptorRangeBits::ARRAY | nri::DescriptorRangeBits::PARTIALLY_BOUND |
+            nri::DescriptorRangeBits::VARIABLE_SIZED_ARRAY,
     };
     const nri::DescriptorSetDesc mainSetsDesc[] = {
         {0, mainSet0Ranges, 6},
@@ -129,7 +134,7 @@ void ScenePipelines3D::CreateLayoutsAndPool() {
     const nri::DescriptorPoolDesc poolDesc{
         .descriptorSetMaxNum = 104,
         .constantBufferMaxNum = 36,
-        .textureMaxNum = 472,
+        .textureMaxNum = MaxMaterialTexturesLimit + 216u,
         .storageTextureMaxNum = 16,
         .structuredBufferMaxNum = 68,
         .storageStructuredBufferMaxNum = 12,
@@ -144,7 +149,7 @@ void ScenePipelines3D::CreateLayoutsAndPool() {
         GpuContext::FramesInFlight, 0), "Allocate 3D viewmodel shadow descriptor sets");
     CheckNri(core.AllocateDescriptorSets(*pool_, *mainLayout_, 0, viewmodelMainSets_.data(),
         GpuContext::FramesInFlight, 0), "Allocate 3D viewmodel main descriptor sets");
-    CheckNri(core.AllocateDescriptorSets(*pool_, *mainLayout_, 1, &materialTextureSet_, 1, 0),
+    CheckNri(core.AllocateDescriptorSets(*pool_, *mainLayout_, 1, &materialTextureSet_, 1, maxMaterialTextures_),
         "Allocate 3D material texture descriptor set");
 }
 
