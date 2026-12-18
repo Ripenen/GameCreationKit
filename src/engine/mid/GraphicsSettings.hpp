@@ -102,7 +102,10 @@ struct GraphicsSettings {
     bool audioMuted = false;
 
     [[nodiscard]] GCK_ENGINE_API static GraphicsSettings FromPreset(GraphicsPreset preset,
-        const GraphicsSettings& base = {}) noexcept;
+        const GraphicsSettings& base) noexcept;
+    [[nodiscard]] static GraphicsSettings FromPreset(GraphicsPreset preset) noexcept {
+        return FromPreset(preset, GraphicsSettings{});
+    }
 };
 
 [[nodiscard]] GCK_ENGINE_API GraphicsPreset DetectGraphicsPreset(const GraphicsSettings& settings) noexcept;
