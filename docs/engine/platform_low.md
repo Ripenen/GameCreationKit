@@ -19,6 +19,7 @@
 - `virtual void WaitForEvents() = 0` — блокируется до прихода нового события ОС (используется при свёрнутом/нулевом окне).
 - `virtual void RequestClose() = 0` — запрашивает закрытие окна на следующем `PollEvents()`.
 - `virtual WindowSize ClientSize() const = 0` — возвращает текущие размеры клиентской области в пикселях (`{0, 0}` при минимизации).
+- `virtual bool IsInactive() const = 0` — возвращает состояние потери фокуса по `WM_KILLFOCUS` и `WM_SETFOCUS`. Скрытое окно headless начинает работу без ожидания фокуса.
 - `virtual void* NativeHandle() const = 0` — возвращает платформенный дескриптор окна (`HWND` на Win32).
 - `virtual const InputState& Input() const = 0` — возвращает константную ссылку на состояние ввода текущего кадра.
 - `virtual void SetCursorLocked(bool locked) = 0` — включает или выключает захват и скрытие курсора внутри окна.

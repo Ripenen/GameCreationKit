@@ -57,10 +57,16 @@ int RunEngine(IGame& game, const wchar_t* windowTitle) {
 
     using Clock = std::chrono::steady_clock;
     auto lastTime = Clock::now();
+    bool suspended = false;
 
     while (window->PollEvents()) {
         const WindowSize size = window->ClientSize();
-        if (size.width == 0 || size.height == 0) {
+        const bool shouldSuspend = window->IsInactive() || size.width == 0 || size.height == 0;
+        if (suspended != shouldSuspend) {
+            suspended = shouldSuspend;
+            game.OnSuspensionChanged(suspended);
+        }
+        if (suspended) {
             window->WaitForEvents();
             lastTime = Clock::now();
             continue;

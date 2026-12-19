@@ -77,6 +77,7 @@ public:
 
     // Reclaims finished unmanaged one-shot voices; zero heap allocations.
     GCK_ENGINE_API void Update() noexcept;
+    GCK_ENGINE_API void SetPaused(bool paused) noexcept;
     GCK_ENGINE_API void SetListener(const AudioListenerState& listener) noexcept;
 
     GCK_ENGINE_API void SetBusVolume(AudioBus bus, float volume) noexcept;

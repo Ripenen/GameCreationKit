@@ -890,6 +890,18 @@ void Audio::Update() noexcept {
     }
 }
 
+void Audio::SetPaused(bool paused) noexcept {
+    if (!impl_ || !impl_->masterGroupInitialized) {
+        return;
+    }
+    // Stop pulling samples from all buses without changing individual voice states.
+    if (paused) {
+        ma_sound_group_stop(&impl_->masterGroup);
+    } else {
+        ma_sound_group_start(&impl_->masterGroup);
+    }
+}
+
 void Audio::SetListener(const AudioListenerState& listener) noexcept {
     if (!impl_ || !impl_->engineInitialized) {
         return;

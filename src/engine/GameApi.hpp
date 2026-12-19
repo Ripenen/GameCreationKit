@@ -29,6 +29,7 @@ public:
     virtual void RenderOffscreen(nri::CommandBuffer& commands, WindowSize size) = 0;
     virtual void DrawOverlay(nri::CommandBuffer& commands, WindowSize size, nri::Format colorFormat) = 0;
     virtual void Shutdown() noexcept = 0;
+    virtual void OnSuspensionChanged(bool /*suspended*/) noexcept {}
 
     virtual bool QueryMcpState(EngineContextView /*engine*/, McpGameState& /*out*/) const { return false; }
     virtual void RegisterMcpTools(McpToolRegistry& /*registry*/) {}

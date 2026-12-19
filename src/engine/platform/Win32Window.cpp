@@ -81,6 +81,8 @@ public:
         }
 
         headless_ = IsHeadlessWindowByEnvironment();
+        // Hidden windows run without an initial WM_SETFOCUS.
+        inactive_ = !headless_;
         const auto& rect = monitor.rcMonitor;
         const DWORD exStyle = headless_ ? (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) : WS_EX_APPWINDOW;
         hwnd_ = CreateWindowExW(exStyle, WindowClassName, title, WS_POPUP,
@@ -145,6 +147,10 @@ public:
             ThrowWin32Error("GetClientRect");
         }
         return {static_cast<std::uint32_t>(rect.right), static_cast<std::uint32_t>(rect.bottom)};
+    }
+
+    bool IsInactive() const override {
+        return inactive_;
     }
 
     void* NativeHandle() const override {
@@ -316,11 +322,13 @@ private:
                 return 0;
             }
             case WM_SETFOCUS:
+                window->inactive_ = false;
                 if (window->cursorLocked_) {
                     window->ApplyCursorLock(true);
                 }
                 break;
             case WM_KILLFOCUS:
+                window->inactive_ = true;
                 window->input_.ClearAll();
                 window->ApplyCursorLock(false);
                 break;
@@ -366,6 +374,7 @@ private:
     HINSTANCE instance_ = GetModuleHandleW(nullptr);
     HWND hwnd_ = nullptr;
     bool headless_ = false;
+    bool inactive_ = true;
     bool closeRequested_ = false;
     bool cursorLocked_ = false;
     bool cursorHidden_ = false;

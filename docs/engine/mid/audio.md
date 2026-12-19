@@ -26,6 +26,7 @@
 - `GCK_ENGINE_API std::uint32_t LoadedClipCount() const noexcept` — возвращает количество загруженных в память клипов.
 - `GCK_ENGINE_API void Update() noexcept` — освобождает завершившиеся неуправляемые one-shot голоса без аллокаций в куче.
 - `GCK_ENGINE_API void SetListener(const AudioListenerState& listener) noexcept` — обновляет позицию, направление взгляда, вектор верха и скорость слушателя.
+- `GCK_ENGINE_API void SetPaused(bool paused) noexcept` — приостанавливает или возобновляет мастер-группу с сохранением позиций воспроизведения, индивидуальных пауз и настроек шин.
 - `GCK_ENGINE_API void SetBusVolume(AudioBus bus, float volume) noexcept`, `GCK_ENGINE_API float BusVolume(AudioBus bus) const noexcept`, `GCK_ENGINE_API void SetBusMuted(AudioBus bus, bool muted) noexcept`, `GCK_ENGINE_API bool IsBusMuted(AudioBus bus) const noexcept` — управление громкостью и заглушением шин микшера.
 - `void SetMasterVolume(float volume) noexcept`, `float MasterVolume() const noexcept`, `void SetMuted(bool muted) noexcept`, `bool IsMuted() const noexcept` — inline-обёртки для шины `AudioBus::Master`.
 - `GCK_ENGINE_API void SetClipBaseVolume(std::string_view assetPath, float volume)`, `GCK_ENGINE_API float ClipBaseVolume(std::string_view assetPath) const noexcept`, `GCK_ENGINE_API void ClearClipBaseVolumes() noexcept` — управление глобальной базовой громкостью конкретного аудиофайла (`0.0 .. 4.0`, перемножается с громкостью голоса и применяется к уже загруженным клипам и активным голосам).

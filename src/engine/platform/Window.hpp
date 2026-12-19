@@ -23,6 +23,7 @@ public:
     virtual void WaitForEvents() = 0;
     virtual void RequestClose() = 0;
     virtual WindowSize ClientSize() const = 0;
+    virtual bool IsInactive() const = 0;
     virtual void* NativeHandle() const = 0;
     virtual const InputState& Input() const = 0;
 
