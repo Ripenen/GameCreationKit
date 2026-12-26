@@ -2,7 +2,10 @@
 #include "mid/renderer3d/PostProcess3D.hpp"
 #include "mid/renderer3d/ResourceStore3D.hpp"
 #include "mid/renderer3d/ScenePassExecutor3D.hpp"
+#include "mid/Animation.hpp"
+#include "mid/renderer3d/SkinningPass3D.hpp"
 
+#include <DenoisePS.hpp>
 #include <FullscreenVS.hpp>
 #include <RayTracingPS.hpp>
 
@@ -33,6 +36,7 @@ RayTracingPass3D::RayTracingPass3D(GpuContext& gpu) : gpu_(gpu) {
         {0, Type::ACCELERATION_STRUCTURE, pixel},    {1, Type::STRUCTURED_BUFFER, pixel},
         {2, Type::STRUCTURED_BUFFER, pixel},         {3, Type::STRUCTURED_BUFFER, pixel},
         {1, Type::STORAGE_STRUCTURED_BUFFER, pixel}, {4, Type::STRUCTURED_BUFFER, pixel},
+        {5, Type::STRUCTURED_BUFFER, pixel},
     };
     nri::RootSamplerDesc sampler{};
     sampler.shaderStages = pixel;
@@ -80,29 +84,34 @@ void RayTracingPass3D::EnsureScratch(nri::CommandBuffer& commands, nri::Accelera
     scratchBytes_ = bytes;
 }
 
-std::uint64_t RayTracingPass3D::GetBlas(nri::CommandBuffer& commands, const ResourceStore3D& resources,
-                                        MeshHandle handle, const GpuMesh& mesh) {
-    if (handle.index >= meshes_.size()) meshes_.resize(size_t(handle.index) + 1);
-    auto& entry = meshes_[handle.index];
+std::uint64_t RayTracingPass3D::GetBlas(nri::CommandBuffer& commands, MeshEntry& entry, MeshHandle handle,
+                                        const GpuMesh& mesh, nri::Buffer* indices, nri::Buffer* vertices,
+                                        std::uint32_t offset, bool poseChanged) {
+    if (entry.handle == handle && !poseChanged) return rt_.GetAccelerationStructureHandle(*entry.blas);
+    const nri::BottomLevelGeometryDesc geo{
+        .flags = nri::BottomLevelGeometryBits::OPAQUE_GEOMETRY |
+                 nri::BottomLevelGeometryBits::NO_DUPLICATE_ANY_HIT_INVOCATION,
+        .type = nri::BottomLevelGeometryType::TRIANGLES,
+        .triangles = {vertices, offset * sizeof(Vertex3D), mesh.vertexCount, sizeof(Vertex3D),
+                      nri::Format::RGB32_SFLOAT, indices, mesh.baseIndex * sizeof(std::uint32_t),
+                      mesh.indexCount, nri::IndexType::UINT32},
+    };
     if (entry.handle != handle) {
-        const nri::BottomLevelGeometryDesc geo{
-            .flags = nri::BottomLevelGeometryBits::OPAQUE_GEOMETRY,
-            .type = nri::BottomLevelGeometryType::TRIANGLES,
-            .triangles = {resources.VertexBuffer(), mesh.baseVertex * sizeof(Vertex3D), mesh.vertexCount,
-                          sizeof(Vertex3D), nri::Format::RGB32_SFLOAT, resources.IndexBuffer(),
-                          mesh.baseIndex * sizeof(std::uint32_t), mesh.indexCount, nri::IndexType::UINT32},
-        };
         auto blas = Create({.geometries = &geo,
                             .geometryOrInstanceNum = 1,
-                            .flags = nri::AccelerationStructureBits::PREFER_FAST_TRACE,
+                            .flags = poseChanged ? nri::AccelerationStructureBits::PREFER_FAST_BUILD
+                                                 : nri::AccelerationStructureBits::PREFER_FAST_TRACE,
                             .type = nri::AccelerationStructureType::BOTTOM_LEVEL});
-        EnsureScratch(commands, *blas);
-        const nri::BuildBottomLevelAccelerationStructureDesc desc{
-            .dst = blas.get(), .geometries = &geo, .geometryNum = 1, .scratchBuffer = scratch_.Get()};
-        rt_.CmdBuildBottomLevelAccelerationStructures(commands, &desc, 1);
         if (entry.blas) retired_[gpu_.FrameSlot()].push_back(std::move(entry.blas));
         entry = {handle, std::move(blas)};
+    } else {
+        const nri::BufferBarrierDesc before{rt_.GetAccelerationStructureBuffer(*entry.blas), asRead, asWrite};
+        gpu_.Core().CmdBarrier(commands, {.buffers = &before, .bufferNum = 1});
     }
+    EnsureScratch(commands, *entry.blas);
+    const nri::BuildBottomLevelAccelerationStructureDesc desc{
+        .dst = entry.blas.get(), .geometries = &geo, .geometryNum = 1, .scratchBuffer = scratch_.Get()};
+    rt_.CmdBuildBottomLevelAccelerationStructures(commands, &desc, 1);
     return rt_.GetAccelerationStructureHandle(*entry.blas);
 }
 
@@ -157,9 +166,8 @@ void RayTracingPass3D::BuildScene(nri::CommandBuffer& commands) {
 
 void RayTracingPass3D::EnsureOutput(WindowSize size, std::uint8_t msaa, bool path) {
     const auto& core = gpu_.Core();
-    if (msaa_ != msaa) {
-        const nri::ShaderDesc shaders[] = {{Stage::VERTEX_SHADER, FullscreenVS, sizeof(FullscreenVS)},
-                                           {pixel, RayTracingPS, sizeof(RayTracingPS)}};
+    auto createPipeline = [&](NriPipeline& target, nri::ShaderDesc ps, bool writeDepth) {
+        const nri::ShaderDesc shaders[] = {{Stage::VERTEX_SHADER, FullscreenVS, sizeof(FullscreenVS)}, ps};
         const nri::MultisampleDesc samples{.sampleMask = nri::ALL, .sampleNum = msaa};
         const nri::ColorAttachmentDesc color{.format = HdrFormat, .colorWriteMask = nri::ColorWriteBits::RGBA};
         NriPipeline pipeline;
@@ -172,27 +180,34 @@ void RayTracingPass3D::EnsureOutput(WindowSize size, std::uint8_t msaa, bool pat
                          .multisample = msaa > 1 ? &samples : nullptr,
                          .outputMerger = {.colors = &color,
                                           .colorNum = 1,
-                                          .depth = {.compareOp = nri::CompareOp::ALWAYS, .write = true},
+                                          .depth = {.compareOp = nri::CompareOp::ALWAYS, .write = writeDepth},
                                           .depthStencilFormat = GpuContext::DepthFormat},
                          .shaders = shaders,
                          .shaderNum = 2,
                      },
                      pipeline.Out(core)),
                  "Create inline ray tracing pipeline");
-        if (pipeline_) gpu_.DeferRelease(std::move(pipeline_));
-        pipeline_ = std::move(pipeline);
+        if (target) gpu_.DeferRelease(std::move(target));
+        target = std::move(pipeline);
+    };
+    if (msaa_ != msaa) {
+        createPipeline(pipeline_, {pixel, RayTracingPS, sizeof(RayTracingPS)}, true);
+        if (denoisePipeline_) gpu_.DeferRelease(std::move(denoisePipeline_));
         msaa_ = msaa;
     }
-    const auto bytes = path ? std::uint64_t(size.width) * size.height * sizeof(Vec4) : sizeof(Vec4);
+    if (path && !denoisePipeline_)
+        createPipeline(denoisePipeline_, {pixel, DenoisePS, sizeof(DenoisePS)}, false);
+    constexpr std::uint32_t stride = 24; // HistoryPixel in RayTracing.hlsl
+    const auto bytes = path ? std::uint64_t(size.width) * size.height * stride : stride;
     if (historyBytes_ < bytes) {
         NriBuffer buffer;
         NriDescriptor view;
         CheckNri(core.CreateCommittedBuffer(gpu_.Device(), nri::MemoryLocation::DEVICE, 0,
-                                            {bytes, sizeof(Vec4), nri::BufferUsageBits::SHADER_RESOURCE_STORAGE},
+                                            {bytes, stride, nri::BufferUsageBits::SHADER_RESOURCE_STORAGE},
                                             buffer.Out(core)),
                  "Create PT history");
         CheckNri(core.CreateBufferView({buffer.Get(), nri::BufferView::STORAGE_STRUCTURED_BUFFER, 0, bytes,
-                                        nri::Format::UNKNOWN, sizeof(Vec4)},
+                                        nri::Format::UNKNOWN, stride},
                                        view.Out(core)),
                  "Create PT history UAV");
         if (history_) {
@@ -210,7 +225,8 @@ bool RayTracingPass3D::Record(nri::CommandBuffer& commands, RenderMode3D mode, c
                               const GlobalLight& light, std::span<const LocalLight> localLights,
                               const AtmosphereSettings& sky, std::span<const Object3D> objects,
                               std::span<const StaticSceneItem> fixed, const ResourceStore3D& resources,
-                              nri::DescriptorSet& textures, PostProcess3D& post, RenderStats3D& stats) {
+                              nri::DescriptorSet& textures, std::unique_ptr<SkinningPass3D>& skinning,
+                              nri::DescriptorPool* pool, bool denoise, PostProcess3D& post, RenderStats3D& stats) {
     const auto& core = gpu_.Core();
     const auto slot = gpu_.FrameSlot();
     retired_[slot].clear();
@@ -251,27 +267,42 @@ bool RayTracingPass3D::Record(nri::CommandBuffer& commands, RenderMode3D mode, c
     }
     instances_.resize(total);
     surfaces_.resize(total);
-    std::uint32_t count = 0, triangles = 0;
+    std::uint32_t count = 0, triangles = 0, animatedCount = 0;
     auto add = [&](const Object3D& obj, const Mat4& world) {
         const auto handle = obj.Mesh();
         const auto* mesh = resources.FindMesh(handle);
         const auto scale = obj.transform.scale;
-        if (!mesh || mesh->hasSkinning || !mesh->indexCount || mesh->indexCount / 3 > limits.primitiveMaxNum ||
+        if (!mesh || !mesh->indexCount || mesh->indexCount / 3 > limits.primitiveMaxNum ||
             !(std::abs(scale.x * scale.y * scale.z) > 1e-12f))
             return false;
         const auto data = PackObjectData(resources, obj, world, {}, obj.material.get(), nullptr);
-        if (data.materialExtra.w < .995f) return false;
+        const auto* skin = mesh->hasSkinning ? obj.GetExtension<SkinnedPose>() : nullptr;
+        const bool deform = skin && skin->skinMatrices && skin->jointCount;
+        const bool translucent = data.materialExtra.w < .995f;
+        const auto* illum = translucent ? ResolveIllumination(obj, obj.material.get()) : nullptr;
+        const float ior = illum && std::isfinite(illum->indexOfRefraction)
+            ? std::clamp(illum->indexOfRefraction, 1.f, 3.f) : 1.f;
+        auto firstVertex = mesh->baseVertex;
+        if (deform) {
+            if (!skinning) skinning = std::make_unique<SkinningPass3D>(gpu_, pool);
+            firstVertex = skinning->QueueSkinning(*mesh, skin->skinMatrices, skin->jointCount);
+            if (animatedCount == animated_.size()) animated_.emplace_back();
+            auto& animated = animated_[animatedCount++];
+            animated.pose = {skin->skinMatrices, skin->jointCount};
+            animated.handle = handle;
+            animated.instance = count;
+        }
         const Surface surface{data.baseColorAndLit,
                               data.pbrParams,
                               data.materialExtra,
                               data.textureIndices[0],
                               data.textureIndices[1],
                               data.textureIndices[2],
-                              mesh->baseVertex,
+                              firstVertex,
                               mesh->baseIndex,
                               handle.generation,
-                              handle.index,
-                              0};
+                              deform ? 1u : 0u,
+                              ior};
         nri::TopLevelInstance instance{};
         for (int i = 0; i < 4; ++i) {
             instance.transform[0][i] = world.cols[i].x;
@@ -280,7 +311,15 @@ bool RayTracingPass3D::Record(nri::CommandBuffer& commands, RenderMode3D mode, c
         }
         instance.mask = 255;
         instance.instanceId = count;
-        instance.accelerationStructureHandle = GetBlas(commands, resources, handle, *mesh);
+        if (translucent) instance.flags = nri::TopLevelInstanceBits::FORCE_NON_OPAQUE;
+        if (deform) {
+            // Fill the handle after the shared compute skinning pass.
+            instance.accelerationStructureHandle = instances_[count].accelerationStructureHandle;
+        } else {
+            if (handle.index >= meshes_.size()) meshes_.resize(size_t(handle.index) + 1);
+            instance.accelerationStructureHandle = GetBlas(commands, meshes_[handle.index], handle, *mesh,
+                resources.IndexBuffer(), resources.VertexBuffer(), firstVertex);
+        }
         if (std::memcmp(&instances_[count], &instance, sizeof(instance))) {
             instances_[count] = instance;
             rebuild = true;
@@ -303,6 +342,26 @@ bool RayTracingPass3D::Record(nri::CommandBuffer& commands, RenderMode3D mode, c
             instances_.clear();
             return false;
         }
+    while (animated_.size() > animatedCount) {
+        auto& blas = animated_.back().entry.blas;
+        if (blas) retired_[slot].push_back(std::move(blas));
+        animated_.pop_back();
+    }
+    if (animatedCount) {
+        skinning->UploadAndDispatch(commands, slot, resources, true);
+        stats.skinnedDispatches = skinning->DispatchedMeshCount();
+        stats.skinnedVertices = skinning->DispatchedVertexCount();
+        for (auto& a : animated_) {
+            const bool dirty = a.handle != a.entry.handle || a.pose.size() != a.previousPose.size() ||
+                std::memcmp(a.pose.data(), a.previousPose.data(), a.pose.size_bytes());
+            if (dirty) a.previousPose.assign(a.pose.begin(), a.pose.end());
+            auto& address = instances_[a.instance].accelerationStructureHandle;
+            const auto blas = GetBlas(commands, a.entry, a.handle, *resources.FindMesh(a.handle),
+                resources.IndexBuffer(), skinning->OutputVertexBuffer(slot), surfaces_[a.instance].firstVertex, dirty);
+            if (dirty || address != blas) rebuild = true;
+            address = blas;
+        }
+    }
     if (rebuild) BuildScene(commands);
     materials_.EnsureCapacity(gpu_, count);
     std::memcpy(materials_.FramePtr(slot), surfaces_.data(), count * sizeof(Surface));
@@ -329,11 +388,9 @@ bool RayTracingPass3D::Record(nri::CommandBuffer& commands, RenderMode3D mode, c
     if (!path || rebuild || changed || std::memcmp(&previous_, &frame, sizeof(frame))) ResetHistory();
     previous_ = frame;
     frame.sampleIndex = samples_;
-    if (path) {
-        constexpr nri::AccessStage storage{Access::SHADER_RESOURCE_STORAGE, pixel};
-        const nri::BufferBarrierDesc barrier{history_.Get(), storage, storage};
-        core.CmdBarrier(commands, {.buffers = &barrier, .bufferNum = 1});
-    }
+    constexpr nri::AccessStage storage{Access::SHADER_RESOURCE_STORAGE, pixel};
+    const nri::BufferBarrierDesc barrier{history_.Get(), storage, storage};
+    if (path) core.CmdBarrier(commands, {.buffers = &barrier, .bufferNum = 1});
 
     post.TransitionDepthForPrepass(commands);
     post.TransitionForHdrPass(commands);
@@ -354,11 +411,19 @@ bool RayTracingPass3D::Record(nri::CommandBuffer& commands, RenderMode3D mode, c
     core.CmdSetDescriptorSet(commands, {.setIndex = 0, .descriptorSet = &textures});
     core.CmdSetRootConstants(commands, {0, &frame, sizeof(frame)});
     nri::Descriptor* views[]{sceneView_.Get(),      resources.VertexBufferSrv(), resources.IndexBufferSrv(),
-                             materials_.View(slot), historyView_.Get(),          lights_.View(slot)};
+                             materials_.View(slot), historyView_.Get(),          lights_.View(slot),
+                             animatedCount ? skinning->OutputVertexSrv(slot) : resources.VertexBufferSrv()};
     for (std::uint32_t i = 0; i < std::size(views); ++i)
         core.CmdSetRootDescriptor(commands, {i, views[i]});
     core.CmdDraw(commands, {.vertexNum = 3, .instanceNum = 1});
     core.CmdEndRendering(commands);
+    if (path && denoise) {
+        core.CmdBarrier(commands, {.buffers = &barrier, .bufferNum = 1});
+        core.CmdBeginRendering(commands, pass);
+        core.CmdSetPipeline(commands, *denoisePipeline_);
+        core.CmdDraw(commands, {.vertexNum = 3, .instanceNum = 1});
+        core.CmdEndRendering(commands);
+    }
     if (samples_ < 0xffffff) ++samples_;
     stats.totalObjects = count;
     stats.visibleObjects = count; // All instances participate, including off-camera reflectors.

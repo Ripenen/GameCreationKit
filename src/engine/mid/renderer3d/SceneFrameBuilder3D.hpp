@@ -36,6 +36,7 @@ class SceneDebugOverlay3D;
 class SkinningPass3D;
 class StaticSceneBvh3D;
 
+const Illumination* ResolveIllumination(const Object3D&, const Material*) noexcept;
 GpuObjectData PackObjectData(const ResourceStore3D&, const Object3D&, const Mat4&, const Mat4&,
     const Material*, const Shadow*) noexcept;
 

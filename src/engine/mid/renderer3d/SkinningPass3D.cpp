@@ -112,12 +112,15 @@ void SkinningPass3D::EnsureOutputVertexCapacity(std::uint32_t frameSlot, std::ui
 
     const auto& core = gpu_.Core();
     const std::uint64_t bytes = static_cast<std::uint64_t>(newCapacity) * sizeof(Vertex3D);
+    auto usage = nri::BufferUsageBits::VERTEX | nri::BufferUsageBits::SHADER_RESOURCE_STORAGE;
+    const bool dxr = core.GetDeviceDesc(gpu_.Device()).tiers.rayTracing >= 2;
+    if (dxr) usage |= nri::BufferUsageBits::SHADER_RESOURCE | nri::BufferUsageBits::ACCELERATION_STRUCTURE_BUILD_INPUT;
     NriBuffer newBuffer;
     CheckNri(core.CreateCommittedBuffer(gpu_.Device(), nri::MemoryLocation::DEVICE, 0.0f,
         {
             .size = bytes,
             .structureStride = sizeof(Vertex3D),
-            .usage = nri::BufferUsageBits::VERTEX | nri::BufferUsageBits::SHADER_RESOURCE_STORAGE,
+            .usage = usage,
         }, newBuffer.Out(core)), "Create compute skinning output vertex buffer");
 
     NriDescriptor newUav;
@@ -129,6 +132,13 @@ void SkinningPass3D::EnsureOutputVertexCapacity(std::uint32_t frameSlot, std::ui
         .structureStride = sizeof(Vertex3D),
     }, newUav.Out(core)), "Create compute skinning output vertex UAV");
 
+    if (dxr) {
+        NriDescriptor srv;
+        CheckNri(core.CreateBufferView({newBuffer.Get(), nri::BufferView::STRUCTURED_BUFFER, 0, bytes,
+            nri::Format::UNKNOWN, sizeof(Vertex3D)}, srv.Out(core)), "Create skinned DXR vertex SRV");
+        if (outputVertexSrvs_[frameSlot]) gpu_.DeferRelease(std::move(outputVertexSrvs_[frameSlot]));
+        outputVertexSrvs_[frameSlot] = std::move(srv);
+    }
     if (outputVertexUavs_[frameSlot]) {
         gpu_.DeferRelease(std::move(outputVertexUavs_[frameSlot]));
     }
@@ -139,12 +149,12 @@ void SkinningPass3D::EnsureOutputVertexCapacity(std::uint32_t frameSlot, std::ui
     outputVertexUavs_[frameSlot] = std::move(newUav);
     outputVertexBuffers_[frameSlot] = std::move(newBuffer);
     outputVertexCapacity_[frameSlot] = newCapacity;
-    outputInitialized_[frameSlot] = false;
+    outputAccess_[frameSlot] = {nri::AccessBits::NONE, nri::StageBits::NONE};
     descriptorsDirty_[frameSlot] = true;
 }
 
 void SkinningPass3D::UploadAndDispatch(nri::CommandBuffer& commands, std::uint32_t frameSlot,
-    const ResourceStore3D& resources) {
+    const ResourceStore3D& resources, bool forDxr) {
     if (dispatches_.empty() || totalOutputVertices_ == 0 || totalBoneCount_ == 0) {
         return;
     }
@@ -176,12 +186,9 @@ void SkinningPass3D::UploadAndDispatch(nri::CommandBuffer& commands, std::uint32
         descriptorsDirty_[frameSlot] = false;
     }
 
-    const nri::AccessStage outputBefore = outputInitialized_[frameSlot]
-        ? nri::AccessStage{nri::AccessBits::VERTEX_BUFFER, nri::StageBits::VERTEX_SHADER}
-        : nri::AccessStage{nri::AccessBits::NONE, nri::StageBits::NONE};
     const nri::BufferBarrierDesc preBarrier{
         .buffer = outputVertexBuffers_[frameSlot].Get(),
-        .before = outputBefore,
+        .before = outputAccess_[frameSlot],
         .after = {nri::AccessBits::SHADER_RESOURCE_STORAGE, nri::StageBits::COMPUTE_SHADER},
     };
     core.CmdBarrier(commands, {.buffers = &preBarrier, .bufferNum = 1});
@@ -212,13 +219,16 @@ void SkinningPass3D::UploadAndDispatch(nri::CommandBuffer& commands, std::uint32
         core.CmdDispatch(commands, {(entry.vertexCount + 63u) / 64u, 1u, 1u});
     }
 
+    outputAccess_[frameSlot] = forDxr
+        ? nri::AccessStage{nri::AccessBits::SHADER_RESOURCE,
+            nri::StageBits::ACCELERATION_STRUCTURE | nri::StageBits::FRAGMENT_SHADER}
+        : nri::AccessStage{nri::AccessBits::VERTEX_BUFFER, nri::StageBits::VERTEX_SHADER};
     const nri::BufferBarrierDesc postBarrier{
         .buffer = outputVertexBuffers_[frameSlot].Get(),
         .before = {nri::AccessBits::SHADER_RESOURCE_STORAGE, nri::StageBits::COMPUTE_SHADER},
-        .after = {nri::AccessBits::VERTEX_BUFFER, nri::StageBits::VERTEX_SHADER},
+        .after = outputAccess_[frameSlot],
     };
     core.CmdBarrier(commands, {.buffers = &postBarrier, .bufferNum = 1});
-    outputInitialized_[frameSlot] = true;
 }
 
 } // namespace gck::detail3d

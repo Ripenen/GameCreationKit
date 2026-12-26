@@ -17,12 +17,14 @@
 
 namespace gck::detail3d {
 
+const Illumination* ResolveIllumination(const Object3D& obj, const Material* mat) noexcept {
+    if (const auto* illum = obj.GetExtension<Illumination>()) return illum;
+    return mat ? mat->GetExtension<Illumination>() : nullptr;
+}
+
 GpuObjectData PackObjectData(const ResourceStore3D& resources, const Object3D& obj, const Mat4& world,
     const Mat4& normalMat, const Material* mat, const Shadow* shadow) noexcept {
-    const Illumination* illum = obj.GetExtension<Illumination>();
-    if (!illum && mat) {
-        illum = mat->GetExtension<Illumination>();
-    }
+    const Illumination* illum = ResolveIllumination(obj, mat);
     const Color3f matColor = mat ? mat->baseColor : Color3f{1.0f, 1.0f, 1.0f};
     const Vec3 linearBase = SrgbToLinearVec3({
         matColor.r * obj.colorTint.r,
@@ -80,10 +82,7 @@ GpuObjectData PackObjectData(const ResourceStore3D& resources, const Object3D& o
 
 namespace {
 bool IsTranslucent(const Object3D& obj, const Material* mat) noexcept {
-    const Illumination* illum = obj.GetExtension<Illumination>();
-    if (!illum && mat) {
-        illum = mat->GetExtension<Illumination>();
-    }
+    const Illumination* illum = ResolveIllumination(obj, mat);
     return illum && illum->opacity < 0.995f;
 }
 
@@ -931,14 +930,6 @@ GpuSceneConstants SceneFrameBuilder3D::BuildWorldSceneConstants(const SceneFrame
         0.0f,
     };
     return sceneData;
-}
-
-bool IsTranslucent(const Object3D& obj, const Material* mat) noexcept {
-    const Illumination* illum = obj.GetExtension<Illumination>();
-    if (!illum && mat) {
-        illum = mat->GetExtension<Illumination>();
-    }
-    return illum && illum->opacity < 0.995f;
 }
 
 } // namespace gck::detail3d

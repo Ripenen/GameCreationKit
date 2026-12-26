@@ -1,4 +1,5 @@
 #include "mid/SceneRenderer3D.hpp"
+#include "mid/Animation.hpp"
 #include <NRIAgilitySDK.h>
 
 #include <algorithm>
@@ -122,11 +123,23 @@ int main(int argc, char**) try {
     Require(renderer->UnloadTexture(surface.albedoMap), "Unload albedo failed");
     surface.albedoMap = {};
     red->baseColor = {.96f, .12f, .09f};
+    renderer->SetRenderMode(RenderMode3D::PathTracing);
+    draw(1, "pt-msaa.rgba");
+    renderer->SetRenderMode(RenderMode3D::RayTracing);
     renderer->SetMsaaMode(MsaaMode::Off);
     renderer->Warmup(Capture::size, nri::Format::RGBA8_UNORM);
     Require(renderer->SetRenderMode(RenderMode3D::PathTracing), "PT unavailable");
+    renderer->SetPathTracingDenoising(false);
+    auto raw = draw(1, "raw.rgba");
+    auto raw2 = draw(2, "raw2.rgba");
+    renderer->SetPathTracingDenoising(true);
+    renderer->SetRenderMode(RenderMode3D::RayTracing);
+    renderer->SetRenderMode(RenderMode3D::PathTracing);
     auto first = draw(1, "first.rgba");
-    for (unsigned i = 2; i < 32; ++i)
+    renderer->SetPathTracingDenoising(false);
+    Require(draw(2, "after-filter.rgba") == raw2, "Filter changed the sample history");
+    renderer->SetPathTracingDenoising(true);
+    for (unsigned i = 3; i < 32; ++i)
         draw(i);
     auto pt = draw(32, "pt.rgba");
     Require(pt != first && pt != rt, "PT accumulation missing");
@@ -140,6 +153,8 @@ int main(int argc, char**) try {
         }
         return total;
     };
+    std::printf("Spatial variation: raw %llu, filtered %llu, 32 spp %llu\n", noise(raw), noise(first), noise(pt));
+    Require(noise(first) < noise(raw), "Denoising did not reduce spatial noise");
     Require(noise(pt) < noise(first), "Accumulation did not reduce spatial noise");
     if (argc > 1) {
         for (unsigned i = 33; i < 256; ++i)
@@ -163,9 +178,62 @@ int main(int argc, char**) try {
     draw(1);
     lamps.clear();
     draw(1);
-    surface.opacity = .4f;
+    red->baseColor.g = .12f;
+    pbr.metallic = 0;
+    pbr.opacity = .08f;
+    auto materialFrame = [&](const char* name) {
+        for (unsigned i = 1; i < 32; ++i) draw(i);
+        return draw(32, name);
+    };
+    auto straight = materialFrame("transparent.rgba");
+    pbr.indexOfRefraction = 1.5f;
+    auto glass = materialFrame("glass.rgba");
+    Require(glass != straight, "Glass did not refract PT rays");
+    renderer->SetRenderMode(RenderMode3D::RayTracing);
+    auto rtGlass = draw(1, "rt-glass.rgba");
+    pbr.indexOfRefraction = 1.333f;
+    Require(draw(1, "rt-water.rgba") != rtGlass, "RT ignored water IOR");
+
+    auto mesh = BuildSphereMesh(.75f, 32, 16);
+    std::vector<SkinVertexWeights> weights(mesh.vertices.size());
+    for (size_t i = 0; i < weights.size(); ++i) {
+        const auto blend = static_cast<std::uint8_t>(255 * std::clamp(mesh.vertices[i].position.y + .5f, 0.f, 1.f));
+        weights[i].joints[1] = 1;
+        weights[i].weights[0] = 255 - blend;
+        weights[i].weights[1] = blend;
+    }
+    auto skinned = renderer->RegisterSkinnedMesh(mesh, weights);
+    Mat4 bones[2][2]{{Mat4Identity(), Mat4Identity()}, {Mat4Identity(), Mat4Identity()}};
+    for (unsigned i = 0; i < 2; ++i) {
+        objects[i].SetMesh(skinned);
+        auto& pose = objects[i].AddExtension<SkinnedPose>();
+        pose.skinMatrices = bones[i];
+        pose.jointCount = 2;
+    }
+    auto bind = draw(1, "bind.rgba");
+    Require(renderer->LastFrameStats().skinnedDispatches == 2 &&
+            renderer->LastFrameStats().skinnedVertices == 2 * mesh.vertices.size(), "Missing DXR skinning");
+    bones[0][1] = Mat4Translation({-.35f,.48f,0});
+    auto moved = draw(1, "skinned.rgba");
+    Require(moved != bind, "Skinning did not move geometry");
+    bones[0][1] = Mat4Identity();
+    Require(draw(1, "restored.rgba") == bind, "Restoring pose left stale geometry");
+    renderer->SetRenderMode(RenderMode3D::PathTracing);
+    draw(1);
+    draw(2);
+    bones[1][1] = Mat4Translation({.4f,0,0});
+    draw(1, "skinned-glass.rgba");
+    draw(2);
+    renderer->SetRenderMode(RenderMode3D::Raster);
     draw(0);
-    surface.opacity = 1;
+    renderer->SetRenderMode(RenderMode3D::PathTracing);
+    draw(1);
+    for (auto& obj : objects) {
+        obj.RemoveExtension<SkinnedPose>();
+        obj.SetMesh(sphere);
+    }
+    pbr.opacity = 1;
+    Require(renderer->UnregisterMesh(skinned), "Could not retire skinned mesh");
     draw(1);
     Require(renderer->UnregisterMesh(sphere), "Could not retire shared mesh");
     auto replacement = renderer->RegisterMesh(BuildCubeMesh(1.3f));

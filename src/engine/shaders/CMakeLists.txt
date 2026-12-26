@@ -82,7 +82,7 @@ endfunction()
 gck_add_shader_batch(
     SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/RayTracing.hlsl"
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/CommonMath.hlsli"
-    ENTRIES "RayTracingPS|ps_6_5|PixelMain"
+    ENTRIES "RayTracingPS|ps_6_5|PixelMain" "DenoisePS|ps_6_5|DenoiseMain"
 )
 
 gck_add_shader_batch(

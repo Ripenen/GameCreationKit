@@ -189,6 +189,7 @@ struct SceneRenderer3D::Impl final {
     StaticSceneBvh3D staticBvh;
     RenderMode3D mode = RenderMode3D::Raster;
     std::unique_ptr<RayTracingPass3D> rays;
+    bool denoisePaths = true;
 
     std::vector<IHdrRenderPass3D*> customHdrPasses;
     IPresentPass3D* presentPass = nullptr;
@@ -220,6 +221,10 @@ bool SceneRenderer3D::SupportsRayTracing() const noexcept {
 }
 
 RenderMode3D SceneRenderer3D::GetRenderMode() const noexcept { return impl_->mode; }
+
+void SceneRenderer3D::SetPathTracingDenoising(bool enabled) noexcept {
+    impl_->denoisePaths = enabled;
+}
 
 bool SceneRenderer3D::SetRenderMode(RenderMode3D mode) {
     if (mode == impl_->mode) return true;
@@ -558,7 +563,7 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
             auto& post = *impl_->postProcessPass;
             if (impl_->rays->Record(commands, impl_->mode, camera, light, localLights, impl_->atmosphere, objects,
                     impl_->staticBvh.Items(), *impl_->resources, *impl_->pipelines.MaterialTextureSet(),
-                    post, impl_->lastStats)) {
+                    impl_->skinningPass, impl_->pipelines.DescriptorPool(), impl_->denoisePaths, post, impl_->lastStats)) {
                 impl_->lastView = camera.ViewMatrix();
                 impl_->lastInvView = Mat4Inverse(impl_->lastView);
                 impl_->lastProj = camera.ProjectionMatrix(static_cast<float>(viewport.width)/viewport.height);
@@ -575,6 +580,7 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
             }
         }
         impl_->rays->ResetHistory();
+        if (impl_->skinningPass) impl_->skinningPass->ResetFrame();
     }
 
     if (impl_->iblDirty || !impl_->ibl->IsInitialized()) {

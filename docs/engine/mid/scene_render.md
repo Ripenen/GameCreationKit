@@ -76,6 +76,7 @@
 **Пространство имён:** `gck`  
 **Ключевые типы / макросы:**
 - `Illumination` — расширение `Material`: параметры Metallic-Roughness PBR (`metallic`, `roughness`, `ao`, `normalStrength`, `emissive`, `uvScale`, `opacity` для полупрозрачного прохода), карты (`albedoMap`, `normalMap`, `metallicRoughnessMap`) и двухслойный slope-blend (`slopeBlendEnabled`, `slopeStartCos`, `slopeEndCos`, `slopeAlbedoMap`, `slopeNormalMap`).
+- Для прозрачности DXR задайте `opacity < 0.995f`. Поле `Illumination::indexOfRefraction` задаёт показатель преломления в пределах от 1 до 3. По умолчанию луч идёт прямо (1), для воды используйте 1.333, для стекла 1.5. Значение на объекте имеет приоритет перед материалом. Растеризация использует прежнее альфа-смешивание. Пересоберите приложение и DLL вместе из-за изменения размера `Illumination`.
 - `GlobalLight` — направленный свет солнца, интенсивность IBL, дальность CSM (`shadowMaxDistance`) и `cascadeSplitLambda`.
 - `LightType` (`enum class LightType : std::uint8_t`) — `Point = 0`, `Spot = 1`.
 - `LocalLight` — точечный или прожекторный локальный источник света для Forward+ PBR прохода (с опциональными динамическими тенями `castShadows`, `shadowBias` и смещением приоритета `float priority = 0.0f` для отбора при превышении лимита источников/слоёв теней).
@@ -225,6 +226,7 @@
 
 - `bool SupportsRayTracing() const noexcept` проверяет DXR 1.1 и Shader Model 6.5.
 - `bool SetRenderMode(RenderMode3D mode)` выбирает `Raster` (по умолчанию), `RayTracing` или `PathTracing`. Неподдерживаемый режим возвращает `false` и сохраняет предыдущий выбор. `RenderMode3D GetRenderMode() const noexcept` показывает запрошенный режим.
+- `void SetPathTracingDenoising(bool enabled) noexcept` управляет пространственным фильтром PT. Он включён по умолчанию. Переключение сохраняет накопленные выборки.
 - `LastFrameStats().accumulatedSamples` равен 0 при растеризации, 1 для RT и числу накопленных выборок для PT. После изменения структуры `RenderStats3D` пересоберите приложение вместе с DLL.
 
 ```cpp
@@ -233,7 +235,7 @@ if (renderer->SetRenderMode(gck::RenderMode3D::PathTracing)) {
 }
 ```
 
-Для [трассировки обычных мешей](../renderer3d/core_pipeline.md#dxr) используйте штатные `RegisterMesh`, `SetStaticObjects` и `RenderOffscreenPasses`. Включение режима не меняет произвольные пользовательские шейдеры вне `SceneRenderer3D`.
+Для [трассировки мешей](../renderer3d/core_pipeline.md#dxr) используйте штатные `RegisterMesh`, `SetStaticObjects` и `RenderOffscreenPasses`. Для анимации используйте `RegisterSkinnedMesh` и расширение `SkinnedPose` на объекте. Для вывода ролика зафиксируйте время и позу на все выборки одного кадра. Включение режима не меняет произвольные пользовательские шейдеры вне `SceneRenderer3D`.
 
 - `GCK_ENGINE_API static std::unique_ptr<SceneRenderer3D> Create(GpuContext& gpu, std::uint32_t initialObjectCapacity = 64)` — создаёт и инициализирует фасад и все внутренние подсистемы.
 - `GCK_ENGINE_API ~SceneRenderer3D()` — отключает `McpSceneInspector`, ждёт простоя GPU (`WaitIdle`) и освобождает `Impl` в обратном порядке зависимостей.

@@ -33,6 +33,7 @@ struct Illumination {
     float slopeEndCos = 0.86f;            // N.y where slope layer reaches 100% (~31 deg).
     TextureHandle slopeAlbedoMap{};       // sRGB RGBA8 albedo texture for steep slopes.
     TextureHandle slopeNormalMap{};       // Linear tangent-space normal map for steep slopes.
+    float indexOfRefraction = 1.0f;       // DXR translucent surfaces: 1 = straight through, water 1.333, glass 1.5.
 };
 
 // Scene-level directional (global) light, CSM range, and IBL intensity parameters.

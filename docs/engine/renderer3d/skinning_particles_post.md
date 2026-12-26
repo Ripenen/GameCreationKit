@@ -18,7 +18,8 @@ Compute-скиннинг, рендеринг 3D-частиц, SSAO/Bloom/Tonemap
 - `~SkinningPass3D() = default` — RAII-освобождение через `GpuRingBuffer` и `NriUnique`.
 - `void ResetFrame() noexcept` — очищает списки скиннинга и таблицу дедупликации палитр без освобождения памяти.
 - `std::uint32_t QueueSkinning(const GpuMesh& mesh, const Mat4* skinMatrices, std::uint32_t jointCount)` — ставит скиннинг меша в очередь и возвращает базовое смещение вершин в выходном буфере.
-- `void UploadAndDispatch(nri::CommandBuffer& commands, std::uint32_t frameSlot, const ResourceStore3D& resources)` — загружает матрицы костей в `boneRing_`, обновляет дескрипторы при смене ревизии `ResourceStore3D` или реаллокации буфера, выполняет `CmdDispatch` группами по 64 потока и переводит выходной буфер в `VERTEX_BUFFER`.
+- `void UploadAndDispatch(nri::CommandBuffer& commands, std::uint32_t frameSlot, const ResourceStore3D& resources, bool forDxr = false)` — загружает матрицы костей в `boneRing_`, обновляет дескрипторы при смене ревизии `ResourceStore3D` или реаллокации буфера, выполняет `CmdDispatch` группами по 64 потока и переводит выходной буфер в `VERTEX_BUFFER` для растеризации или в `SHADER_RESOURCE` для сборки BLAS и чтения в пиксельном шейдере DXR.
+- `nri::Descriptor* OutputVertexSrv(std::uint32_t slot) const noexcept` возвращает SRV деформированных вершин после диспетчеризации на устройствах с DXR 1.1.
 - `nri::Buffer* OutputVertexBuffer(std::uint32_t frameSlot) const noexcept`, `std::uint32_t DispatchedMeshCount() const noexcept`, `std::uint32_t DispatchedVertexCount() const noexcept` — выходной буфер и статистика скиннинга за кадр.
 
 ---

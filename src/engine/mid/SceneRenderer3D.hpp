@@ -112,6 +112,7 @@ public:
     GCK_ENGINE_API std::uint32_t MaterialTextureCapacity() const noexcept;
     GCK_ENGINE_API bool SupportsRayTracing() const noexcept;
     GCK_ENGINE_API bool SetRenderMode(RenderMode3D mode);
+    GCK_ENGINE_API void SetPathTracingDenoising(bool enabled) noexcept;
     GCK_ENGINE_API RenderMode3D GetRenderMode() const noexcept;
 
     SceneRenderer3D(const SceneRenderer3D&) = delete;
