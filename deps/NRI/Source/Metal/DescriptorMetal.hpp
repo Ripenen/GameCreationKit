@@ -16,7 +16,7 @@ NRI_VALIDATE_ARRAY(g_TextureViewTypes);
 
 // 1D textures are height-one 2D textures (see "NRI.metal")
 static inline MTL::TextureType GetTextureViewType(TextureView type, const TextureDesc& textureDesc) {
-    const MTL::TextureType viewType = g_TextureViewTypes[(size_t)type];
+    MTL::TextureType viewType = g_TextureViewTypes[(size_t)type];
 
     if (viewType == MTL::TextureType2D && textureDesc.type == TextureType::TEXTURE_3D)
         return MTL::TextureType3D;
@@ -70,6 +70,28 @@ DescriptorMetal::~DescriptorMetal() {
         m_Sampler->release();
 }
 
+void DescriptorMetal::WriteEntry(void* dst) const {
+    // Layout matches "IRDescriptorTableSetBufferView/Texture/Sampler" (see "NRI.metal")
+    DescriptorEntryMetal entry = {};
+
+    if (m_Sampler) {
+        entry.bufferAddress = m_Sampler->gpuResourceID()._impl;
+        memcpy(&entry.metadata, &m_SamplerBias, sizeof(m_SamplerBias));
+    } else {
+        MTL::Buffer* buffer = GetBuffer();
+        if (buffer) {
+            entry.bufferAddress = buffer->gpuAddress() + m_BufferOffset;
+            entry.metadata = (m_BufferSize & 0xFFFFFFFFull) | (uint64_t(m_TextureViewOffset) << 32) | (uint64_t(m_TypedBuffer) << 63);
+        }
+
+        MTL::Texture* texture = GetTexture();
+        if (texture)
+            entry.resourceId = texture->gpuResourceID()._impl;
+    }
+
+    memcpy(dst, &entry, sizeof(entry));
+}
+
 Result DescriptorMetal::Create(const BufferViewDesc& desc) {
     m_Buffer = (BufferMetal*)desc.buffer;
     m_BufferOffset = desc.offset;
@@ -83,12 +105,11 @@ Result DescriptorMetal::Create(const BufferViewDesc& desc) {
     // Texture buffers need an aligned offset. The remainder is passed in elements via descriptor metadata ("textureViewOffsetInElements")
     MTL::Device* device = m_Device.GetNativeObject();
     MTL::Buffer* buffer = m_Buffer->GetNativeObject();
-    const MTL::PixelFormat format = GetPixelFormatMetal(desc.format);
-    const uint64_t stride = GetFormatProps(desc.format).stride;
-    const uint64_t alignedOffset = desc.offset & ~(device->minimumTextureBufferAlignmentForPixelFormat(format) - 1);
-    const uint64_t padding = desc.offset - alignedOffset;
-    const uint64_t elementNum = (padding + m_BufferSize) / stride;
-
+    MTL::PixelFormat format = GetPixelFormatMetal(desc.format);
+    uint64_t stride = GetFormatProps(desc.format).stride;
+    uint64_t alignedOffset = AlignDown(desc.offset, device->minimumTextureBufferAlignmentForPixelFormat(format));
+    uint64_t padding = desc.offset - alignedOffset;
+    uint64_t elementNum = (padding + m_BufferSize) / stride;
     uint64_t bytesPerRow = Align(elementNum * stride, device->minimumLinearTextureAlignmentForPixelFormat(format));
 
     if (alignedOffset + bytesPerRow > buffer->length())
@@ -126,7 +147,7 @@ Result DescriptorMetal::Create(const TextureViewDesc& desc) {
         return Result::SUCCESS;
 
     // Use the parent texture for attachments. "CommandBufferMetal" applies mip and slice offsets in the render pass, a subresource view would apply them twice
-    const bool attachment = desc.type == TextureView::COLOR_ATTACHMENT || desc.type == TextureView::DEPTH_STENCIL_ATTACHMENT || desc.type == TextureView::SHADING_RATE_ATTACHMENT;
+    bool attachment = desc.type == TextureView::COLOR_ATTACHMENT || desc.type == TextureView::DEPTH_STENCIL_ATTACHMENT || desc.type == TextureView::SHADING_RATE_ATTACHMENT;
     MTL::PixelFormat format = desc.format == Format::UNKNOWN ? texture->pixelFormat() : GetPixelFormatMetal(desc.format);
 
     if (attachment) {
@@ -141,18 +162,18 @@ Result DescriptorMetal::Create(const TextureViewDesc& desc) {
     if (format == MTL::PixelFormatDepth32Float_Stencil8 && desc.planes == PlaneBits::STENCIL)
         format = MTL::PixelFormatX32_Stencil8;
 
-    const NS::UInteger mipNum = desc.mipNum == REMAINING ? texture->mipmapLevelCount() - desc.mipOffset : desc.mipNum;
+    NS::UInteger mipNum = m_TextureViewDesc.mipNum == REMAINING ? texture->mipmapLevelCount() - desc.mipOffset : m_TextureViewDesc.mipNum;
 
     // 3D shader views expose the whole depth of the selected mips, "layer" and "slice" ranges don't apply (Metal requires slice range {0, 1})
     NS::Range layers = NS::Range(0, 1);
 
     if (texture->textureType() != MTL::TextureType3D) {
-        const NS::UInteger layerNum = desc.layerNum == REMAINING ? texture->arrayLength() - desc.layerOffset : desc.layerNum;
+        NS::UInteger layerNum = desc.layerNum == REMAINING ? texture->arrayLength() - desc.layerOffset : desc.layerNum;
         layers = NS::Range(desc.layerOffset, layerNum);
     }
 
-    const MTL::TextureType type = GetTextureViewType(desc.type, m_Texture->GetDesc());
-    const MTL::TextureSwizzleChannels swizzle = MTL::TextureSwizzleChannels::Make(
+    MTL::TextureType type = GetTextureViewType(desc.type, m_Texture->GetDesc());
+    MTL::TextureSwizzleChannels swizzle = MTL::TextureSwizzleChannels::Make(
         GetTextureSwizzle(desc.components.r, MTL::TextureSwizzleRed),
         GetTextureSwizzle(desc.components.g, MTL::TextureSwizzleGreen),
         GetTextureSwizzle(desc.components.b, MTL::TextureSwizzleBlue),
@@ -178,8 +199,9 @@ Result DescriptorMetal::Create(const SamplerDesc& desc) {
     d->setNormalizedCoordinates(!desc.unnormalizedCoordinates);
     d->setSupportArgumentBuffers(true);
 
-    const bool usesBorder = desc.addressModes.u == AddressMode::CLAMP_TO_BORDER || desc.addressModes.v == AddressMode::CLAMP_TO_BORDER || desc.addressModes.w == AddressMode::CLAMP_TO_BORDER;
-
+    bool usesBorder = desc.addressModes.u == AddressMode::CLAMP_TO_BORDER
+        || desc.addressModes.v == AddressMode::CLAMP_TO_BORDER
+        || desc.addressModes.w == AddressMode::CLAMP_TO_BORDER;
     if (usesBorder) {
         if (IsBorderColor(desc, 1.0f, 1.0f, 1.0f, 1.0f))
             d->setBorderColor(MTL::SamplerBorderColorOpaqueWhite);
@@ -214,6 +236,29 @@ Result DescriptorMetal::Create(const AccelerationStructureMetal& accelerationStr
     return Result::SUCCESS;
 }
 
+Format DescriptorMetal::GetFormat() const {
+    return m_Format;
+}
+
+uint64_t DescriptorMetal::GetBufferOffset() const {
+    return m_BufferOffset;
+}
+
+uint64_t DescriptorMetal::GetBufferSize() const {
+    return m_BufferSize;
+}
+
+uint64_t DescriptorMetal::GetNativeObject() const {
+    if (m_Sampler)
+        return uint64_t(m_Sampler);
+
+    MTL::Texture* texture = GetTexture();
+    if (texture)
+        return uint64_t(texture);
+
+    return uint64_t(GetBuffer());
+}
+
 DeviceMetal& DescriptorMetal::GetDevice() const {
     return m_Device;
 }
@@ -235,56 +280,8 @@ MTL::Texture* DescriptorMetal::GetTexture() const {
     return m_Texture->IsDrawable() ? m_Texture->GetDrawableView(GetPixelFormatMetal(m_Format)) : m_Texture->GetNativeObject();
 }
 
-uint64_t DescriptorMetal::GetBufferOffset() const {
-    return m_BufferOffset;
-}
-
-uint64_t DescriptorMetal::GetBufferSize() const {
-    return m_BufferSize;
-}
-
 const TextureViewDesc& DescriptorMetal::GetTextureViewDesc() const {
     return m_TextureViewDesc;
-}
-
-Format DescriptorMetal::GetFormat() const {
-    return m_Format;
-}
-
-uint64_t DescriptorMetal::GetNativeObject() const {
-    if (m_Sampler)
-        return uint64_t(m_Sampler);
-
-    MTL::Texture* texture = GetTexture();
-
-    if (texture)
-        return uint64_t(texture);
-
-    return uint64_t(GetBuffer());
-}
-
-void DescriptorMetal::WriteEntry(void* dst) const {
-    // Layout matches "IRDescriptorTableSetBufferView/Texture/Sampler" (see "NRI.metal")
-    DescriptorEntryMetal entry = {};
-
-    if (m_Sampler) {
-        entry.bufferAddress = m_Sampler->gpuResourceID()._impl;
-        memcpy(&entry.metadata, &m_SamplerBias, sizeof(m_SamplerBias));
-    } else {
-        MTL::Buffer* buffer = GetBuffer();
-
-        if (buffer) {
-            entry.bufferAddress = buffer->gpuAddress() + m_BufferOffset;
-            entry.metadata = (m_BufferSize & 0xFFFFFFFFull) | (uint64_t(m_TextureViewOffset) << 32) | (uint64_t(m_TypedBuffer) << 63);
-        }
-
-        MTL::Texture* texture = GetTexture();
-
-        if (texture)
-            entry.resourceId = texture->gpuResourceID()._impl;
-    }
-
-    memcpy(dst, &entry, sizeof(entry));
 }
 
 NRI_INLINE void DescriptorMetal::SetDebugName(const char* name) {

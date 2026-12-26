@@ -1,14 +1,5 @@
 // © 2021 NVIDIA Corporation
 
-MultiThreadProtection::MultiThreadProtection(DeviceD3D11& device)
-    : device(device) {
-    device.EnterCriticalSection();
-}
-
-MultiThreadProtection::~MultiThreadProtection() {
-    device.LeaveCriticalSection();
-}
-
 static inline D3D11_TEXTURE_ADDRESS_MODE GetAddressMode(AddressMode mode) {
     return (D3D11_TEXTURE_ADDRESS_MODE)(D3D11_TEXTURE_ADDRESS_WRAP + (uint32_t)mode);
 }
@@ -207,6 +198,7 @@ bool nri::GetTextureDesc(const TextureD3D11Desc& textureD3D11Desc, TextureDesc& 
         return false;
 
     uint32_t bindFlags = 0;
+    uint32_t miscFlags = 0;
     D3D11_USAGE usage = D3D11_USAGE_DEFAULT;
     if (type == D3D11_RESOURCE_DIMENSION_TEXTURE1D) {
         ID3D11Texture1D* texture = (ID3D11Texture1D*)resource;
@@ -223,6 +215,7 @@ bool nri::GetTextureDesc(const TextureD3D11Desc& textureD3D11Desc, TextureDesc& 
         textureDesc.format = DXGIFormatToNRIFormat(desc.Format);
 
         bindFlags = desc.BindFlags;
+        miscFlags = desc.MiscFlags;
         usage = desc.Usage;
     } else if (type == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
         ID3D11Texture2D* texture = (ID3D11Texture2D*)resource;
@@ -239,6 +232,7 @@ bool nri::GetTextureDesc(const TextureD3D11Desc& textureD3D11Desc, TextureDesc& 
         textureDesc.format = DXGIFormatToNRIFormat(desc.Format);
 
         bindFlags = desc.BindFlags;
+        miscFlags = desc.MiscFlags;
         usage = desc.Usage;
     } else if (type == D3D11_RESOURCE_DIMENSION_TEXTURE3D) {
         ID3D11Texture3D* texture = (ID3D11Texture3D*)resource;
@@ -255,10 +249,13 @@ bool nri::GetTextureDesc(const TextureD3D11Desc& textureD3D11Desc, TextureDesc& 
         textureDesc.format = DXGIFormatToNRIFormat(desc.Format);
 
         bindFlags = desc.BindFlags;
+        miscFlags = desc.MiscFlags;
         usage = desc.Usage;
     }
 
-    if (usage == D3D11_USAGE_DEFAULT)
+    if (miscFlags & D3D11_RESOURCE_MISC_TILED)
+        textureDesc.usage |= TextureUsageBits::SPARSE;
+    else if (usage == D3D11_USAGE_DEFAULT)
         textureDesc.usage |= TextureUsageBits::HOST_TRANSFER;
 
     if (bindFlags & D3D11_BIND_RENDER_TARGET)
@@ -308,6 +305,8 @@ bool nri::GetBufferDesc(const BufferD3D11Desc& bufferD3D11Desc, BufferDesc& buff
         bufferDesc.usage |= BufferUsageBits::SHADER_RESOURCE_STORAGE;
     if (desc.MiscFlags & D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS)
         bufferDesc.usage |= BufferUsageBits::ARGUMENT;
+    if (desc.MiscFlags & D3D11_RESOURCE_MISC_TILED)
+        bufferDesc.usage |= BufferUsageBits::SPARSE;
 
     return true;
 }
@@ -318,7 +317,6 @@ uint32_t nri::ConvertPriority(float priority) {
 
     float p = priority * 0.5f + 0.5f;
     float level = 0.0f;
-
     uint32_t result = 0;
     if (p < 0.2f) {
         result = DXGI_RESOURCE_PRIORITY_MINIMUM;
@@ -344,4 +342,13 @@ uint32_t nri::ConvertPriority(float priority) {
     result |= bonus;
 
     return result;
+}
+
+MultiThreadProtection::MultiThreadProtection(DeviceD3D11& device)
+    : device(device) {
+    device.EnterCriticalSection();
+}
+
+MultiThreadProtection::~MultiThreadProtection() {
+    device.LeaveCriticalSection();
 }

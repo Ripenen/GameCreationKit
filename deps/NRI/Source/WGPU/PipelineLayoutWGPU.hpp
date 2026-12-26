@@ -17,7 +17,7 @@ static inline void FillLayoutEntry(WGPUBindGroupLayoutEntry& entry, DescriptorTy
             break;
         case DescriptorType::TEXTURE:
         case DescriptorType::INPUT_ATTACHMENT:
-            // TODO: NRI input attachments are not native WebGPU subpass inputs; keep "shaderFeatures.inputAttachments = false".
+            // TODO: NRI input attachments are not native WebGPU subpass inputs; keep "shaderFeatures.inputAttachments = false"
             entry.texture.sampleType = textureSampleType;
             entry.texture.viewDimension = textureViewDimension;
             entry.texture.multisampled = textureMultisampled;
@@ -49,7 +49,11 @@ static inline void FillLayoutEntry(WGPUBindGroupLayoutEntry& entry, const Descri
 }
 
 static bool IsDynamicOffsetRootDescriptor(DescriptorType descriptorType) {
-    return descriptorType == DescriptorType::CONSTANT_BUFFER || descriptorType == DescriptorType::BUFFER || descriptorType == DescriptorType::STORAGE_BUFFER || descriptorType == DescriptorType::STRUCTURED_BUFFER || descriptorType == DescriptorType::STORAGE_STRUCTURED_BUFFER;
+    return descriptorType == DescriptorType::CONSTANT_BUFFER
+        || descriptorType == DescriptorType::BUFFER
+        || descriptorType == DescriptorType::STORAGE_BUFFER
+        || descriptorType == DescriptorType::STRUCTURED_BUFFER
+        || descriptorType == DescriptorType::STORAGE_STRUCTURED_BUFFER;
 }
 
 static std::array<uint32_t, (size_t)DescriptorType::MAX_NUM> GetBindingOffsets(const DeviceWGPU& device, const PipelineLayoutDesc& pipelineLayoutDesc) {
@@ -165,7 +169,7 @@ static WGPUTextureViewDimension GetStorageTextureViewDimensionFromSpirv(uint32_t
 
 static const char* FindToken(const char* begin, const char* end, const char* token) {
     size_t tokenLength = strlen(token);
-    if (!tokenLength || end - begin < (ptrdiff_t)tokenLength)
+    if (!tokenLength || (end - begin) < (ptrdiff_t)tokenLength)
         return nullptr;
 
     for (const char* it = begin; it <= end - tokenLength; it++) {
@@ -178,7 +182,7 @@ static const char* FindToken(const char* begin, const char* end, const char* tok
 
 static const char* FindTokenReverse(const char* begin, const char* end, const char* token) {
     size_t tokenLength = strlen(token);
-    if (!tokenLength || end - begin < (ptrdiff_t)tokenLength)
+    if (!tokenLength || (end - begin) < (ptrdiff_t)tokenLength)
         return nullptr;
 
     for (const char* it = end - tokenLength; it >= begin; it--) {
@@ -345,7 +349,7 @@ static void AddTextureBinding(TextureBindingWGPU* textureBindings, uint32_t& tex
 }
 
 static void ReflectTexturesFromWgsl(const ShaderDesc& shaderDesc, TextureBindingWGPU* textureBindings, uint32_t& textureBindingNum, uint32_t textureBindingMaxNum) {
-    // TODO: This is a small source parser, not full WGSL reflection. It intentionally recognizes only direct texture declarations.
+    // TODO: use WGSL reflection to handle more than direct texture declarations
     const char* source = (const char*)shaderDesc.bytecode;
     if (!source || shaderDesc.size == 0)
         return;
@@ -493,10 +497,10 @@ static void ReflectTextures(DeviceWGPU& device, const ShaderDesc& shaderDesc, Te
     uint32_t wordNum = (uint32_t)(shaderDesc.size / sizeof(uint32_t));
     if (!code || wordNum < 5 || code[0] != 0x07230203) {
         ReflectTexturesFromWgsl(shaderDesc, textureBindings, textureBindingNum, textureBindingMaxNum);
+
         return;
     }
 
-    // TODO: SPIR-V reflection is intentionally minimal and extracts only texture binding metadata needed by WGPU bind-group layouts.
     struct TypeInfo {
         DescriptorType type = DescriptorType::MAX_NUM;
         uint32_t imageFormat = 0;
@@ -540,7 +544,7 @@ static void ReflectTextures(DeviceWGPU& device, const ShaderDesc& shaderDesc, Te
         uint32_t count = instruction >> 16;
         const uint32_t* operands = code + word + 1;
 
-        if (count == 0 || word + count > wordNum)
+        if (count == 0 || (word + count) > wordNum)
             break;
 
         if (op == 21 && count >= 4) {
@@ -681,6 +685,7 @@ static void CopyPipelineSetMappings(const Vector<DescriptorSetMappingWGPU>& srcM
 
     for (const DescriptorSetMappingWGPU& srcMapping : srcMappings) {
         dstMappings.emplace_back(allocator);
+
         DescriptorSetMappingWGPU& dstMapping = dstMappings.back();
         dstMapping.bindGroupIndex = srcMapping.bindGroupIndex;
         dstMapping.layoutVersion = srcMapping.layoutVersion;
@@ -690,9 +695,11 @@ static void CopyPipelineSetMappings(const Vector<DescriptorSetMappingWGPU>& srcM
             rangeNum += srcRange.isArray ? 1 : srcRange.descriptorNum;
 
         dstMapping.ranges.reserve(rangeNum);
+
         for (const DescriptorRangeMappingWGPU& srcRange : srcMapping.ranges) {
             if (srcRange.isArray) {
                 dstMapping.ranges.push_back(srcRange);
+
                 continue;
             }
 
@@ -724,15 +731,28 @@ PipelineLayoutWGPU::~PipelineLayoutWGPU() {
     }
 }
 
-const DescriptorSetMappingWGPU& PipelineLayoutWGPU::GetDescriptorSetMapping(uint32_t setIndex) const {
-    return m_SetMappings[setIndex];
+bool PipelineLayoutWGPU::HasBindGroup(uint32_t bindGroupIndex, WGPUShaderStage visibility) const {
+    for (const DescriptorSetMappingWGPU& mapping : m_SetMappings) {
+        if (mapping.bindGroupIndex != bindGroupIndex)
+            continue;
+
+        for (const DescriptorRangeMappingWGPU& range : mapping.ranges) {
+            if (range.visibility & visibility)
+                return true;
+        }
+    }
+
+    if (bindGroupIndex == m_RootSamplerGroupIndex)
+        return m_RootSamplerLayout != nullptr;
+
+    return false;
 }
 
 Result PipelineLayoutWGPU::Create(const PipelineLayoutDesc& pipelineLayoutDescInput) {
     PipelineLayoutDesc pipelineLayoutDesc = pipelineLayoutDescInput;
     pipelineLayoutDesc.shaderStages = GetEffectiveShaderStages(pipelineLayoutDesc.shaderStages);
 
-    const auto bindingOffsets = GetBindingOffsets(m_Device, pipelineLayoutDesc);
+    auto bindingOffsets = GetBindingOffsets(m_Device, pipelineLayoutDesc);
 
     WGPUBindGroupLayoutDescriptor emptyLayoutDesc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
     m_EmptyBindGroupLayout = wgpuDeviceCreateBindGroupLayout(m_Device, &emptyLayoutDesc);
@@ -741,6 +761,7 @@ Result PipelineLayoutWGPU::Create(const PipelineLayoutDesc& pipelineLayoutDescIn
 
     m_ImmediateDataSize = 0;
     m_RootConstantOffsets.resize(pipelineLayoutDesc.rootConstantNum);
+
     for (uint32_t i = 0; i < pipelineLayoutDesc.rootConstantNum; i++) {
         m_RootConstantOffsets[i] = m_ImmediateDataSize;
         m_ImmediateDataSize += pipelineLayoutDesc.rootConstants[i].size;
@@ -754,6 +775,7 @@ Result PipelineLayoutWGPU::Create(const PipelineLayoutDesc& pipelineLayoutDescIn
 
     m_BindGroupLayouts.resize(bindGroupNum);
     m_SetMappings.reserve(pipelineLayoutDesc.descriptorSetNum);
+
     for (uint32_t i = 0; i < pipelineLayoutDesc.descriptorSetNum; i++)
         m_SetMappings.emplace_back(m_Device.GetStdAllocator());
 
@@ -763,6 +785,7 @@ Result PipelineLayoutWGPU::Create(const PipelineLayoutDesc& pipelineLayoutDescIn
         mapping.ranges.resize(set.rangeNum);
         mapping.bindGroupIndex = set.registerSpace;
 
+        // TODO: reproduce the unexpected wgpu-native behavior with fixed-size binding arrays before gating them on per-type features
         uint32_t entryNum = 0;
         uint32_t arrayNum = 0;
         for (uint32_t j = 0; j < set.rangeNum; j++) {
@@ -832,6 +855,7 @@ Result PipelineLayoutWGPU::Create(const PipelineLayoutDesc& pipelineLayoutDescIn
             range.descriptorType = DescriptorType::SAMPLER;
             range.shaderStages = GetEffectiveShaderStages(rootSampler.shaderStages, pipelineLayoutDesc.shaderStages);
             FillLayoutEntry(entries[i], range, binding);
+
             if (rootSampler.desc.compareOp != CompareOp::NONE)
                 entries[i].sampler.type = WGPUSamplerBindingType_Comparison;
 
@@ -843,7 +867,7 @@ Result PipelineLayoutWGPU::Create(const PipelineLayoutDesc& pipelineLayoutDescIn
             samplerDesc.minFilter = GetFilterMode(rootSampler.desc.filters.min);
             samplerDesc.mipmapFilter = GetMipmapFilterMode(rootSampler.desc.filters.mip);
             samplerDesc.lodMinClamp = rootSampler.desc.mipMin;
-            samplerDesc.lodMaxClamp = rootSampler.desc.mipMax == 0.0f ? 1000.0f : rootSampler.desc.mipMax;
+            samplerDesc.lodMaxClamp = rootSampler.desc.mipMax;
             samplerDesc.compare = GetCompareFunction(rootSampler.desc.compareOp);
             samplerDesc.maxAnisotropy = std::max<uint16_t>(rootSampler.desc.anisotropy, 1);
             WGPUSampler sampler = wgpuDeviceCreateSampler(m_Device, &samplerDesc);
@@ -925,63 +949,6 @@ Result PipelineLayoutWGPU::Create(const PipelineLayoutDesc& pipelineLayoutDescIn
     return Result::SUCCESS;
 }
 
-Result PipelineLayoutWGPU::UpdateTextureBindings(Vector<DescriptorSetMappingWGPU>& setMappings, const ShaderDesc* shaderDescs, uint32_t shaderDescNum) const {
-    uint32_t textureBindingMaxNum = 0;
-    for (uint32_t i = 0; i < shaderDescNum; i++)
-        textureBindingMaxNum += (uint32_t)std::max<size_t>(shaderDescs[i].size, 1);
-
-    Scratch<TextureBindingWGPU> textureBindings = NRI_ALLOCATE_SCRATCH(m_Device, TextureBindingWGPU, textureBindingMaxNum);
-    uint32_t textureBindingNum = 0;
-    for (uint32_t i = 0; i < shaderDescNum; i++)
-        ReflectTextures(m_Device, shaderDescs[i], textureBindings, textureBindingNum, textureBindingMaxNum);
-
-    for (uint32_t i = 0; i < textureBindingNum; i++) {
-        const TextureBindingWGPU& textureBinding = textureBindings[i];
-        for (DescriptorSetMappingWGPU& mapping : setMappings) {
-            if (mapping.bindGroupIndex != textureBinding.set)
-                continue;
-
-            for (DescriptorRangeMappingWGPU& range : mapping.ranges) {
-                if (textureBinding.binding < range.bindingBase || textureBinding.binding >= range.bindingBase + range.descriptorNum)
-                    continue;
-
-                if ((range.type == DescriptorType::TEXTURE || range.type == DescriptorType::INPUT_ATTACHMENT) && textureBinding.type == DescriptorType::TEXTURE) {
-                    if (range.textureSampleType != textureBinding.sampleType || range.textureViewDimension != textureBinding.viewDimension || range.textureMultisampled != textureBinding.multisampled) {
-                        range.textureSampleType = textureBinding.sampleType;
-                        range.textureViewDimension = textureBinding.viewDimension;
-                        range.textureMultisampled = textureBinding.multisampled;
-                    }
-                } else if (range.type == DescriptorType::STORAGE_TEXTURE && textureBinding.type == DescriptorType::STORAGE_TEXTURE) {
-                    if (range.storageTextureFormat != textureBinding.format || range.storageTextureViewDimension != textureBinding.viewDimension || range.storageTextureAccess != textureBinding.access) {
-                        range.storageTextureFormat = textureBinding.format;
-                        range.storageTextureViewDimension = textureBinding.viewDimension;
-                        range.storageTextureAccess = textureBinding.access;
-                    }
-                }
-            }
-        }
-    }
-
-    return Result::SUCCESS;
-}
-
-bool PipelineLayoutWGPU::HasBindGroup(uint32_t bindGroupIndex, WGPUShaderStage visibility) const {
-    for (const DescriptorSetMappingWGPU& mapping : m_SetMappings) {
-        if (mapping.bindGroupIndex != bindGroupIndex)
-            continue;
-
-        for (const DescriptorRangeMappingWGPU& range : mapping.ranges) {
-            if (range.visibility & visibility)
-                return true;
-        }
-    }
-
-    if (bindGroupIndex == m_RootSamplerGroupIndex)
-        return m_RootSamplerLayout != nullptr;
-
-    return false;
-}
-
 Result PipelineLayoutWGPU::CreatePipelineLayout(const ShaderDesc* shaderDescs, uint32_t shaderDescNum, WGPUShaderStage visibility, Vector<DescriptorSetMappingWGPU>& setMappings, WGPUPipelineLayout& pipelineLayout) const {
     CopyPipelineSetMappings(m_SetMappings, setMappings, m_Device.GetStdAllocator());
 
@@ -1050,10 +1017,57 @@ Result PipelineLayoutWGPU::CreatePipelineLayout(const ShaderDesc* shaderDescs, u
     WGPUPipelineLayoutDescriptor desc = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
     desc.bindGroupLayoutCount = bindGroupLayoutNum;
     desc.bindGroupLayouts = bindGroupLayoutNum ? (WGPUBindGroupLayout*)bindGroupLayouts : nullptr;
-    // TODO: Immediate data is a wgpu-native feature used to emulate NRI root constants.
     desc.immediateSize = m_ImmediateDataSize;
 
     pipelineLayout = wgpuDeviceCreatePipelineLayout(m_Device, &desc);
 
     return pipelineLayout ? Result::SUCCESS : Result::FAILURE;
+}
+
+const DescriptorSetMappingWGPU& PipelineLayoutWGPU::GetDescriptorSetMapping(uint32_t setIndex) const {
+    return m_SetMappings[setIndex];
+}
+
+Result PipelineLayoutWGPU::UpdateTextureBindings(Vector<DescriptorSetMappingWGPU>& setMappings, const ShaderDesc* shaderDescs, uint32_t shaderDescNum) const {
+    uint32_t textureBindingMaxNum = 0;
+    for (uint32_t i = 0; i < shaderDescNum; i++)
+        textureBindingMaxNum += (uint32_t)std::max<size_t>(shaderDescs[i].size, 1);
+
+    Scratch<TextureBindingWGPU> textureBindings = NRI_ALLOCATE_SCRATCH(m_Device, TextureBindingWGPU, textureBindingMaxNum);
+    uint32_t textureBindingNum = 0;
+    for (uint32_t i = 0; i < shaderDescNum; i++)
+        ReflectTextures(m_Device, shaderDescs[i], textureBindings, textureBindingNum, textureBindingMaxNum);
+
+    for (uint32_t i = 0; i < textureBindingNum; i++) {
+        const TextureBindingWGPU& textureBinding = textureBindings[i];
+        for (DescriptorSetMappingWGPU& mapping : setMappings) {
+            if (mapping.bindGroupIndex != textureBinding.set)
+                continue;
+
+            for (DescriptorRangeMappingWGPU& range : mapping.ranges) {
+                if (textureBinding.binding < range.bindingBase || textureBinding.binding >= range.bindingBase + range.descriptorNum)
+                    continue;
+
+                if ((range.type == DescriptorType::TEXTURE || range.type == DescriptorType::INPUT_ATTACHMENT) && textureBinding.type == DescriptorType::TEXTURE) {
+                    if (range.textureSampleType != textureBinding.sampleType
+                        || range.textureViewDimension != textureBinding.viewDimension
+                        || range.textureMultisampled != textureBinding.multisampled) {
+                        range.textureSampleType = textureBinding.sampleType;
+                        range.textureViewDimension = textureBinding.viewDimension;
+                        range.textureMultisampled = textureBinding.multisampled;
+                    }
+                } else if (range.type == DescriptorType::STORAGE_TEXTURE && textureBinding.type == DescriptorType::STORAGE_TEXTURE) {
+                    if (range.storageTextureFormat != textureBinding.format
+                        || range.storageTextureViewDimension != textureBinding.viewDimension
+                        || range.storageTextureAccess != textureBinding.access) {
+                        range.storageTextureFormat = textureBinding.format;
+                        range.storageTextureViewDimension = textureBinding.viewDimension;
+                        range.storageTextureAccess = textureBinding.access;
+                    }
+                }
+            }
+        }
+    }
+
+    return Result::SUCCESS;
 }

@@ -89,7 +89,7 @@ static inline MTL4::AccelerationStructureDescriptor* CreateBottomLevelDescriptor
     auto* descriptor = MTL4::PrimitiveAccelerationStructureDescriptor::alloc()->init();
     descriptor->setUsage(GetAccelerationStructureUsage(flags));
 
-    const auto address = [sizing](const Buffer* buffer, uint64_t offset) -> MTL::GPUAddress {
+    auto address = [sizing](const Buffer* buffer, uint64_t offset) -> MTL::GPUAddress {
         if (sizing)
             return 1;
 
@@ -100,15 +100,13 @@ static inline MTL4::AccelerationStructureDescriptor* CreateBottomLevelDescriptor
 
     for (uint32_t i = 0; i < geometryNum; i++) {
         const BottomLevelGeometryDesc& geometry = geometries[i];
-        const bool isOpaque = (geometry.flags & BottomLevelGeometryBits::OPAQUE_GEOMETRY) != 0;
-        const bool allowDuplicateAnyHit = (geometry.flags & BottomLevelGeometryBits::NO_DUPLICATE_ANY_HIT_INVOCATION) == 0;
-
+        bool isOpaque = (geometry.flags & BottomLevelGeometryBits::OPAQUE_GEOMETRY) != 0;
+        bool allowDuplicateAnyHit = (geometry.flags & BottomLevelGeometryBits::NO_DUPLICATE_ANY_HIT_INVOCATION) == 0;
         if (geometry.type == BottomLevelGeometryType::TRIANGLES) {
             const BottomLevelTrianglesDesc& triangles = geometry.triangles;
 
             // Indexed-ness is determined by "indexNum", like in VK, to match between sizing and building
-            const bool isIndexed = triangles.indexNum != 0;
-
+            bool isIndexed = triangles.indexNum != 0;
             auto* metalGeometry = MTL4::AccelerationStructureTriangleGeometryDescriptor::alloc()->init();
             metalGeometry->setVertexBuffer(MTL4::BufferRange(address(triangles.vertexBuffer, triangles.vertexOffset)));
             metalGeometry->setVertexStride(triangles.vertexStride);
@@ -130,7 +128,6 @@ static inline MTL4::AccelerationStructureDescriptor* CreateBottomLevelDescriptor
             objects[i] = metalGeometry;
         } else {
             const BottomLevelAabbsDesc& aabbs = geometry.aabbs;
-
             auto* metalGeometry = MTL4::AccelerationStructureBoundingBoxGeometryDescriptor::alloc()->init();
             metalGeometry->setBoundingBoxBuffer(MTL4::BufferRange(address(aabbs.buffer, aabbs.offset)));
             metalGeometry->setBoundingBoxCount(aabbs.num);
@@ -188,7 +185,7 @@ static inline uint64_t GetTopLevelHeaderSize(uint32_t instanceNum) {
 
 // TLAS memory = AS storage + header (with instance contributions) placed after it, inside the same NRI memory
 static inline void GetAccelerationStructureMemoryDesc(DeviceMetal& device, AccelerationStructureType type, uint64_t size, uint32_t instanceNum, MemoryLocation memoryLocation, MemoryDesc& memoryDesc, uint64_t& headerOffset) {
-    const MTL::SizeAndAlign accelerationStructure = device.GetNativeObject()->heapAccelerationStructureSizeAndAlign((NS::UInteger)size);
+    MTL::SizeAndAlign accelerationStructure = device.GetNativeObject()->heapAccelerationStructureSizeAndAlign((NS::UInteger)size);
 
     memoryDesc = {};
     memoryDesc.size = accelerationStructure.size;
@@ -197,7 +194,7 @@ static inline void GetAccelerationStructureMemoryDesc(DeviceMetal& device, Accel
     headerOffset = 0;
 
     if (type == AccelerationStructureType::TOP_LEVEL) {
-        const MTL::SizeAndAlign header = device.GetNativeObject()->heapBufferSizeAndAlign((NS::UInteger)GetTopLevelHeaderSize(instanceNum), MTL::ResourceStorageModePrivate);
+        MTL::SizeAndAlign header = device.GetNativeObject()->heapBufferSizeAndAlign((NS::UInteger)GetTopLevelHeaderSize(instanceNum), MTL::ResourceStorageModePrivate);
 
         headerOffset = Align(accelerationStructure.size, header.align);
         memoryDesc.size = headerOffset + header.size;
@@ -207,26 +204,6 @@ static inline void GetAccelerationStructureMemoryDesc(DeviceMetal& device, Accel
 
 AccelerationStructureMetal::~AccelerationStructureMetal() {
     Release();
-}
-
-void AccelerationStructureMetal::Release() {
-    if (m_IsCommitted) {
-        if (m_AccelerationStructure)
-            m_Device.RemoveResidency(m_AccelerationStructure);
-
-        if (m_ShaderBindingHeader)
-            m_Device.RemoveResidency(m_ShaderBindingHeader);
-    }
-
-    if (m_AccelerationStructure)
-        m_AccelerationStructure->release();
-
-    if (m_ShaderBindingHeader)
-        m_ShaderBindingHeader->release();
-
-    m_AccelerationStructure = nullptr;
-    m_ShaderBindingHeader = nullptr;
-    m_IsCommitted = false;
 }
 
 Result AccelerationStructureMetal::Create(const AccelerationStructureDesc& desc) {
@@ -248,11 +225,74 @@ Result AccelerationStructureMetal::Create(const AccelerationStructureDesc& desc,
     MaybeUnused(location); // acceleration structures always live in device memory
 
     Result result = Create(desc);
-
     if (result != Result::SUCCESS)
         return result;
 
     return Allocate();
+}
+
+Result AccelerationStructureMetal::Bind(MemoryMetal& memory, uint64_t offset) {
+    Release();
+
+    // Heap residency covers placed resources
+    MTL::Heap* heap = memory.GetNativeObject();
+    m_AccelerationStructure = heap->newAccelerationStructure((NS::UInteger)m_Size, (NS::UInteger)offset);
+
+    if (!m_AccelerationStructure)
+        return Result::FAILURE;
+
+    if (m_Type == AccelerationStructureType::TOP_LEVEL) {
+        m_ShaderBindingHeader = heap->newBuffer((NS::UInteger)GetTopLevelHeaderSize(m_InstanceNum), heap->resourceOptions(), (NS::UInteger)(offset + m_HeaderOffset));
+
+        if (!m_ShaderBindingHeader)
+            return Result::FAILURE;
+    }
+
+    return Result::SUCCESS;
+}
+
+MTL4::AccelerationStructureDescriptor* AccelerationStructureMetal::CreateBuildDescriptor(const BottomLevelGeometryDesc* geometries, uint32_t geometryNum, MTL::GPUAddress convertedInstanceAddress, uint32_t instanceNum) const {
+    if (m_Type == AccelerationStructureType::BOTTOM_LEVEL)
+        return CreateBottomLevelDescriptor(m_Device, m_Flags, geometries, geometryNum, false);
+
+    return CreateTopLevelDescriptor(m_Flags, convertedInstanceAddress, instanceNum);
+}
+
+NRI_INLINE void AccelerationStructureMetal::SetDebugName(const char* name) {
+    NS::String* label = NS::String::alloc()->init(name, NS::UTF8StringEncoding);
+
+    if (m_AccelerationStructure)
+        m_AccelerationStructure->setLabel(label);
+
+    if (m_ShaderBindingHeader)
+        m_ShaderBindingHeader->setLabel(label);
+
+    label->release();
+}
+
+NRI_INLINE void AccelerationStructureMetal::GetMemoryDesc(MemoryLocation memoryLocation, MemoryDesc& memoryDesc) const {
+    memoryDesc = m_MemoryDesc;
+    memoryDesc.type = (MemoryType)memoryLocation;
+}
+
+void AccelerationStructureMetal::Release() {
+    if (m_IsCommitted) {
+        if (m_AccelerationStructure)
+            m_Device.RemoveResidency(m_AccelerationStructure);
+
+        if (m_ShaderBindingHeader)
+            m_Device.RemoveResidency(m_ShaderBindingHeader);
+    }
+
+    if (m_AccelerationStructure)
+        m_AccelerationStructure->release();
+
+    if (m_ShaderBindingHeader)
+        m_ShaderBindingHeader->release();
+
+    m_AccelerationStructure = nullptr;
+    m_ShaderBindingHeader = nullptr;
+    m_IsCommitted = false;
 }
 
 Result AccelerationStructureMetal::Allocate() {
@@ -277,48 +317,4 @@ Result AccelerationStructureMetal::Allocate() {
     }
 
     return Result::SUCCESS;
-}
-
-Result AccelerationStructureMetal::Bind(MemoryMetal& memory, uint64_t offset) {
-    Release();
-
-    // Heap residency covers placed resources
-    MTL::Heap* heap = memory.GetNativeObject();
-    m_AccelerationStructure = heap->newAccelerationStructure((NS::UInteger)m_Size, (NS::UInteger)offset);
-
-    if (!m_AccelerationStructure)
-        return Result::FAILURE;
-
-    if (m_Type == AccelerationStructureType::TOP_LEVEL) {
-        m_ShaderBindingHeader = heap->newBuffer((NS::UInteger)GetTopLevelHeaderSize(m_InstanceNum), heap->resourceOptions(), (NS::UInteger)(offset + m_HeaderOffset));
-
-        if (!m_ShaderBindingHeader)
-            return Result::FAILURE;
-    }
-
-    return Result::SUCCESS;
-}
-
-NRI_INLINE void AccelerationStructureMetal::GetMemoryDesc(MemoryLocation memoryLocation, MemoryDesc& memoryDesc) const {
-    memoryDesc = m_MemoryDesc;
-    memoryDesc.type = (MemoryType)memoryLocation;
-}
-
-NRI_INLINE void AccelerationStructureMetal::SetDebugName(const char* name) {
-    NS::String* label = NS::String::alloc()->init(name, NS::UTF8StringEncoding);
-
-    if (m_AccelerationStructure)
-        m_AccelerationStructure->setLabel(label);
-
-    if (m_ShaderBindingHeader)
-        m_ShaderBindingHeader->setLabel(label);
-
-    label->release();
-}
-
-MTL4::AccelerationStructureDescriptor* AccelerationStructureMetal::CreateBuildDescriptor(const BottomLevelGeometryDesc* geometries, uint32_t geometryNum, MTL::GPUAddress convertedInstanceAddress, uint32_t instanceNum) const {
-    if (m_Type == AccelerationStructureType::BOTTOM_LEVEL)
-        return CreateBottomLevelDescriptor(m_Device, m_Flags, geometries, geometryNum, false);
-
-    return CreateTopLevelDescriptor(m_Flags, convertedInstanceAddress, instanceNum);
 }

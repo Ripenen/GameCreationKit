@@ -58,15 +58,23 @@ NRI_INLINE void DescriptorPoolVK::SetDebugName(const char* name) {
     m_Device.SetDebugNameToTrivialObject(VK_OBJECT_TYPE_DESCRIPTOR_POOL, (uint64_t)m_Handle, name);
 }
 
+NRI_INLINE void DescriptorPoolVK::Reset() {
+    ExclusiveScope lock(m_Lock);
+
+    const auto& vk = m_Device.GetDispatchTable();
+    VkResult vkResult = vk.ResetDescriptorPool(m_Device, m_Handle, (VkDescriptorPoolResetFlags)0);
+    NRI_RETURN_VOID_ON_BAD_VKRESULT(&m_Device, vkResult, "vkResetDescriptorPool");
+
+    m_DescriptorSetNum = 0;
+}
+
 NRI_INLINE Result DescriptorPoolVK::AllocateDescriptorSets(const PipelineLayout& pipelineLayout, uint32_t setIndex, DescriptorSet** descriptorSets, uint32_t instanceNum, uint32_t variableDescriptorNum) {
     ExclusiveScope lock(m_Lock);
 
     const PipelineLayoutVK& pipelineLayoutVK = (PipelineLayoutVK&)pipelineLayout;
     VkDescriptorSetLayout setLayout = pipelineLayoutVK.GetDescriptorSetLayout(setIndex);
-
     const auto& bindingInfo = pipelineLayoutVK.GetBindingInfo();
     const DescriptorSetDesc* descriptorSetDesc = &bindingInfo.sets[setIndex];
-
     bool hasVariableDescriptorNum = false;
     for (uint32_t i = 0; i < descriptorSetDesc->rangeNum; i++) {
         if (descriptorSetDesc->ranges[i].flags & DescriptorRangeBits::VARIABLE_SIZED_ARRAY) {
@@ -109,14 +117,4 @@ NRI_INLINE Result DescriptorPoolVK::AllocateDescriptorSets(const PipelineLayout&
     }
 
     return Result::SUCCESS;
-}
-
-NRI_INLINE void DescriptorPoolVK::Reset() {
-    ExclusiveScope lock(m_Lock);
-
-    const auto& vk = m_Device.GetDispatchTable();
-    VkResult vkResult = vk.ResetDescriptorPool(m_Device, m_Handle, (VkDescriptorPoolResetFlags)0);
-    NRI_RETURN_VOID_ON_BAD_VKRESULT(&m_Device, vkResult, "vkResetDescriptorPool");
-
-    m_DescriptorSetNum = 0;
 }

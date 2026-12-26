@@ -3,7 +3,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-// "newArchiveWithURL" can crash on malformed data, thus data without a valid header is rejected as "OUT_OF_DATE".
+// Reject invalid headers before "newArchiveWithURL", which can crash on malformed data.
 // Layout: header, archives ("uint64_t" size followed by the archive), converted shaders ("ConvertedShaderEntryMetal" followed by the container)
 struct PipelineCacheHeaderMetal {
     uint32_t magic;
@@ -24,8 +24,7 @@ constexpr char TEMP_FILE_NAME[] = "nri-cache-XXXXXX";
 
 // Reserves a unique file in the user's temporary directory
 static inline bool CreateTempFile(char (&path)[PATH_MAX], const void* data, size_t size) {
-    const size_t length = confstr(_CS_DARWIN_USER_TEMP_DIR, path, sizeof(path));
-
+    size_t length = confstr(_CS_DARWIN_USER_TEMP_DIR, path, sizeof(path));
     if (!length || (length + sizeof(TEMP_FILE_NAME)) > sizeof(path)) {
         path[0] = 0;
 
@@ -33,7 +32,8 @@ static inline bool CreateTempFile(char (&path)[PATH_MAX], const void* data, size
     }
 
     strcat(path, TEMP_FILE_NAME);
-    const int fd = mkstemp(path);
+
+    int fd = mkstemp(path);
 
     if (fd == -1) {
         path[0] = 0;
@@ -49,7 +49,7 @@ static inline bool CreateTempFile(char (&path)[PATH_MAX], const void* data, size
         return false;
     }
 
-    const bool written = !size || fwrite(data, 1, size, file) == size;
+    bool written = !size || fwrite(data, 1, size, file) == size;
 
     return !fclose(file) && written;
 }
@@ -66,7 +66,7 @@ static inline bool IsConvertedShaderValid(const uint8_t* container, uint64_t siz
     if (header.magic != CONVERTED_SHADER_MAGIC || header.version != CONVERTED_SHADER_VERSION || header.size != size)
         return false;
 
-    const bool isThreadGroupStage = header.stage == StageBits::COMPUTE_SHADER || header.stage == StageBits::MESH_SHADER || header.stage == StageBits::TASK_SHADER;
+    bool isThreadGroupStage = header.stage == StageBits::COMPUTE_SHADER || header.stage == StageBits::MESH_SHADER || header.stage == StageBits::TASK_SHADER;
 
     if (!isThreadGroupStage && header.stage != StageBits::VERTEX_SHADER && header.stage != StageBits::FRAGMENT_SHADER)
         return false;
@@ -131,6 +131,27 @@ PipelineCacheMetal::~PipelineCacheMetal() {
         unlink(file.path);
 }
 
+bool PipelineCacheMetal::FindConvertedShader(uint64_t key, const uint8_t*& data, size_t& size) const {
+    ExclusiveScope lock(m_ConvertedShaderLock);
+
+    auto it = m_ConvertedShaders.find(key);
+
+    if (it == m_ConvertedShaders.end())
+        return false;
+
+    data = it->second.data();
+    size = it->second.size();
+
+    return true;
+}
+
+void PipelineCacheMetal::AddConvertedShader(uint64_t key, const uint8_t* data, size_t size) {
+    Vector<uint8_t> container(data, data + size, m_Device.GetStdAllocator());
+
+    ExclusiveScope lock(m_ConvertedShaderLock);
+    m_ConvertedShaders.emplace(key, std::move(container));
+}
+
 Result PipelineCacheMetal::Create(const PipelineCacheDesc& desc) {
     AutoreleasePoolMetal autoreleasePool; // "NS::Error" is autoreleased
 
@@ -166,9 +187,12 @@ Result PipelineCacheMetal::Create(const PipelineCacheDesc& desc) {
     memcpy(&header, desc.data, sizeof(header));
 
     const uint8_t* archives = (const uint8_t*)desc.data + sizeof(header);
-    const size_t dataSize = desc.size - sizeof(header);
-
-    if (header.magic != PIPELINE_CACHE_MAGIC || header.version != PIPELINE_CACHE_VERSION || header.archiveSize > dataSize || header.convertedShaderSize != (dataSize - header.archiveSize) || header.hash != Fnv1a64(FNV_INIT, archives, dataSize))
+    size_t dataSize = desc.size - sizeof(header);
+    if (header.magic != PIPELINE_CACHE_MAGIC
+        || header.version != PIPELINE_CACHE_VERSION
+        || header.archiveSize > dataSize
+        || header.convertedShaderSize != (dataSize - header.archiveSize)
+        || header.hash != Fnv1a64(FNV_INIT, archives, dataSize))
         return Result::OUT_OF_DATE;
 
     for (size_t offset = 0; offset < header.archiveSize;) {
@@ -187,7 +211,6 @@ Result PipelineCacheMetal::Create(const PipelineCacheDesc& desc) {
     }
 
     const uint8_t* convertedShaders = archives + header.archiveSize;
-
     for (size_t offset = 0; offset < header.convertedShaderSize;) {
         ConvertedShaderEntryMetal entry = {};
 
@@ -239,75 +262,24 @@ Result PipelineCacheMetal::Create(const PipelineCacheDesc& desc) {
     return Result::SUCCESS;
 }
 
-template <typename T, typename Lookup>
-T* PipelineCacheMetal::FindPipeline(Lookup lookup) const {
-    for (MTL4::Archive* archive : m_Archives) {
-        NS::Error* lookupError = nullptr;
-        T* pipeline = lookup(archive, &lookupError);
-
-        if (pipeline)
-            return pipeline;
-    }
-
-    return nullptr;
+DeviceMetal& PipelineCacheMetal::GetDevice() const {
+    return m_Device;
 }
 
-void PipelineCacheMetal::AddPendingPipeline(const PendingPipelineMetal& pendingPipeline) {
-    ExclusiveScope lock(m_PendingLock);
-    m_PendingPipelines.push_back(pendingPipeline);
-}
+MTL::RenderPipelineState* PipelineCacheMetal::NewRenderPipeline(const MTL4::PipelineDescriptor* desc, bool failOnMiss, NS::Error** error) {
+    MTL::RenderPipelineState* pipeline = FindPipeline<MTL::RenderPipelineState>([&](MTL4::Archive* archive, NS::Error** lookupError) {
+        return archive->newRenderPipelineState(desc, lookupError);
+    });
 
-// A capturing compiler doesn't populate the system shader cache, but uses it. Thus misses are compiled once by the device compiler, and captures in "GetData"
-// are usually system shader cache hits. "CaptureDescriptors" is not enough, since "serializeAsArchiveAndFlushToURL" requires "CaptureBinaries"
-bool PipelineCacheMetal::CapturePendingPipelines() const {
-    Vector<PendingPipelineMetal> pendingPipelines(m_Device.GetStdAllocator());
-    {
-        ExclusiveScope lock(m_PendingLock);
-        pendingPipelines.swap(m_PendingPipelines);
-    }
+    if (pipeline || failOnMiss)
+        return pipeline;
 
-    for (const PendingPipelineMetal& pendingPipeline : pendingPipelines) {
-        NS::Error* error = nullptr;
-        NS::Object* pipeline = nullptr;
+    pipeline = m_Device.GetCompiler()->newRenderPipelineState(desc, nullptr, error);
 
-        if (pendingPipeline.render)
-            pipeline = m_Compiler->newRenderPipelineState(pendingPipeline.render, nullptr, &error);
-        else if (pendingPipeline.linking)
-            pipeline = m_Compiler->newComputePipelineState(pendingPipeline.compute, pendingPipeline.linking, nullptr, &error);
-        else
-            pipeline = m_Compiler->newComputePipelineState(pendingPipeline.compute, nullptr, &error);
+    if (pipeline)
+        AddPendingPipeline({desc->copy(), nullptr, nullptr});
 
-        if (pipeline) {
-            pipeline->release();
-            m_IsCaptured = true;
-        } else // the pipeline is not cached
-            NRI_REPORT_WARNING(&m_Device, "Pipeline cache update failed: %s", error ? error->localizedDescription()->utf8String() : "unknown error");
-
-        ReleasePendingPipeline(pendingPipeline);
-    }
-
-    return m_IsCaptured;
-}
-
-bool PipelineCacheMetal::FindConvertedShader(uint64_t key, const uint8_t*& data, size_t& size) const {
-    ExclusiveScope lock(m_ConvertedShaderLock);
-
-    const auto it = m_ConvertedShaders.find(key);
-
-    if (it == m_ConvertedShaders.end())
-        return false;
-
-    data = it->second.data();
-    size = it->second.size();
-
-    return true;
-}
-
-void PipelineCacheMetal::AddConvertedShader(uint64_t key, const uint8_t* data, size_t size) {
-    Vector<uint8_t> container(data, data + size, m_Device.GetStdAllocator());
-
-    ExclusiveScope lock(m_ConvertedShaderLock);
-    m_ConvertedShaders.emplace(key, std::move(container));
+    return pipeline;
 }
 
 MTL::ComputePipelineState* PipelineCacheMetal::NewComputePipeline(const MTL4::ComputePipelineDescriptor* desc, const MTL4::PipelineStageDynamicLinkingDescriptor* linking, bool failOnMiss, NS::Error** error) {
@@ -327,23 +299,17 @@ MTL::ComputePipelineState* PipelineCacheMetal::NewComputePipeline(const MTL4::Co
     return pipeline;
 }
 
-MTL::RenderPipelineState* PipelineCacheMetal::NewRenderPipeline(const MTL4::PipelineDescriptor* desc, bool failOnMiss, NS::Error** error) {
-    MTL::RenderPipelineState* pipeline = FindPipeline<MTL::RenderPipelineState>([&](MTL4::Archive* archive, NS::Error** lookupError) {
-        return archive->newRenderPipelineState(desc, lookupError);
-    });
+NRI_INLINE void PipelineCacheMetal::SetDebugName(const char* name) {
+    // The compiler label is immutable, archive ones aren't
+    NS::String* label = NS::String::alloc()->init(name, NS::UTF8StringEncoding);
 
-    if (pipeline || failOnMiss)
-        return pipeline;
+    for (MTL4::Archive* archive : m_Archives)
+        archive->setLabel(label);
 
-    pipeline = m_Device.GetCompiler()->newRenderPipelineState(desc, nullptr, error);
-
-    if (pipeline)
-        AddPendingPipeline({desc->copy(), nullptr, nullptr});
-
-    return pipeline;
+    label->release();
 }
 
-NRI_INLINE Result PipelineCacheMetal::GetData(void* dst, uint64_t& size) const {
+NRI_INLINE Result PipelineCacheMetal::GetData(void* dst, uint64_t& size) {
     ExclusiveScope lock(m_Lock);
 
     // "Flush" clears captured pipelines, thus each serialization is a new archive. The serializer refuses to serialize if nothing has been captured
@@ -353,7 +319,6 @@ NRI_INLINE Result PipelineCacheMetal::GetData(void* dst, uint64_t& size) const {
         if (CapturePendingPipelines()) {
             ArchiveFileMetal file = {};
             NS::Error* error = nullptr;
-
             if (!CreateTempFile(file.path, nullptr, 0) || !m_Serializer->serializeAsArchiveAndFlushToURL(GetFileUrl(file.path), &error)) {
                 if (file.path[0])
                     unlink(file.path);
@@ -393,9 +358,8 @@ NRI_INLINE Result PipelineCacheMetal::GetData(void* dst, uint64_t& size) const {
 
         if (archives && dataSize && size >= dataSize) {
             uint8_t* convertedShaders = archives + archiveSize;
-
             for (const auto& it : m_ConvertedShaders) {
-                const ConvertedShaderEntryMetal entry = {it.first, it.second.size()};
+                ConvertedShaderEntryMetal entry = {it.first, it.second.size()};
                 memcpy(convertedShaders, &entry, sizeof(entry));
                 memcpy(convertedShaders + sizeof(entry), it.second.data(), it.second.size());
                 convertedShaders += sizeof(entry) + it.second.size();
@@ -411,11 +375,11 @@ NRI_INLINE Result PipelineCacheMetal::GetData(void* dst, uint64_t& size) const {
         if (!file)
             return Result::FAILURE;
 
-        const bool isRead = !fseek(file, 0, SEEK_END) && ftell(file) >= 0;
-        const uint64_t fileSize = isRead ? (uint64_t)ftell(file) : 0;
+        bool isRead = !fseek(file, 0, SEEK_END) && ftell(file) >= 0;
+        uint64_t fileSize = isRead ? (uint64_t)ftell(file) : 0;
         rewind(file);
 
-        const bool isCopied = isRead && (offset + sizeof(fileSize) + fileSize) <= archiveSize && fread(archives + offset + sizeof(fileSize), 1, fileSize, file) == fileSize;
+        bool isCopied = isRead && (offset + sizeof(fileSize) + fileSize) <= archiveSize && fread(archives + offset + sizeof(fileSize), 1, fileSize, file) == fileSize;
         fclose(file);
 
         if (!isCopied)
@@ -449,16 +413,51 @@ NRI_INLINE Result PipelineCacheMetal::GetData(void* dst, uint64_t& size) const {
     return result;
 }
 
-DeviceMetal& PipelineCacheMetal::GetDevice() const {
-    return m_Device;
+template <typename T, typename Lookup>
+T* PipelineCacheMetal::FindPipeline(Lookup lookup) const {
+    for (MTL4::Archive* archive : m_Archives) {
+        NS::Error* lookupError = nullptr;
+        T* pipeline = lookup(archive, &lookupError);
+        if (pipeline)
+            return pipeline;
+    }
+
+    return nullptr;
 }
 
-NRI_INLINE void PipelineCacheMetal::SetDebugName(const char* name) {
-    // The compiler label is immutable, archive ones aren't
-    NS::String* label = NS::String::alloc()->init(name, NS::UTF8StringEncoding);
+void PipelineCacheMetal::AddPendingPipeline(const PendingPipelineMetal& pendingPipeline) {
+    ExclusiveScope lock(m_PendingLock);
+    m_PendingPipelines.push_back(pendingPipeline);
+}
 
-    for (MTL4::Archive* archive : m_Archives)
-        archive->setLabel(label);
+// A capturing compiler doesn't populate the system shader cache, but uses it. Thus misses are compiled once by the device compiler, and captures in "GetData"
+// are usually system shader cache hits. "CaptureDescriptors" is not enough, since "serializeAsArchiveAndFlushToURL" requires "CaptureBinaries"
+bool PipelineCacheMetal::CapturePendingPipelines() {
+    Vector<PendingPipelineMetal> pendingPipelines(m_Device.GetStdAllocator());
+    {
+        ExclusiveScope lock(m_PendingLock);
+        pendingPipelines.swap(m_PendingPipelines);
+    }
 
-    label->release();
+    for (const PendingPipelineMetal& pendingPipeline : pendingPipelines) {
+        NS::Error* error = nullptr;
+        NS::Object* pipeline = nullptr;
+
+        if (pendingPipeline.render)
+            pipeline = m_Compiler->newRenderPipelineState(pendingPipeline.render, nullptr, &error);
+        else if (pendingPipeline.linking)
+            pipeline = m_Compiler->newComputePipelineState(pendingPipeline.compute, pendingPipeline.linking, nullptr, &error);
+        else
+            pipeline = m_Compiler->newComputePipelineState(pendingPipeline.compute, nullptr, &error);
+
+        if (pipeline) {
+            pipeline->release();
+            m_IsCaptured = true;
+        } else // the pipeline is not cached
+            NRI_REPORT_WARNING(&m_Device, "Pipeline cache update failed: %s", error ? error->localizedDescription()->utf8String() : "unknown error");
+
+        ReleasePendingPipeline(pendingPipeline);
+    }
+
+    return m_IsCaptured;
 }

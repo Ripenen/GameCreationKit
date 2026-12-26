@@ -102,7 +102,7 @@ NriBits(GraphicsAPI, uint8_t,
     ALL     = 0,         // lazy default for "desiredGraphicsAPIs" argument in "nriEnumerateAdapters"
     NONE    = NriBit(0), // Supports everything, does nothing, returns dummy non-NULL objects and ~0-filled descs, available if "NRI_ENABLE_NONE_SUPPORT = ON" in CMake
     D3D11   = NriBit(1), // Direct3D 11 (feature set 11.1), available if "NRI_ENABLE_D3D11_SUPPORT = ON" in CMake (https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm)
-    D3D12   = NriBit(2), // Direct3D 12 (D3D12_SDK_VERSION 4 or 619+), available if "NRI_ENABLE_D3D12_SUPPORT = ON" in CMake (https://microsoft.github.io/DirectX-Specs/)
+    D3D12   = NriBit(2), // Direct3D 12 ("D3D12_SDK_VERSION" 4 or 619+), available if "NRI_ENABLE_D3D12_SUPPORT = ON" in CMake (https://microsoft.github.io/DirectX-Specs/)
     VK      = NriBit(3), // Vulkan 1.4+, 1.3++ or 1.2+++ (can be used on MacOS via MoltenVK), available if "NRI_ENABLE_VK_SUPPORT = ON" in CMake (https://registry.khronos.org/vulkan/specs/latest/html/vkspec.html)
     WGPU    = NriBit(4), // WebGPU via "wgpu-native", available if "NRI_ENABLE_WGPU_SUPPORT = ON" in CMake (https://github.com/gfx-rs/wgpu-native). Has limitations similar to D3D11
     METAL   = NriBit(5)  // Metal 4 (macOS 26+, iOS/iPadOS 26+, DXIL via Metal Shader Converter on macOS and iOS devices, pre-converted DXIL is accepted everywhere), available if "NRI_ENABLE_METAL_SUPPORT = ON" in CMake (https://developer.apple.com/metal/)
@@ -113,7 +113,7 @@ NriEnum(Result, int8_t,
     EXT_ERROR               = -5,   // a potentially recoverable 3rd party SDK failure; details are reported
     NOT_READY               = -4,   // VK: zero surface extent during swap chain creation; WGPU: no swap chain texture available yet. Process window events and retry
     DEVICE_LOST             = -3,   // may be returned by "QueueSubmit*", "*WaitIdle", "AcquireNextTexture", "QueuePresent", "WaitForPresent"
-    OUT_OF_DATE             = -2,   // VK/WGPU: swap chain is out of date, can be triggered if "features.resizableSwapChain" is not supported; D3D12: shader cache is stale
+    OUT_OF_DATE             = -2,   // D3D12: shader cache is stale, VK/WGPU: swap chain is out of date (can occur without "features.resizableSwapChain")
     INVALID_SDK             = -1,   // D3D12: some interfaces are missing (potential reasons: unable to load "D3D12Core.dll", version or SDK mismatch, developer mode is not enabled)
 
     // All good
@@ -170,6 +170,8 @@ NriUnion(Color) {
     Nri(Color32i) i;
 };
 
+// D3D12/D3D11: color attachment clears convert integer values through float. All integers in [-2^24; 2^24] are exact;
+// larger magnitudes may round
 NriUnion(ClearValue) {
     Nri(DepthStencil) depthStencil;
     Nri(Color) color;
@@ -198,7 +200,7 @@ NriStruct(DataSize) {
 // https://docs.vulkan.org/refpages/latest/refpages/source/VkFormat.html
 // https://learn.microsoft.com/en-us/windows/win32/api/dxgiformat/ne-dxgiformat-dxgi_format
 // left -> right : low -> high bits
-// Expected (but not guaranteed) "FormatSupportBits" are provided, but "GetFormatSupport" should be used for querying real HW support
+// Format support here is a guide. Use "GetFormatSupport" to query the selected device
 // To demote sRGB use the previous format, i.e. "format - 1"
 //                                            STORAGE_WRITE_WITHOUT_FORMAT
 //                                           STORAGE_READ_WITHOUT_FORMAT |
@@ -417,7 +419,11 @@ NriBits(FormatSupportBits, uint32_t,
     STORAGE_WRITE_WITHOUT_FORMAT    = NriBit(15),   // storage write with unknown format
 
     // Host (generally supported for non-depth/stencil formats with "TEXTURE" bit support)
-    HOST_COPY                       = NriBit(16)    // synchronous host copies are supported
+    HOST_COPY                       = NriBit(16),   // synchronous host copies are supported
+
+    // Sparse resources
+    SPARSE                          = NriBit(17),   // sparse 2D texture ("TextureUsageBits::SPARSE", see "NRISparse.h")
+    SPARSE_3D                       = NriBit(18)    // sparse 3D texture (requires "tiers.sparseResources >= 3")
 );
 
 #pragma endregion
@@ -429,19 +435,14 @@ NriBits(FormatSupportBits, uint32_t,
 // https://microsoft.github.io/DirectX-Specs/d3d/D3D12EnhancedBarriers.html
 // https://docs.vulkan.org/samples/latest/samples/performance/pipeline_barriers/README.html
 
-// A barrier consists of two phases:
-// - before (source scope, 1st synchronization scope):
-//   - "AccessBits" corresponding with any relevant resource usage since the preceding barrier or the start of "QueueSubmit" scope
-//   - "StagesBits" of all preceding GPU work that must be completed before executing the barrier (stages to wait before the barrier)
-//   - "Layout" for textures
-// - after (destination scope, 2nd synchronization scope):
-//   - "AccessBits" corresponding with any relevant resource usage after the barrier completes
-//   - "StagesBits" of all subsequent GPU work that must wait until the barrier execution is finished (stages to halt until the barrier is executed)
-//   - "Layout" for textures
-// D3D12 enhanced texture barriers:
+// A barrier has two scopes:
+// - Before (source): accesses since the preceding barrier or the start of "QueueSubmit", and the stages that must finish before the barrier
+// - After (destination): accesses after the barrier, and the stages that must wait for it
+// Specify the texture layout on each side
+// D3D12: enhanced texture barriers
 //   - With a defined layout and stages other than "StageBits::NONE", "AccessBits::NONE" may use conservative "COMMON" access (may flush caches)
 //   - "StageBits::NONE" requires no accesses or barriers to the affected subresources on that side within the same "QueueSubmit" scope
-// If "features.enhancedBarriers" is not supported:
+// D3D12: without "features.enhancedBarriers"
 //   - https://microsoft.github.io/DirectX-Specs/d3d/D3D12EnhancedBarriers.html#compatibility-with-legacy-d3d12_resource_states
 //   - "AccessBits::NONE" gets mapped to "COMMON" (aka "GENERAL" access), leading to potential discrepancies with VK
 
@@ -537,7 +538,7 @@ NriBits(StageBits, uint32_t,
 // https://docs.vulkan.org/refpages/latest/refpages/source/VkAccessFlagBits2.html
 // https://microsoft.github.io/DirectX-Specs/d3d/D3D12EnhancedBarriers.html#d3d12_barrier_access
 NriBits(AccessBits, uint32_t,
-    NONE                            = 0,        // D3D12 may infer an access scope or fall back to "COMMON" (may flush caches)
+    NONE                            = 0,        // D3D12: may infer an access scope or fall back to "COMMON" (may flush caches)
 
     // Buffer                                   // Access   Compatible "StageBits" (including ALL)
     INDEX_BUFFER                    = NriBit(0),    // R        INDEX_INPUT
@@ -563,7 +564,7 @@ NriBits(AccessBits, uint32_t,
     MICROMAP_WRITE                  = NriBit(14),   //  W       MICROMAP
 
     // Shader
-    SHADER_RESOURCE                 = NriBit(15),   // R        ALL_SHADERS
+    SHADER_RESOURCE                 = NriBit(15),   // R        ALL_SHADERS, ACCELERATION_STRUCTURE, MICROMAP
     SHADER_RESOURCE_STORAGE         = NriBit(16),   // RW       ALL_SHADERS, CLEAR_STORAGE
     SHADER_BINDING_TABLE            = NriBit(17),   // R        RAY_TRACING_SHADERS
 
@@ -692,7 +693,7 @@ NriStruct(TextureBarrierDesc) {
 };
 
 // Using "CmdBarrier" inside a rendering pass is allowed, but only for "Layout::INPUT_ATTACHMENT" access transitions
-// D3D12 filters out "transitioning to the same state" barriers if "features.enhancedBarriers" is not supported
+// D3D12: without "features.enhancedBarriers", skips barriers that leave the state unchanged
 NriStruct(BarrierDesc) {
     const NriPtr(GlobalBarrierDesc) globals;
     uint32_t globalNum;
@@ -711,7 +712,7 @@ NriStruct(BarrierDesc) {
 // https://docs.vulkan.org/refpages/latest/refpages/source/VkImageType.html
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_resource_dimension
 NriEnum(TextureType, uint8_t,
-    TEXTURE_1D, // WGPU: arrays and mipmaps are unsupported; METAL: a 2D texture with "height = 1" ("texture2d" in native shaders)
+    TEXTURE_1D, // METAL: a 2D texture with "height = 1" ("texture2d" in native shaders), WGPU: arrays and mipmaps are unsupported
     TEXTURE_2D,
     TEXTURE_3D  // arrays are unsupported
 );
@@ -740,7 +741,10 @@ NriBits(TextureUsageBits, uint16_t,                 // Min compatible access:   
     VIDEO_DECODE                        = NriBit(7),    // VIDEO_DECODE                             Video decode output / DPB picture
     VIDEO_ENCODE                        = NriBit(8),    // VIDEO_ENCODE                             Video encode input / DPB picture
     VIDEO_REFERENCE_ONLY                = NriBit(9),    // VIDEO_*                                  Video DPB/reference-only allocation
-    VIDEO_OUTPUT_ONLY                   = NriBit(10)    // VIDEO_*                                  Video decode output / encode input never used as a DPB picture (required if "decodeDpbAndOutputCoincide" is false; encode: pair with "VIDEO_REFERENCE_ONLY" DPB textures, VK may not support the combined usage)
+    VIDEO_OUTPUT_ONLY                   = NriBit(10),   // VIDEO_*                                  Video decode output / encode input never used as a DPB picture (required if "decodeDpbAndOutputCoincide" is false; encode: pair with "VIDEO_REFERENCE_ONLY" DPB textures, VK may not support the combined usage)
+
+    // Internal
+    SPARSE                              = NriBit(11)    // -                                        Marks a sparse texture
 );
 
 // https://docs.vulkan.org/refpages/latest/refpages/source/VkBufferUsageFlagBits.html
@@ -755,11 +759,14 @@ NriBits(BufferUsageBits, uint16_t,                  // Min compatible access:   
     SCRATCH                             = NriBit(6),    // SCRATCH_BUFFER                           Scratch buffer in "CmdBuild*" commands
     SHADER_BINDING_TABLE                = NriBit(7),    // SHADER_BINDING_TABLE                     Shader binding table (SBT) in "CmdDispatchRays*" commands
     ACCELERATION_STRUCTURE_BUILD_INPUT  = NriBit(8),    // SHADER_RESOURCE                          Read-only input in "CmdBuildAccelerationStructures" command
-    ACCELERATION_STRUCTURE_STORAGE      = NriBit(9),    // ACCELERATION_STRUCTURE_READ/WRITE        (INTERNAL) acceleration structure storage
-    MICROMAP_BUILD_INPUT                = NriBit(10),   // SHADER_RESOURCE                          Read-only input in "CmdBuildMicromaps" command
-    MICROMAP_STORAGE                    = NriBit(11),   // MICROMAP_READ/WRITE                      (INTERNAL) micromap storage
-    VIDEO_DECODE                        = NriBit(12),   // VIDEO_DECODE                             Video decode bitstream input
-    VIDEO_ENCODE                        = NriBit(13)    // VIDEO_ENCODE                             Video encode bitstream output
+    MICROMAP_BUILD_INPUT                = NriBit(9),    // SHADER_RESOURCE                          Read-only input in "CmdBuildMicromaps" command
+    VIDEO_DECODE                        = NriBit(10),   // VIDEO_DECODE                             Video decode bitstream input
+    VIDEO_ENCODE                        = NriBit(11),   // VIDEO_ENCODE                             Video encode bitstream output
+
+    // Internal
+    ACCELERATION_STRUCTURE_STORAGE      = NriBit(12),   // ACCELERATION_STRUCTURE_READ/WRITE        Storage for an AccelerationStructure
+    MICROMAP_STORAGE                    = NriBit(13),   // MICROMAP_READ/WRITE                      Storage for a Micromap
+    SPARSE                              = NriBit(14)    // -                                        Marks a sparse buffer
 );
 
 NriEnum(VideoCodec, uint8_t,
@@ -801,7 +808,7 @@ NriStruct(BufferDesc) {
 #pragma endregion
 
 //============================================================================================================================================================================================
-#pragma region [ Resources: binding to memory ]
+#pragma region [ Memory ]
 //============================================================================================================================================================================================
 
 // Contains some encoded implementation specific details
@@ -847,19 +854,6 @@ NriStruct(AllocateMemoryDesc) {
     bool allowMultisampleTextures;
 };
 
-// Binding resources to a memory (resources can overlap, i.e. alias)
-NriStruct(BindBufferMemoryDesc) {
-    NriPtr(Buffer) buffer;
-    NriPtr(Memory) memory;
-    uint64_t offset; // in memory
-};
-
-NriStruct(BindTextureMemoryDesc) {
-    NriPtr(Texture) texture;
-    NriPtr(Memory) memory;
-    uint64_t offset; // in memory
-};
-
 #pragma endregion
 
 //============================================================================================================================================================================================
@@ -874,10 +868,10 @@ NriStruct(BindTextureMemoryDesc) {
 // - VK: unsupported resource/semaphore export configurations return "UNSUPPORTED"
 NriEnum(SharedHandleType, uint8_t,
     NONE,
-    OPAQUE_WIN32,       // VK opaque NT handle
-    OPAQUE_FD,          // VK opaque file descriptor
-    D3D12_RESOURCE,     // D3D12 resource NT handle
-    D3D12_FENCE         // D3D12 fence NT handle
+    OPAQUE_WIN32,       // VK: opaque NT handle
+    OPAQUE_FD,          // VK: opaque file descriptor
+    D3D12_RESOURCE,     // D3D12: resource NT handle
+    D3D12_FENCE         // D3D12: fence NT handle
 );
 
 NriStruct(SharedHandle) {
@@ -987,16 +981,17 @@ NriStruct(ComponentMapping) {
     Nri(ComponentSwizzle) a;
 };
 
+// WGPU: attachment views must expose one layer or depth slice
 NriStruct(TextureViewDesc) {
     const NriPtr(Texture) texture;
     Nri(TextureView) type;
     NriOptional Nri(Format) format;         // inherits "TextureDesc::format" if "UNKNOWN"
     Nri(Dim_t) mipOffset;
-    Nri(Dim_t) mipNum;                      // can be "REMAINING"
+    Nri(Dim_t) mipNum;                      // sampled views only, can be "REMAINING"
     Nri(Dim_t) layerOffset;                 // 0 for "TEXTURE_3D" (D3D11: must be 0 for "STORAGE_TEXTURE")
     Nri(Dim_t) layerNum;                    // can be "REMAINING"; array views may expose 1 layer (6 for cube arrays)
     Nri(Dim_t) sliceOffset;
-    Nri(Dim_t) sliceNum;                    // can be "REMAINING" (METAL: used only by "CmdClearStorage", shader views expose all slices, attachments use "sliceOffset")
+    Nri(Dim_t) sliceNum;                    // can be "REMAINING" at "mipOffset" (METAL/WGPU: shader views expose the whole mip depth; "CmdClearStorage" honors this range)
     Nri(PlaneBits) planes;                  // accessible planes (missing planes are read-only for "DEPTH_STENCIL_ATTACHMENT" if "layout" is not provided, i.e. "UNDEFINED")
     Nri(ComponentMapping) components;
 
@@ -1054,8 +1049,8 @@ NriEnum(BindPoint, uint8_t,
 NriBits(PipelineLayoutBits, uint8_t,
     NONE                                    = 0,
     IGNORE_GLOBAL_SPIRV_OFFSETS             = NriBit(0),    // VK: ignore "DeviceCreationDesc::vkBindingOffsets"
-    ENABLE_DRAW_PARAMETERS_EMULATION        = NriBit(1),    // D3D12, METAL: enable draw parameters emulation, requires "shaderFeatures.drawParameters"
-    ENABLE_DRAW_INDEX_EMULATION             = NriBit(2),    // D3D12, METAL: enable draw index emulation, requires "shaderFeatures.drawIndex"
+    ENABLE_DRAW_PARAMETERS_EMULATION        = NriBit(1),    // D3D12/METAL: enable draw parameters emulation, requires "shaderFeatures.drawParameters"
+    ENABLE_DRAW_INDEX_EMULATION             = NriBit(2),    // D3D12/METAL: enable draw index emulation, requires "shaderFeatures.drawIndex"
 
     // Direct indexing has two modes:
     // - "descriptor pool":
@@ -1080,6 +1075,8 @@ NriBits(DescriptorRangeBits, uint8_t,
 
     // Requires "tiers.resourceBinding >= 1"; descriptor validity is additionally restricted by the tier
     PARTIALLY_BOUND                         = NriBit(0),    // descriptors in range may not contain valid descriptors at the time the descriptors are consumed (but referenced descriptors must be valid)
+
+    // WGPU: buffer descriptors in the same array must have matching offsets and sizes
     ARRAY                                   = NriBit(1),    // descriptors in range are organized into an array
 
     // Requires "tiers.bindless >= 1" and "tiers.resourceBinding >= 2"
@@ -1088,7 +1085,10 @@ NriBits(DescriptorRangeBits, uint8_t,
 
     // https://docs.vulkan.org/samples/latest/samples/extensions/descriptor_indexing/README.html#_update_after_bind_streaming_descriptors_concurrently
     // WGPU: true "update after set" is unsupported because bind groups are immutable; "update + rebind" can work, but previously recorded commands can't be patched
-    ALLOW_UPDATE_AFTER_SET                  = NriBit(3)     // descriptors in range can be updated after "CmdSetDescriptorSet" but before "QueueSubmit", also works as "DATA_VOLATILE"
+    ALLOW_UPDATE_AFTER_SET                  = NriBit(3),    // descriptors in range can be updated after "CmdSetDescriptorSet" but before "QueueSubmit"
+
+    // Optimization hint, ignored if unsupported and for "SAMPLER"/"MUTABLE" ranges
+    DATA_STATIC_WHILE_SET                   = NriBit(4)     // referenced data stays unchanged while bound on the GPU timeline; rebind after synchronized data changes
 );
 
 // https://docs.vulkan.org/refpages/latest/refpages/source/VkDescriptorType.html
@@ -1102,6 +1102,7 @@ NriEnum(DescriptorType, uint8_t,
     // - a mutable descriptor can't be created, it can only be allocated from a pool (i.e. used in a "DescriptorRangeDesc")
     // - a mutable descriptor must "mutate" to any resource descriptor via "UpdateDescriptorRanges" or "CopyDescriptorRanges"
     // - a mutable descriptor range may include any non-sampler descriptors, which may be directly indexed in shaders
+    // - for direct indexing, prefer "NRIDescriptorHeap" when "features.descriptorHeap" is supported: no descriptor sets are needed
     MUTABLE,                    // -        -           any non-sampler
 
     // Optimized resources
@@ -1192,6 +1193,7 @@ NriStruct(PipelineLayoutDesc) {
 // https://learn.microsoft.com/en-us/windows/win32/direct3d12/descriptor-heaps
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_descriptor_heap_desc
 // https://docs.vulkan.org/refpages/latest/refpages/source/VkDescriptorPoolCreateInfo.html
+// Use "nriAccumulateDescriptorPoolDesc" from "NRIHelper" to calculate capacities from descriptor set descriptions
 NriStruct(DescriptorPoolDesc) {
     // Maximum number of descriptor sets that can be allocated from this pool
     uint32_t descriptorSetMaxNum;
@@ -1255,14 +1257,14 @@ NriStruct(SetRootConstantsDesc) {   // requires "pipelineLayout.rootConstantMaxS
     uint32_t rootConstantIndex;     // an index in "PipelineLayoutDesc::rootConstants"
     const void* data;
     uint32_t size;
-    uint32_t offset;                // requires "features.rootConstantsOffset"
+    uint64_t offset;                // requires "features.rootConstantsOffset"
     NriOptional Nri(BindPoint) bindPoint;
 };
 
 NriStruct(SetRootDescriptorDesc) {  // requires "pipelineLayout.rootDescriptorMaxNum > 0", or "descriptorHeap.rootDescriptorMaxNum > 0" in "descriptor heap" mode
     uint32_t rootDescriptorIndex;   // an index in "PipelineLayoutDesc::rootDescriptors"
     NriPtr(Descriptor) descriptor;
-    uint32_t offset;                // a non-"CONSTANT_BUFFER" descriptor requires "features.nonConstantBufferRootDescriptorOffset"
+    uint64_t offset;                // a non-"CONSTANT_BUFFER" descriptor requires "features.nonConstantBufferRootDescriptorOffset"
     NriOptional Nri(BindPoint) bindPoint;
 };
 
@@ -1278,7 +1280,7 @@ NriEnum(IndexType, uint8_t,
 );
 
 NriEnum(PrimitiveRestart, uint8_t,
-    DISABLED,
+    DISABLED,       // WGPU: unsupported for indexed strip draws
     INDICES_UINT16, // index "0xFFFF" enforces primitive restart
     INDICES_UINT32  // index "0xFFFFFFFF" enforces primitive restart
 );
@@ -1299,8 +1301,8 @@ NriEnum(Topology, uint8_t,
     TRIANGLE_LIST,
     TRIANGLE_STRIP,
 
+    // METAL: adjacency requires a geometry shader, "TRIANGLE_STRIP_WITH_ADJACENCY" is unsupported.
     // WGPU: unsupported
-    // METAL: adjacency requires a geometry shader, "TRIANGLE_STRIP_WITH_ADJACENCY" is unsupported
     LINE_LIST_WITH_ADJACENCY,
     LINE_STRIP_WITH_ADJACENCY,
     TRIANGLE_LIST_WITH_ADJACENCY,
@@ -1454,14 +1456,17 @@ NriStruct(ShadingRateDesc) {
 //============================================================================================================================================================================================
 
 NriEnum(Multiview, uint8_t,
-    // Destination "viewport" and/or "layer" must be set in shaders explicitly, "viewMask" for rendering can be < than the one used for pipeline creation (D3D12 style)
-    FLEXIBLE,       // requires "features.flexibleMultiview" (METAL: native shaders only, DXIL lacks "SV_ViewID")
-
-    // View instances go to statically assigned corresponding attachment layers, "viewMask" for rendering must match the one used for pipeline creation (VK style)
+    // View instances go to statically assigned corresponding attachment layers, "viewMask" for rendering must match the one used for pipeline creation (VK style).
+    // Prefer for multiview into attachment arrays
     LAYER_BASED,    // requires "features.layerBasedMultiview"
 
-    // View instances go to statically assigned corresponding viewports, "viewMask" for pipeline creation is unused (D3D11 style)
-    VIEWPORT_BASED  // requires "features.viewportBasedMultiview"
+    // View instances go to statically assigned corresponding viewports (D3D11 style).
+    // Prefer for fixed viewport routing. D3D11/METAL: "viewMask" for pipeline creation is unused
+    VIEWPORT_BASED, // requires "features.viewportBasedMultiview"
+
+    // Destination "viewport" and/or "layer" must be set in shaders explicitly, "viewMask" for rendering can be < than the one used for pipeline creation (D3D12 style).
+    // Prefer for shader-controlled routing
+    FLEXIBLE        // requires "features.flexibleMultiview" (METAL: native shaders only, DXIL lacks "SV_ViewID")
 );
 
 // https://docs.vulkan.org/refpages/latest/refpages/source/VkLogicOp.html
@@ -1736,7 +1741,7 @@ NriStruct(AttachmentDesc) {
 
     // Prepare with "RESOLVE_ATTACHMENT_DESTINATION" access and "RESOLVE_ATTACHMENT" stage before "CmdBeginRendering".
     // Both "descriptor" and "resolveDst" (if specified) must remain valid through "CmdEndRendering".
-    // Resolve views cannot use "GENERAL" or "INPUT_ATTACHMENT" layouts. "SharingMode::SIMULTANEOUS" textures are not supported.
+    // Resolve views cannot use "GENERAL" or "INPUT_ATTACHMENT" layouts. "SharingMode::SIMULTANEOUS" textures are not supported
     NriOptional NriPtr(Descriptor) resolveDst;        // single-sample attachment view receiving resolved values from "descriptor"
 };
 
@@ -1811,14 +1816,14 @@ NriStruct(PipelineStatisticsDesc) {
 
 // Command signatures (default)
 
-NriStruct(DrawDesc) {                   // see NRI_FILL_DRAW_DESC
+NriStruct(DrawDesc) {                   // see "NRI_FILL_DRAW_DESC"
     uint32_t vertexNum;
     uint32_t instanceNum;
     uint32_t baseVertex;                    // vertex buffer offset = CmdSetVertexBuffers.offset + baseVertex * VertexStreamDesc::stride
     uint32_t baseInstance;
 };
 
-NriStruct(DrawIndexedDesc) {            // see NRI_FILL_DRAW_INDEXED_DESC
+NriStruct(DrawIndexedDesc) {            // see "NRI_FILL_DRAW_INDEXED_DESC"
     uint32_t indexNum;
     uint32_t instanceNum;
     uint32_t baseIndex;                     // index buffer offset = CmdSetIndexBuffer.offset + baseIndex * sizeof(CmdSetIndexBuffer.indexType)
@@ -1835,7 +1840,7 @@ NriStruct(DispatchDesc) {
 // Modified draw command signatures, if the bound pipeline layout has "PipelineLayoutBits::ENABLE_DRAW_PARAMETERS_EMULATION"
 // "PipelineLayoutBits::ENABLE_DRAW_INDEX_EMULATION" does not change the command layout
 
-NriStruct(DrawBaseDesc) {               // see NRI_FILL_DRAW_DESC
+NriStruct(DrawBaseDesc) {               // see "NRI_FILL_DRAW_DESC"
     uint32_t shaderEmulatedBaseVertex;      // root constant
     uint32_t shaderEmulatedBaseInstance;    // root constant
     uint32_t vertexNum;
@@ -1844,7 +1849,7 @@ NriStruct(DrawBaseDesc) {               // see NRI_FILL_DRAW_DESC
     uint32_t baseInstance;
 };
 
-NriStruct(DrawIndexedBaseDesc) {        // see NRI_FILL_DRAW_INDEXED_DESC
+NriStruct(DrawIndexedBaseDesc) {        // see "NRI_FILL_DRAW_INDEXED_DESC"
     int32_t shaderEmulatedBaseVertex;       // root constant
     uint32_t shaderEmulatedBaseInstance;    // root constant
     uint32_t indexNum;
@@ -1860,7 +1865,8 @@ NriStruct(DrawIndexedBaseDesc) {        // see NRI_FILL_DRAW_INDEXED_DESC
 #pragma region [ Other ]
 //============================================================================================================================================================================================
 
-// Copy
+// For "CmdCopyTexture", multi-planar regions must select one plane, with coordinates and extents in that plane's texels.
+// D3D11: multi-planar regional copies are unsupported, use whole-resource copies
 NriStruct(TextureRegionDesc) {
     Nri(Dim_t) x;
     Nri(Dim_t) y;
@@ -1873,10 +1879,11 @@ NriStruct(TextureRegionDesc) {
     Nri(PlaneBits) planes;
 };
 
+// D3D12: if "memoryAlignment.uploadBufferTextureRow = 1", "offset" and "rowPitch" must still be aligned to the copied format's texel block size
 NriStruct(TextureDataLayoutDesc) {
-    uint64_t offset;        // a buffer offset must be a multiple of "uploadBufferTextureSliceAlignment" (data placement alignment)
-    uint32_t rowPitch;      // must be a multiple of "uploadBufferTextureRowAlignment"
-    uint32_t slicePitch;    // must be a multiple of "uploadBufferTextureSliceAlignment"
+    uint64_t offset;        // multiple of "memoryAlignment.uploadBufferTextureSlice" (WGPU: also align to the texel block size, or 4 bytes for depth/stencil)
+    uint32_t rowPitch;      // must be a multiple of "memoryAlignment.uploadBufferTextureRow"
+    uint32_t slicePitch;    // must be a multiple of "memoryAlignment.uploadBufferTextureSlice"
 };
 
 NriStruct(UploadHostMemoryToTextureDesc) {
@@ -1985,7 +1992,7 @@ NriStruct(AdapterDesc) {
     uint64_t sharedSystemMemorySize;
     uint32_t deviceId;
     uint32_t driverVersion; // GAPI and OS dependent
-    uint32_t queueNum[(uint32_t)NriScopedMember(QueueType, MAX_NUM)]; // per type; queues of different types may alias the same native queue
+    uint32_t queueNum[(uint32_t)NriMember(QueueType, MAX_NUM)]; // per type; queues of different types may alias the same native queue
     Nri(Vendor) vendor;
     Nri(Architecture) architecture;
     Nri(GraphicsAPI) supportedGraphicsAPIs;
@@ -2048,13 +2055,14 @@ NriStruct(DeviceDesc) {
         uint32_t bufferShaderResourceOffset;
         uint32_t constantBufferOffset;
         uint32_t scratchBufferOffset;
-        uint32_t shaderBindingTable;
+        uint32_t shaderBindingTableOffset;
+        uint32_t shaderRecord; // record stride alignment in shader binding tables
         uint32_t accelerationStructureOffset;
         uint32_t micromapOffset;
     } memoryAlignment;
 
     // Pipeline layout (see "nriFitPipelineLayoutSettingsIntoDeviceLimits")
-    // D3D12 only: "rootConstantSize" + "descriptorSetNum" * 4 + "rootDescriptorNum" * 8 + "reservedSize" <= 256, where
+    // D3D12: "rootConstantSize" + "descriptorSetNum" * 4 + "rootDescriptorNum" * 8 + "reservedSize" <= 256, where
     // "reservedSize" is 8 bytes for "ENABLE_DRAW_PARAMETERS_EMULATION" and 4 bytes for "ENABLE_DRAW_INDEX_EMULATION"
     struct {
         uint32_t descriptorSetMaxNum;
@@ -2149,15 +2157,9 @@ NriStruct(DeviceDesc) {
         } fragment;
 
         // Compute
-        //  - a "dispatch" consists of "work groups" (aka "thread groups")
-        //  - a "work group" consists of "waves" (aka "subgroups" or "warps")
-        //  - a "wave" consists of "lanes", which can can be active, inactive or a helper:
-        //    - active: the "lane" is performing its computations
-        //    - inactive: the "lane" is part of the "wave" but is currently masked out
-        //    - helper: these "lanes" are executed to provide auxiliary information (like derivatives) for active threads in the same 2x2 quad
-        //  - "invocation" (or "thread") is a single shader instance
-        //  - "lane" specifically refers to the position of a "thread" within a hardware "wave"
-        //  - the concept of "wave/lane" execution applies to all shader stages
+        // A dispatch contains workgroups, which run in waves (subgroups or warps). A lane is a thread's position in a wave.
+        // Lanes can be active, masked off, or helper lanes that supply values such as derivatives to active lanes in a 2x2 quad.
+        // An invocation is one shader thread. Waves and lanes apply to all shader stages
         struct {
             uint32_t dispatchMaxDim[3];
             uint32_t workGroupInvocationMaxNum;
@@ -2190,6 +2192,7 @@ NriStruct(DeviceDesc) {
         // Ray tracing
         struct {
             uint32_t shaderGroupIdentifierSize;
+            uint32_t shaderRecordMaxSize;
             uint32_t shaderBindingTableMaxStride;
             uint32_t shaderBindingTableMaxHitGroupRecordIndex; // SER hit-object table index limit (requires "tiers.shaderExecutionReordering >= 1")
             uint32_t shaderBindingTableMaxMissRecordIndex;     // SER hit-object table index limit (requires "tiers.shaderExecutionReordering >= 1")
@@ -2289,6 +2292,13 @@ NriStruct(DeviceDesc) {
         // https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_resource_heap_tier
         // 1 - a "Memory" can support resources from all 3 categories: buffers, attachments, all other textures
         uint8_t memory;
+
+        // https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_tiled_resources_tier
+        // 1 - sparse buffers and 2D textures (see "NRISparse.h")
+        // 2 - adds: zero reads and discarded writes for unbound tiles, shader residency feedback and LOD clamp
+        // 3 - adds: sparse 3D textures
+        // 4 - adds: sparse 2D texture arrays with packed mips
+        uint8_t sparseResources;
     } tiers;
 
     // Features
@@ -2310,6 +2320,10 @@ NriStruct(DeviceDesc) {
         bool sharedResources;                                     // see "BufferDesc::shared" and "TextureDesc::shared"
         bool sharedFences;                                        // see "FenceDesc::shared"
 
+        // Sparse resources ("QueueBindSparseMemory" on "GRAPHICS" queues requires "tiers.sparseResources != 0")
+        bool sparseBindingOnCompute;                              // "QueueBindSparseMemory" on "COMPUTE" queues
+        bool sparseBindingOnCopy;                                 // "QueueBindSparseMemory" on "COPY" queues
+
         // Texture compression
         bool textureCompressionBC;                                // all "BC" texture formats are supported
         bool textureCompressionETC2;                              // all "ETC2" texture formats are supported
@@ -2318,7 +2332,7 @@ NriStruct(DeviceDesc) {
         // Shader bytecode
         bool shaderBytecodeDXBC;                                  // DXBC can be passed to "ShaderDesc::bytecode"
         bool shaderBytecodeDXIL;                                  // DXIL can be passed to "ShaderDesc::bytecode"
-        bool shaderBytecodeSPIRV;                                 // SPIRV can be passed to "ShaderDesc::bytecode", WGPU expects Vulkan 1.2 environment
+        bool shaderBytecodeSPIRV;                                 // SPIRV can be passed to "ShaderDesc::bytecode" (WGPU: expects a Vulkan 1.2 environment)
         bool shaderBytecodeWGSL;                                  // WGSL can be passed to "ShaderDesc::bytecode"
         bool shaderBytecodeMETALLIB;                              // accepts native ".metallib" and pre-converted DXIL ".metalbundle" binaries
 
@@ -2352,7 +2366,7 @@ NriStruct(DeviceDesc) {
         bool lowLatency;                                          // NRILowLatency
         bool descriptorHeap;                                      // NRIDescriptorHeap
         bool video;                                               // NRIVideo
-        bool componentSwizzle;                                    // see "ComponentSwizzle" (unsupported only in D3D11)
+        bool componentSwizzle;                                    // see "ComponentSwizzle" (D3D11: unsupported)
         bool independentFrontAndBackStencilReferenceAndMasks;     // see "StencilAttachmentDesc::back"
         bool filterOpMinMax;                                      // see "FilterOp"
         bool constantAlphaBlendFactors;                           // see "BlendFactor::CONSTANT_ALPHA" and "BlendFactor::ONE_MINUS_CONSTANT_ALPHA"
@@ -2364,12 +2378,12 @@ NriStruct(DeviceDesc) {
         bool dynamicDepthBias;                                    // see "CmdSetDepthBias"
         bool viewportOriginBottomLeft;                            // see "Viewport"
         bool pipelineStatistics;                                  // see "QueryType::PIPELINE_STATISTICS"
-        bool rootConstantsOffset;                                 // see "SetRootConstantsDesc" (unsupported only in D3D11)
-        bool nonConstantBufferRootDescriptorOffset;               // see "SetRootDescriptorDesc" (unsupported only in D3D11)
+        bool rootConstantsOffset;                                 // see "SetRootConstantsDesc" (D3D11: unsupported)
+        bool nonConstantBufferRootDescriptorOffset;               // see "SetRootDescriptorDesc" (D3D11: unsupported)
         bool mutableDescriptorType;                               // see "DescriptorType::MUTABLE"
         bool extendedDynamicState;                                // VK: allows to use "VertexBufferDesc::stride" (dynamic) instead of "VertexStreamDesc::stride" (static). Widely supported
         bool unifiedTextureLayouts;                               // VK: allows to use "GENERAL" everywhere: https://docs.vulkan.org/refpages/latest/refpages/source/VK_KHR_unified_image_layouts.html
-        bool resourceAliasing;                                    // binding multiple distinct texture or buffer objects to overlap the same underlying memory allocation (unsupported only in D3D11)
+        bool resourceAliasing;                                    // placing textures or buffers in overlapping memory ranges (D3D11: unsupported); sparse tile aliasing is independent
         bool waveLaneNumControl;                                  // see "ComputePipelineDesc::waveLaneNum"
         bool instanceStepRate;                                    // see "VertexStreamDesc::instanceStepRate"
     } features;

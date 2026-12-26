@@ -1,14 +1,5 @@
 // © 2021 NVIDIA Corporation
 
-NRI_INLINE Result SwapChainD3D12::GetDisplayRefreshInfo(DisplayRefreshInfo& info) const {
-#if NRI_ENABLE_AMDAGS
-    const auto& amdExt = m_Device.GetAmdExt();
-    return QueryDisplayRefreshInfoD3D(m_Device, m_Hwnd, info, m_Device.HasNvExt(), amdExt.context, amdExt.library);
-#else
-    return QueryDisplayRefreshInfoD3D(m_Device, m_Hwnd, info, m_Device.HasNvExt());
-#endif
-}
-
 constexpr std::array<DXGI_FORMAT, (size_t)SwapChainFormat::MAX_NUM> g_swapChainFormat = {
     DXGI_FORMAT_R16G16B16A16_FLOAT, // BT709_G10_16BIT
     DXGI_FORMAT_R8G8B8A8_UNORM,     // BT709_G22_8BIT
@@ -26,14 +17,14 @@ constexpr std::array<DXGI_COLOR_SPACE_TYPE, (size_t)SwapChainFormat::MAX_NUM> g_
 NRI_VALIDATE_ARRAY(g_colorSpace);
 
 static inline uint8_t QueryLatestInterface(IDXGISwapChain* in, ComPtr<IDXGISwapChainBest>& out) {
-    static const IID versions[] = {
+    static constexpr IID versions[] = {
         __uuidof(IDXGISwapChain4),
         __uuidof(IDXGISwapChain3),
         __uuidof(IDXGISwapChain2),
         __uuidof(IDXGISwapChain1),
         __uuidof(IDXGISwapChain),
     };
-    const uint8_t n = (uint8_t)GetCountOf(versions);
+    constexpr uint8_t n = (uint8_t)GetCountOf(versions);
 
     uint8_t i = 0;
     for (; i < n; i++) {
@@ -74,11 +65,10 @@ Result SwapChainD3D12::Create(const SwapChainDesc& swapChainDesc) {
         if (SUCCEEDED(hr)) {
             uint32_t tearingSupport = 0;
             hr = dxgiFactory5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tearingSupport, sizeof(tearingSupport));
-            allowTearing = (SUCCEEDED(hr) && tearingSupport) ? true : false;
+            allowTearing = SUCCEEDED(hr) && tearingSupport;
         }
     }
 
-    // Create swapchain
     DXGI_FORMAT format = g_swapChainFormat[(uint32_t)swapChainDesc.format];
     DXGI_COLOR_SPACE_TYPE colorSpace = g_colorSpace[(uint32_t)swapChainDesc.format];
 
@@ -138,7 +128,7 @@ Result SwapChainD3D12::Create(const SwapChainDesc& swapChainDesc) {
             queuedFrameNum = 1;
 
         // https://docs.microsoft.com/en-us/windows/uwp/gaming/reduce-latency-with-dxgi-1-3-swap-chains#step-4-wait-before-rendering-each-frame
-        // IMPORTANT: SetMaximumFrameLatency must be called BEFORE GetFrameLatencyWaitableObject!
+        // Set the frame latency before requesting its waitable object
         hr = m_SwapChain->SetMaximumFrameLatency(queuedFrameNum);
         NRI_RETURN_ON_BAD_HRESULT(&m_Device, hr, "IDXGISwapChain2::SetMaximumFrameLatency");
 
@@ -194,33 +184,13 @@ Result SwapChainD3D12::Create(const SwapChainD3D12Desc& swapChainDesc) {
     return Result::SUCCESS;
 }
 
-Result SwapChainD3D12::CreateTextures(uint32_t textureNum) {
-    m_Textures.reserve(textureNum);
-
-    for (uint32_t i = 0; i < textureNum; i++) {
-        ComPtr<ID3D12Resource> textureNative;
-        HRESULT hr = m_SwapChain->GetBuffer(i, IID_PPV_ARGS(&textureNative));
-        NRI_RETURN_ON_BAD_HRESULT(&m_Device, hr, "IDXGISwapChain::GetBuffer");
-
-        TextureD3D12Desc textureDesc = {};
-        textureDesc.d3d12Resource = textureNative;
-
-        TextureD3D12* texture = nullptr;
-        const Result result = m_Device.CreateImplementation<TextureD3D12>(texture, textureDesc);
-
-        if (result != Result::SUCCESS)
-            return result;
-
-        m_Textures.push_back(texture);
-    }
-
-    return Result::SUCCESS;
-}
-
-NRI_INLINE Texture* const* SwapChainD3D12::GetTextures(uint32_t& textureNum) const {
-    textureNum = (uint32_t)m_Textures.size();
-
-    return (Texture**)m_Textures.data();
+NRI_INLINE Result SwapChainD3D12::GetDisplayRefreshInfo(DisplayRefreshInfo& info) const {
+#if NRI_ENABLE_AMDAGS
+    const auto& amdExt = m_Device.GetAmdExt();
+    return QueryDisplayRefreshInfoD3D(m_Device, m_Hwnd, info, m_Device.HasNvExt(), amdExt.context, amdExt.library);
+#else
+    return QueryDisplayRefreshInfoD3D(m_Device, m_Hwnd, info, m_Device.HasNvExt());
+#endif
 }
 
 NRI_INLINE Result SwapChainD3D12::AcquireNextTexture(uint32_t& textureIndex) {
@@ -267,7 +237,6 @@ NRI_INLINE Result SwapChainD3D12::Present(uint64_t presentId) {
         hr = m_SwapChain->Present(vsync ? 1 : 0, flags);
 
         uint32_t presentCount = 0;
-
         if (SUCCEEDED(hr) && presentId != 0 && SUCCEEDED(m_SwapChain->GetLastPresentCount(&presentCount))) {
             ExclusiveScope lock(m_Lock);
             m_PresentCounts[m_PresentCountNum++ % m_PresentCounts.size()] = {presentId, presentCount};
@@ -339,10 +308,8 @@ NRI_INLINE Result SwapChainD3D12::GetPresentTimings(PresentTiming* presentTiming
         return Result::SUCCESS;
 
     uint32_t historyNum = std::min(m_PresentCountNum, (uint32_t)m_PresentCounts.size());
-
     for (uint32_t i = 0; i < historyNum; i++) {
         const PresentCountD3D12& entry = m_PresentCounts[(m_PresentCountNum - 1 - i) % m_PresentCounts.size()];
-
         if (entry.presentCount == frameStatistics.PresentCount && entry.presentId > m_ReportedPresentId) {
             LARGE_INTEGER frequency = {};
             QueryPerformanceFrequency(&frequency);
@@ -445,4 +412,32 @@ NRI_INLINE Result SwapChainD3D12::GetLatencyReport(LatencyReport& latencyReport)
 #else
     return Result::UNSUPPORTED;
 #endif
+}
+
+NRI_INLINE Texture* const* SwapChainD3D12::GetTextures(uint32_t& textureNum) const {
+    textureNum = (uint32_t)m_Textures.size();
+
+    return (Texture**)m_Textures.data();
+}
+
+Result SwapChainD3D12::CreateTextures(uint32_t textureNum) {
+    m_Textures.reserve(textureNum);
+
+    for (uint32_t i = 0; i < textureNum; i++) {
+        ComPtr<ID3D12Resource> textureNative;
+        HRESULT hr = m_SwapChain->GetBuffer(i, IID_PPV_ARGS(&textureNative));
+        NRI_RETURN_ON_BAD_HRESULT(&m_Device, hr, "IDXGISwapChain::GetBuffer");
+
+        TextureD3D12Desc textureDesc = {};
+        textureDesc.d3d12Resource = textureNative;
+
+        TextureD3D12* texture = nullptr;
+        Result result = m_Device.CreateImplementation<TextureD3D12>(texture, textureDesc);
+        if (result != Result::SUCCESS)
+            return result;
+
+        m_Textures.push_back(texture);
+    }
+
+    return Result::SUCCESS;
 }

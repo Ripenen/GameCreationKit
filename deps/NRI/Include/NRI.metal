@@ -77,6 +77,8 @@ Ray tracing:
   - shader binding table records start with "NriShaderIdentifier" ("shaderGroupIdentifierSize" bytes, written by
     "WriteShaderGroupIdentifiers"). The hit record index follows DXR: "TopLevelInstance::shaderBindingTableRecordOffset"
     + "rayContributionToHitGroupIndex" + geometry index * "multiplierForGeometryContributionToHitGroupIndex"
+  - inline record constants follow the identifier; read them with "NriGetShaderRecordData<T>(context)".
+    The structure must match "RayTracingPipelineDesc::shaderRecord.size" and the HLSL constant-buffer layout
   - "CmdDispatchRays" and "CmdDispatchRaysIndirect" are supported
 */
 
@@ -197,6 +199,7 @@ struct NriRayContext {
     constant NriDescriptorEntry* resourceHeap; // "buffer(0)", cast to the shader's heap structure
     constant NriDescriptorEntry* samplerHeap;  // "buffer(1)"
     constant uchar* rootData;                  // "buffer(2)", cast to the shader's root data structure
+    constant uchar* shaderRecordData;          // inline constants of the current shader binding table record
     constant NriRayDispatchArguments* arguments;
     NriHitInfo hit; // closest-hit, any-hit and intersection shaders
     uint rayFlags;  // "RayFlags"
@@ -224,6 +227,11 @@ inline constant NriShaderIdentifier* NriGetShaderRecord(NriShaderTable table, ui
     return (constant NriShaderIdentifier*)(table.startAddress + ulong(index) * table.stride);
 }
 
+template <typename T>
+inline constant T& NriGetShaderRecordData(thread const NriRayContext& context) {
+    return *(constant T*)context.shaderRecordData;
+}
+
 // Hit attributes ("float2" barycentrics for triangles, the structure passed to "NriReportHit" for procedural primitives)
 template <typename T>
 inline thread T& NriGetHitAttributes(thread NriRayContext& context) {
@@ -240,7 +248,7 @@ inline void NriAcceptHitAndEndSearch(thread NriRayContext& context) {
     context.internal.status = NRI_HIT_STATUS_ACCEPT_AND_END_SEARCH;
 }
 
-// Calls the any-hit shader (if any, and the candidate is not opaque) for a candidate described by "candidate", returns "NRI_HIT_STATUS_*"
+// Opaque candidates and candidates without an any-hit shader are accepted directly
 inline uint _NriRunAnyHit(thread NriRayContext& candidate) {
     if (candidate.internal.isOpaque || !candidate.internal.anyHitShaderHandle)
         return NRI_HIT_STATUS_ACCEPT;
@@ -251,8 +259,7 @@ inline uint _NriRunAnyHit(thread NriRayContext& candidate) {
     return candidate.internal.status;
 }
 
-// Intersection shaders: DXR "ReportHit". Returns "true" if the hit was accepted. Accepted hits update "context.hit.distance" and "hitKind",
-// "context.attributes" keeps the attributes of the closest accepted hit
+// Equivalent to DXR "ReportHit" in an intersection shader. Returns true on acceptance and updates the closest hit's distance, kind and attributes
 template <typename T>
 inline bool NriReportHit(thread NriRayContext& context, float distance, uint hitKind, thread const T& attributes) {
     static_assert(sizeof(T) <= NRI_HIT_ATTRIBUTES_MAX_SIZE, "Hit attributes are limited to 32 bytes");
@@ -335,6 +342,7 @@ inline void NriTraceRay(thread NriRayContext& context, constant NriAccelerationS
         constant NriShaderIdentifier* record = NriGetShaderRecord(context.arguments->hit, hitIndex);
 
         NriRayContext candidate = callee;
+        candidate.shaderRecordData = (constant uchar*)(record + 1);
         candidate.hit.distance = query.get_committed_intersection_type() == intersection_type::none ? r.max_distance : query.get_committed_distance();
         candidate.hit.instanceIndex = instanceIndex;
         candidate.hit.instanceId = query.get_candidate_user_instance_id();
@@ -415,6 +423,7 @@ inline void NriTraceRay(thread NriRayContext& context, constant NriAccelerationS
     } else
         record = NriGetShaderRecord(context.arguments->miss, missShaderIndex);
 
+    callee.shaderRecordData = (constant uchar*)(record + 1);
     if (record->shaderHandle)
         context.arguments->functions[record->shaderHandle](callee, payload);
 }
@@ -425,6 +434,7 @@ inline void NriCallShader(thread NriRayContext& context, uint shaderIndex, threa
 
     if (record->shaderHandle) {
         NriRayContext callee = context;
+        callee.shaderRecordData = (constant uchar*)(record + 1);
         context.arguments->functions[record->shaderHandle](callee, parameter);
     }
 }

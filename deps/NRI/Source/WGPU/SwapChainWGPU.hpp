@@ -1,9 +1,5 @@
 // © 2026 NVIDIA Corporation
 
-NRI_INLINE Result SwapChainWGPU::GetDisplayRefreshInfo(DisplayRefreshInfo& info) const {
-    return QueryDisplayRefreshInfo(m_Device, m_Window, info);
-}
-
 static inline WGPUTextureFormat GetSurfaceFormat(const WGPUSurfaceCapabilities& capabilities, SwapChainFormat format) {
     WGPUTextureFormat requested = GetSwapChainTextureFormat(format);
 
@@ -24,7 +20,6 @@ static inline WGPUTextureFormat GetSurfaceFormat(const WGPUSurfaceCapabilities& 
 
 static inline WGPUPresentMode GetSurfacePresentMode(const WGPUSurfaceCapabilities& capabilities, SwapChainBits flags) {
     WGPUPresentMode requested = (flags & SwapChainBits::VSYNC) ? WGPUPresentMode_Fifo : ((flags & SwapChainBits::ALLOW_TEARING) ? WGPUPresentMode_Immediate : WGPUPresentMode_Mailbox);
-
     for (size_t i = 0; i < capabilities.presentModeCount; i++) {
         if (capabilities.presentModes[i] == requested)
             return requested;
@@ -112,17 +107,15 @@ Result SwapChainWGPU::Create(const SwapChainDesc& swapChainDesc) {
     WGPUTextureFormat format = GetSurfaceFormat(capabilities, swapChainDesc.format);
     WGPUPresentMode presentMode = GetSurfacePresentMode(capabilities, swapChainDesc.flags);
     WGPUCompositeAlphaMode alphaMode = GetSurfaceAlphaMode(capabilities);
-
     WGPUTextureUsage usage = (WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst) & capabilities.usages;
 
-    // TODO: remove WAR when wgpu-native fixes "to_native_texture_usage_flags", which reports COPY_DST as CopySrc.
-    // https://github.com/gfx-rs/wgpu-native/blob/v29.0.1.1/src/conv.rs#L1759-L1766
+    // TODO: remove this workaround when wgpu-native stops reporting "CopyDst" as "CopySrc".
+    // See https://github.com/gfx-rs/wgpu-native/blob/v29.0.1.1/src/conv.rs#L1759-L1766
     if (wgpuGetVersion() == 0x1D000101 && (capabilities.usages & WGPUTextureUsage_CopySrc)) // v29.0.1.1
         usage |= WGPUTextureUsage_CopyDst;
 
     wgpuSurfaceCapabilitiesFreeMembers(capabilities);
 
-    // TODO: WGPU surface configuration does not implement NRI present scaling/gravity, queued frame count, waitable swapchain, or low-latency flags.
     WGPUSurfaceConfiguration desc = WGPU_SURFACE_CONFIGURATION_INIT;
     desc.device = m_Device;
     desc.format = format;
@@ -154,14 +147,12 @@ Result SwapChainWGPU::Create(const SwapChainDesc& swapChainDesc) {
     return Result::SUCCESS;
 }
 
-Texture* const* SwapChainWGPU::GetTextures(uint32_t& textureNum) const {
-    textureNum = (uint32_t)m_Textures.size();
-
-    return (Texture**)m_Textures.data();
+NRI_INLINE Result SwapChainWGPU::GetDisplayRefreshInfo(DisplayRefreshInfo& info) const {
+    return QueryDisplayRefreshInfo(m_Device, m_Window, info);
 }
 
 Result SwapChainWGPU::GetDisplayDesc(DisplayDesc& displayDesc) {
-    // TODO: DisplayDescHelper is HWND-based. Add X11/Wayland/macOS display queries for non-Windows swapchains.
+    // TODO: add display queries for X11, Wayland, and macOS
     return DisplayDescHelper::GetDisplayDesc(m_Window.windows.hwnd, displayDesc);
 }
 
@@ -184,7 +175,6 @@ Result SwapChainWGPU::AcquireNextTexture(uint32_t& textureIndex) {
 }
 
 Result SwapChainWGPU::WaitForPresent() {
-    // TODO: WGPU has no waitable-swapchain equivalent. Keep "features.waitableSwapChain = false".
     return Result::UNSUPPORTED;
 }
 
@@ -196,4 +186,10 @@ Result SwapChainWGPU::Present() {
     }
 
     return status == WGPUStatus_Success ? Result::SUCCESS : Result::FAILURE;
+}
+
+Texture* const* SwapChainWGPU::GetTextures(uint32_t& textureNum) const {
+    textureNum = (uint32_t)m_Textures.size();
+
+    return (Texture**)m_Textures.data();
 }

@@ -20,7 +20,7 @@ class CookCache final {
 public:
     static constexpr std::uint32_t kCacheFormatVersion = 1;
     // Bump when cooker algorithms or output format versions change.
-    static constexpr std::uint32_t kCookerSchemaVersion = 2;
+    static constexpr std::uint32_t kCookerSchemaVersion = 3;
 
     bool Load(const std::filesystem::path& cacheFilePath);
     void Save(const std::filesystem::path& cacheFilePath) const;

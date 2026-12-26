@@ -39,7 +39,6 @@ QueueMetal::~QueueMetal() {
     }
 
     NS::Error* error = m_Error.load();
-
     if (error)
         error->release();
 
@@ -63,6 +62,20 @@ QueueMetal::~QueueMetal() {
     }
 }
 
+void QueueMetal::WaitForDrawable(CA::MetalDrawable* drawable, FenceMetal& acquireFence) {
+    std::lock_guard<std::mutex> lock(m_Lock);
+
+    m_Queue->wait(drawable);
+    m_Queue->signalEvent(acquireFence.GetNativeObject(), acquireFence.NextSignalValue());
+}
+
+void QueueMetal::SignalDrawable(CA::MetalDrawable* drawable, FenceMetal& releaseFence) {
+    std::lock_guard<std::mutex> lock(m_Lock);
+
+    m_Queue->wait(releaseFence.GetNativeObject(), releaseFence.GetScheduledValue());
+    m_Queue->signalDrawable(drawable);
+}
+
 Result QueueMetal::Create() {
     m_Queue = m_Device.GetNativeObject()->newMTL4CommandQueue();
 
@@ -76,61 +89,33 @@ Result QueueMetal::Create(MTL4::CommandQueue* queue) {
     return Finalize();
 }
 
-Result QueueMetal::Finalize() {
-    if (!m_Queue)
-        return Result::FAILURE;
+NRI_INLINE Result QueueMetal::WaitIdle() {
+    uint64_t value = 0;
+    uint64_t commitNum = 0;
 
-    // The device residency set covers all command buffers committed to the queue
-    m_Queue->addResidencySet(m_Device.GetResidencySet());
+    {
+        std::lock_guard<std::mutex> lock(m_Lock);
+        value = SignalIdle(commitNum);
+    }
 
-    m_IdleEvent = m_Device.GetNativeObject()->newSharedEvent();
-    m_PendingCommits = dispatch_group_create();
-
-    if (!m_IdleEvent || !m_PendingCommits)
-        return Result::OUT_OF_MEMORY;
-
-    return Result::SUCCESS;
+    return WaitForSignal(value, commitNum);
 }
 
-Result QueueMetal::Commit(const MTL4::CommandBuffer* const* commandBuffers, uint32_t commandBufferNum) {
-    if (m_Error.load())
-        return Result::DEVICE_LOST;
-
-    if (!commandBufferNum)
-        return Result::SUCCESS;
-
-    // Commit and feedback handler registration can create autoreleased objects
-    AutoreleasePoolMetal autoreleasePool;
-
-    // "MTL4CommitOptions" can't be reused: a feedback handler is called only for the first commit
-    MTL4::CommitOptions* options = MTL4::CommitOptions::alloc()->init();
-    options->addFeedbackHandler([this](MTL4::CommitFeedback* result) {
-        if (NS::Error* error = result->error()) {
-            error->retain();
-            NS::Error* expected = nullptr;
-
-            if (!m_Error.compare_exchange_strong(expected, error))
-                error->release();
-        }
-
-        m_FeedbackNum.fetch_add(1, std::memory_order_release);
-        dispatch_group_leave(m_PendingCommits); // the last access to "this"
-    });
-
-    dispatch_group_enter(m_PendingCommits);
-    m_Queue->commit(commandBuffers, commandBufferNum, options);
-    options->release();
-
-    m_CommitNum++;
-
-    return Result::SUCCESS;
+NRI_INLINE void QueueMetal::SetDebugName(const char* name) {
+    // "MTL4CommandQueue::label" is read-only, it can only be set via "MTL4CommandQueueDescriptor" at creation
+    MaybeUnused(name);
 }
 
-uint64_t QueueMetal::SignalIdle(uint64_t& commitNum) {
-    commitNum = m_CommitNum;
-    m_Queue->signalEvent(m_IdleEvent, ++m_IdleValue);
+NRI_INLINE void QueueMetal::GetCalibratedTimestamps(uint64_t& timestampGPU, uint64_t& timestampCPU) {
+    // Convert the GPU sample from nanoseconds to counter heap ticks ("timestampFrequencyHz").
+    // The CPU sample is already in the "CLOCK_UPTIME_RAW" nanosecond domain
+    MTL::Timestamp cpu = 0;
+    MTL::Timestamp gpu = 0;
+    m_Device.GetNativeObject()->sampleTimestamps(&cpu, &gpu);
 
-    return m_IdleValue;
+    uint64_t frequency = m_Device.GetDesc().other.timestampFrequencyHz;
+    timestampGPU = uint64_t((unsigned __int128)gpu * frequency / 1000000000ull);
+    timestampCPU = cpu;
 }
 
 NRI_INLINE Result QueueMetal::Submit(const QueueSubmitDesc& queueSubmitDesc) {
@@ -167,39 +152,164 @@ NRI_INLINE Result QueueMetal::Submit(const QueueSubmitDesc& queueSubmitDesc) {
     return Result::SUCCESS;
 }
 
-void QueueMetal::WaitForDrawable(CA::MetalDrawable* drawable, FenceMetal& acquireFence) {
-    std::lock_guard<std::mutex> lock(m_Lock);
+NRI_INLINE Result QueueMetal::UploadHostMemoryToTexture(const UploadHostMemoryToTextureDesc* copyDescs, uint32_t copyDescNum) {
+    if (!copyDescNum)
+        return Result::SUCCESS;
 
-    m_Queue->wait(drawable);
-    m_Queue->signalEvent(acquireFence.GetNativeObject(), acquireFence.NextSignalValue());
+    Scratch<HostTextureCopyLayoutMetal> layouts = NRI_ALLOCATE_SCRATCH(m_Device, HostTextureCopyLayoutMetal, copyDescNum);
+    uint64_t stagingSize = 0;
+
+    for (uint32_t i = 0; i < copyDescNum; i++)
+        layouts[i] = GetHostTextureCopyLayout(*(TextureMetal*)copyDescs[i].dstTexture, copyDescs[i].dstRegion, stagingSize);
+
+    // "computeCommandEncoder" returns an autoreleased object
+    AutoreleasePoolMetal autoreleasePool;
+    std::lock_guard<std::mutex> lock(m_TransferLock);
+
+    // No waiting before: all prior GPU access to the copied subresources must be complete before the call
+    MTL4::ComputeCommandEncoder* encoder = nullptr;
+    Result result = BeginTransfer(stagingSize, encoder);
+
+    if (result != Result::SUCCESS)
+        return result;
+
+    uint8_t* stagingData = (uint8_t*)m_TransferBuffer->contents();
+    for (uint32_t i = 0; i < copyDescNum; i++) {
+        const UploadHostMemoryToTextureDesc& copyDesc = copyDescs[i];
+        const HostTextureCopyLayoutMetal& layout = layouts[i];
+        uint32_t srcRowPitch = copyDesc.srcRowPitch ? copyDesc.srcRowPitch : layout.rowSize;
+        uint32_t srcSlicePitch = copyDesc.srcSlicePitch ? copyDesc.srcSlicePitch : srcRowPitch * layout.rowNum;
+        for (uint32_t z = 0; z < layout.depth; z++) {
+            for (uint32_t y = 0; y < layout.rowNum; y++)
+                memcpy(stagingData + layout.offset + uint64_t(z) * layout.slicePitch + uint64_t(y) * layout.rowPitch, (const uint8_t*)copyDesc.srcData + uint64_t(z) * srcSlicePitch + uint64_t(y) * srcRowPitch, layout.rowSize);
+        }
+
+        encoder->copyFromBuffer(m_TransferBuffer, layout.offset, layout.rowPitch, layout.slicePitch, layout.size, ((TextureMetal*)copyDesc.dstTexture)->GetNativeObject(), copyDesc.dstRegion.layerOffset, copyDesc.dstRegion.mipOffset, MTL::Origin(copyDesc.dstRegion.x, copyDesc.dstRegion.y, copyDesc.dstRegion.z));
+    }
+
+    encoder->endEncoding();
+
+    result = EndTransfer();
+    TrimTransfer();
+
+    return result;
 }
 
-void QueueMetal::SignalDrawable(CA::MetalDrawable* drawable, FenceMetal& releaseFence) {
-    std::lock_guard<std::mutex> lock(m_Lock);
+NRI_INLINE Result QueueMetal::ReadbackTextureToHostMemory(const ReadbackTextureToHostMemoryDesc* copyDescs, uint32_t copyDescNum) {
+    if (!copyDescNum)
+        return Result::SUCCESS;
 
-    m_Queue->wait(releaseFence.GetNativeObject(), releaseFence.GetScheduledValue());
-    m_Queue->signalDrawable(drawable);
+    Scratch<HostTextureCopyLayoutMetal> layouts = NRI_ALLOCATE_SCRATCH(m_Device, HostTextureCopyLayoutMetal, copyDescNum);
+    uint64_t stagingSize = 0;
+
+    for (uint32_t i = 0; i < copyDescNum; i++)
+        layouts[i] = GetHostTextureCopyLayout(*(TextureMetal*)copyDescs[i].srcTexture, copyDescs[i].srcRegion, stagingSize);
+
+    // "computeCommandEncoder" returns an autoreleased object
+    AutoreleasePoolMetal autoreleasePool;
+    std::lock_guard<std::mutex> lock(m_TransferLock);
+
+    // No waiting before: all prior GPU access to the copied subresources must be complete before the call
+    MTL4::ComputeCommandEncoder* encoder = nullptr;
+    Result result = BeginTransfer(stagingSize, encoder);
+
+    if (result != Result::SUCCESS)
+        return result;
+
+    for (uint32_t i = 0; i < copyDescNum; i++) {
+        const ReadbackTextureToHostMemoryDesc& copyDesc = copyDescs[i];
+        const HostTextureCopyLayoutMetal& layout = layouts[i];
+        encoder->copyFromTexture(((TextureMetal*)copyDesc.srcTexture)->GetNativeObject(), copyDesc.srcRegion.layerOffset, copyDesc.srcRegion.mipOffset, MTL::Origin(copyDesc.srcRegion.x, copyDesc.srcRegion.y, copyDesc.srcRegion.z), layout.size, m_TransferBuffer, layout.offset, layout.rowPitch, layout.slicePitch);
+    }
+
+    encoder->endEncoding();
+
+    result = EndTransfer();
+
+    if (result == Result::SUCCESS) {
+        const uint8_t* stagingData = (const uint8_t*)m_TransferBuffer->contents();
+        for (uint32_t i = 0; i < copyDescNum; i++) {
+            const ReadbackTextureToHostMemoryDesc& copyDesc = copyDescs[i];
+            const HostTextureCopyLayoutMetal& layout = layouts[i];
+            uint32_t dstRowPitch = copyDesc.dstRowPitch ? copyDesc.dstRowPitch : layout.rowSize;
+            uint32_t dstSlicePitch = copyDesc.dstSlicePitch ? copyDesc.dstSlicePitch : dstRowPitch * layout.rowNum;
+            for (uint32_t z = 0; z < layout.depth; z++) {
+                for (uint32_t y = 0; y < layout.rowNum; y++)
+                    memcpy((uint8_t*)copyDesc.dstData + uint64_t(z) * dstSlicePitch + uint64_t(y) * dstRowPitch, stagingData + layout.offset + uint64_t(z) * layout.slicePitch + uint64_t(y) * layout.rowPitch, layout.rowSize);
+            }
+        }
+    }
+
+    TrimTransfer();
+
+    return result;
 }
 
-NRI_INLINE void QueueMetal::GetCalibratedTimestamps(uint64_t& timestampGPU, uint64_t& timestampCPU) {
-    // "sampleTimestamps" returns nanoseconds for both. GPU: converted to counter heap timestamp ticks ("timestampFrequencyHz").
-    // CPU: nanoseconds in the "CLOCK_UPTIME_RAW" domain ("mach_absolute_time" converted to nanoseconds)
-    MTL::Timestamp cpu = 0;
-    MTL::Timestamp gpu = 0;
-    m_Device.GetNativeObject()->sampleTimestamps(&cpu, &gpu);
+void QueueMetal::TrimTransfer() {
+    // Don't keep huge staging buffers (unless still in use)
+    if (m_TransferBuffer && m_TransferBuffer->length() > MAX_CACHED_HOST_COPY_RESOURCE_SIZE && m_IdleEvent->signaledValue() >= m_TransferValue) {
+        m_Device.RemoveResidency(m_TransferBuffer);
+        m_TransferBuffer->release();
+        m_TransferBuffer = nullptr;
+    }
+}
 
-    const uint64_t frequency = m_Device.GetDesc().other.timestampFrequencyHz;
-    timestampGPU = uint64_t((unsigned __int128)gpu * frequency / 1000000000ull);
-    timestampCPU = cpu;
+Result QueueMetal::Finalize() {
+    if (!m_Queue)
+        return Result::FAILURE;
+
+    // The device residency set covers all command buffers committed to the queue
+    m_Queue->addResidencySet(m_Device.GetResidencySet());
+
+    m_IdleEvent = m_Device.GetNativeObject()->newSharedEvent();
+    m_PendingCommits = dispatch_group_create();
+
+    if (!m_IdleEvent || !m_PendingCommits)
+        return Result::OUT_OF_MEMORY;
+
+    return Result::SUCCESS;
+}
+
+Result QueueMetal::Commit(const MTL4::CommandBuffer* const* commandBuffers, uint32_t commandBufferNum) {
+    if (m_Error.load())
+        return Result::DEVICE_LOST;
+
+    if (!commandBufferNum)
+        return Result::SUCCESS;
+
+    // Commit and feedback handler registration can create autoreleased objects
+    AutoreleasePoolMetal autoreleasePool;
+
+    // "MTL4CommitOptions" can't be reused: a feedback handler is called only for the first commit
+    MTL4::CommitOptions* options = MTL4::CommitOptions::alloc()->init();
+    options->addFeedbackHandler([this](MTL4::CommitFeedback* result) {
+        if (NS::Error* error = result->error()) {
+            error->retain();
+
+            NS::Error* expected = nullptr;
+            if (!m_Error.compare_exchange_strong(expected, error))
+                error->release();
+        }
+
+        m_FeedbackNum.fetch_add(1, std::memory_order_release);
+        dispatch_group_leave(m_PendingCommits); // the last access to "this"
+    });
+
+    dispatch_group_enter(m_PendingCommits);
+    m_Queue->commit(commandBuffers, commandBufferNum, options);
+    options->release();
+
+    m_CommitNum++;
+
+    return Result::SUCCESS;
 }
 
 Result QueueMetal::WaitForSignal(uint64_t value, uint64_t commitNum) {
-    const bool isCompleted = m_IdleEvent->waitUntilSignaledValue(value, NRI_TIMEOUT_FENCE);
+    bool isCompleted = m_IdleEvent->waitUntilSignaledValue(value, NRI_TIMEOUT_FENCE);
 
     // Commit errors are reported by feedback handlers, which are called asynchronously after completion
     if (isCompleted) {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(NRI_TIMEOUT_FENCE);
-
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(NRI_TIMEOUT_FENCE);
         while (m_FeedbackNum.load(std::memory_order_acquire) < commitNum && std::chrono::steady_clock::now() < deadline)
             std::this_thread::sleep_for(std::chrono::microseconds(10));
     }
@@ -212,18 +322,6 @@ Result QueueMetal::WaitForSignal(uint64_t value, uint64_t commitNum) {
     }
 
     return isCompleted ? Result::SUCCESS : Result::FAILURE;
-}
-
-NRI_INLINE Result QueueMetal::WaitIdle() {
-    uint64_t value = 0;
-    uint64_t commitNum = 0;
-
-    {
-        std::lock_guard<std::mutex> lock(m_Lock);
-        value = SignalIdle(commitNum);
-    }
-
-    return WaitForSignal(value, commitNum);
 }
 
 Result QueueMetal::BeginTransfer(uint64_t stagingSize, MTL4::ComputeCommandEncoder*& encoder) {
@@ -286,113 +384,9 @@ Result QueueMetal::EndTransfer() {
     return result;
 }
 
-void QueueMetal::TrimTransfer() {
-    // Don't keep huge staging buffers (unless still in use)
-    if (m_TransferBuffer && m_TransferBuffer->length() > MAX_CACHED_HOST_COPY_RESOURCE_SIZE && m_IdleEvent->signaledValue() >= m_TransferValue) {
-        m_Device.RemoveResidency(m_TransferBuffer);
-        m_TransferBuffer->release();
-        m_TransferBuffer = nullptr;
-    }
-}
+uint64_t QueueMetal::SignalIdle(uint64_t& commitNum) {
+    commitNum = m_CommitNum;
+    m_Queue->signalEvent(m_IdleEvent, ++m_IdleValue);
 
-NRI_INLINE Result QueueMetal::UploadHostMemoryToTexture(const UploadHostMemoryToTextureDesc* copyDescs, uint32_t copyDescNum) {
-    if (!copyDescNum)
-        return Result::SUCCESS;
-
-    Scratch<HostTextureCopyLayoutMetal> layouts = NRI_ALLOCATE_SCRATCH(m_Device, HostTextureCopyLayoutMetal, copyDescNum);
-    uint64_t stagingSize = 0;
-
-    for (uint32_t i = 0; i < copyDescNum; i++)
-        layouts[i] = GetHostTextureCopyLayout(*(TextureMetal*)copyDescs[i].dstTexture, copyDescs[i].dstRegion, stagingSize);
-
-    // "computeCommandEncoder" returns an autoreleased object
-    AutoreleasePoolMetal autoreleasePool;
-    std::lock_guard<std::mutex> lock(m_TransferLock);
-
-    // No waiting before: all prior GPU access to the copied subresources must be complete before the call
-    MTL4::ComputeCommandEncoder* encoder = nullptr;
-    Result result = BeginTransfer(stagingSize, encoder);
-
-    if (result != Result::SUCCESS)
-        return result;
-
-    uint8_t* stagingData = (uint8_t*)m_TransferBuffer->contents();
-
-    for (uint32_t i = 0; i < copyDescNum; i++) {
-        const UploadHostMemoryToTextureDesc& copyDesc = copyDescs[i];
-        const HostTextureCopyLayoutMetal& layout = layouts[i];
-        uint32_t srcRowPitch = copyDesc.srcRowPitch ? copyDesc.srcRowPitch : layout.rowSize;
-        uint32_t srcSlicePitch = copyDesc.srcSlicePitch ? copyDesc.srcSlicePitch : srcRowPitch * layout.rowNum;
-
-        for (uint32_t z = 0; z < layout.depth; z++) {
-            for (uint32_t y = 0; y < layout.rowNum; y++)
-                memcpy(stagingData + layout.offset + uint64_t(z) * layout.slicePitch + uint64_t(y) * layout.rowPitch, (const uint8_t*)copyDesc.srcData + uint64_t(z) * srcSlicePitch + uint64_t(y) * srcRowPitch, layout.rowSize);
-        }
-
-        encoder->copyFromBuffer(m_TransferBuffer, layout.offset, layout.rowPitch, layout.slicePitch, layout.size, ((TextureMetal*)copyDesc.dstTexture)->GetNativeObject(), copyDesc.dstRegion.layerOffset, copyDesc.dstRegion.mipOffset, MTL::Origin(copyDesc.dstRegion.x, copyDesc.dstRegion.y, copyDesc.dstRegion.z));
-    }
-
-    encoder->endEncoding();
-
-    result = EndTransfer();
-    TrimTransfer();
-
-    return result;
-}
-
-NRI_INLINE Result QueueMetal::ReadbackTextureToHostMemory(const ReadbackTextureToHostMemoryDesc* copyDescs, uint32_t copyDescNum) {
-    if (!copyDescNum)
-        return Result::SUCCESS;
-
-    Scratch<HostTextureCopyLayoutMetal> layouts = NRI_ALLOCATE_SCRATCH(m_Device, HostTextureCopyLayoutMetal, copyDescNum);
-    uint64_t stagingSize = 0;
-
-    for (uint32_t i = 0; i < copyDescNum; i++)
-        layouts[i] = GetHostTextureCopyLayout(*(TextureMetal*)copyDescs[i].srcTexture, copyDescs[i].srcRegion, stagingSize);
-
-    // "computeCommandEncoder" returns an autoreleased object
-    AutoreleasePoolMetal autoreleasePool;
-    std::lock_guard<std::mutex> lock(m_TransferLock);
-
-    // No waiting before: all prior GPU access to the copied subresources must be complete before the call
-    MTL4::ComputeCommandEncoder* encoder = nullptr;
-    Result result = BeginTransfer(stagingSize, encoder);
-
-    if (result != Result::SUCCESS)
-        return result;
-
-    for (uint32_t i = 0; i < copyDescNum; i++) {
-        const ReadbackTextureToHostMemoryDesc& copyDesc = copyDescs[i];
-        const HostTextureCopyLayoutMetal& layout = layouts[i];
-        encoder->copyFromTexture(((TextureMetal*)copyDesc.srcTexture)->GetNativeObject(), copyDesc.srcRegion.layerOffset, copyDesc.srcRegion.mipOffset, MTL::Origin(copyDesc.srcRegion.x, copyDesc.srcRegion.y, copyDesc.srcRegion.z), layout.size, m_TransferBuffer, layout.offset, layout.rowPitch, layout.slicePitch);
-    }
-
-    encoder->endEncoding();
-
-    result = EndTransfer();
-
-    if (result == Result::SUCCESS) {
-        const uint8_t* stagingData = (const uint8_t*)m_TransferBuffer->contents();
-
-        for (uint32_t i = 0; i < copyDescNum; i++) {
-            const ReadbackTextureToHostMemoryDesc& copyDesc = copyDescs[i];
-            const HostTextureCopyLayoutMetal& layout = layouts[i];
-            uint32_t dstRowPitch = copyDesc.dstRowPitch ? copyDesc.dstRowPitch : layout.rowSize;
-            uint32_t dstSlicePitch = copyDesc.dstSlicePitch ? copyDesc.dstSlicePitch : dstRowPitch * layout.rowNum;
-
-            for (uint32_t z = 0; z < layout.depth; z++) {
-                for (uint32_t y = 0; y < layout.rowNum; y++)
-                    memcpy((uint8_t*)copyDesc.dstData + uint64_t(z) * dstSlicePitch + uint64_t(y) * dstRowPitch, stagingData + layout.offset + uint64_t(z) * layout.slicePitch + uint64_t(y) * layout.rowPitch, layout.rowSize);
-            }
-        }
-    }
-
-    TrimTransfer();
-
-    return result;
-}
-
-NRI_INLINE void QueueMetal::SetDebugName(const char* name) {
-    // "MTL4CommandQueue::label" is read-only, it can only be set via "MTL4CommandQueueDescriptor" at creation
-    MaybeUnused(name);
+    return m_IdleValue;
 }

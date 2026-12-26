@@ -43,10 +43,12 @@ target_include_directories(earcut SYSTEM INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/
 add_library(cgltf INTERFACE)
 target_include_directories(cgltf SYSTEM INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/cgltf")
 
-add_library(tinyobjloader INTERFACE)
-target_include_directories(tinyobjloader SYSTEM INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/tinyobjloader")
-# Embedded fast_float shim lacks constexpr on tinyobj_ff helpers under MSVC C++20 (/std:c++20).
-target_compile_definitions(tinyobjloader INTERFACE TINYOBJLOADER_DISABLE_FAST_FLOAT)
+add_library(tinyobjloader STATIC
+    tinyobjloader/src/tiny_obj_c.c
+    tinyobjloader/src/tobj_tess.c
+)
+target_compile_features(tinyobjloader PRIVATE c_std_11)
+target_include_directories(tinyobjloader SYSTEM PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/tinyobjloader/src")
 
 add_library(ufbx STATIC ufbx/ufbx.c)
 target_include_directories(ufbx SYSTEM PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/ufbx")

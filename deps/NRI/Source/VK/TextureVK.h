@@ -5,10 +5,6 @@
 namespace nri {
 
 struct TextureVK final : public DebugNameBase {
-    inline TextureVK(DeviceVK& device)
-        : m_Device(device) {
-    }
-
     inline VkImage GetHandle() const {
         return m_Handle;
     }
@@ -33,25 +29,39 @@ struct TextureVK final : public DebugNameBase {
         return GetDimension(GraphicsAPI::VK, m_Desc, dimensionIndex, mip);
     }
 
+    inline const VkSparseImageMemoryRequirements& GetSparseMemoryRequirements() const {
+        return m_SparseMemoryRequirements;
+    }
+
+    inline TextureVK(DeviceVK& device)
+        : m_Device(device) {
+    }
+
     ~TextureVK();
 
     Result Create(const TextureDesc& textureDesc);
     Result Create(const TextureVKDesc& textureVKDesc);
     Result AllocateAndBindMemory(MemoryLocation memoryLocation, float priority, bool committed);
-    Result BindMemory(const MemoryVK& memory, uint64_t offset);
-    Result GetSharedHandle(SharedHandle& sharedHandle) const;
-    void GetMemoryDesc(MemoryLocation memoryLocation, MemoryDesc& memoryDesc) const;
+    Result BindMemory(MemoryVK& memory, uint64_t offset);
 
-    //================================================================================================================
     // DebugNameBase
-    //================================================================================================================
 
     void SetDebugName(const char* name) NRI_DEBUG_NAME_OVERRIDE;
 
+    // NRI
+
+    void GetMemoryDesc(MemoryLocation memoryLocation, MemoryDesc& memoryDesc) const;
+    void GetSparseDesc(TextureSparseDesc& textureSparseDesc) const;
+    Result GetSharedHandle(SharedHandle& sharedHandle) const;
+
 private:
+    Result InitializeSparse();
+
+private:
+    VkSparseImageMemoryRequirements m_SparseMemoryRequirements = {}; // sparse textures
+    TextureDesc m_Desc = {};
     DeviceVK& m_Device;
     VkImage m_Handle = VK_NULL_HANDLE;
-    TextureDesc m_Desc = {};
     VmaAllocation m_VmaAllocation = nullptr;
     VkDeviceMemory m_SharedMemory = VK_NULL_HANDLE;
     uint64_t m_SharedSize = 0;

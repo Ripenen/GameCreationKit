@@ -33,7 +33,7 @@ NRI_VALIDATE_ARRAY(g_IRShaderStages);
 static_assert((uint32_t)StageBits::CALLABLE_SHADER == 1u << 17, "Unexpected 'StageBits' layout");
 
 static inline IRShaderStage GetIRShaderStage(StageBits stage) {
-    const uint32_t index = (uint32_t)__builtin_ctz((uint32_t)stage);
+    uint32_t index = (uint32_t)__builtin_ctz((uint32_t)stage);
 
     return index < g_IRShaderStages.size() ? g_IRShaderStages[index] : IRShaderStageInvalid;
 }
@@ -174,7 +174,6 @@ static inline uint64_t GetConverterHash(DeviceMetal& device) {
 
         const mach_header_64* image = (const mach_header_64*)info.dli_fbase;
         const uint8_t* command = (const uint8_t*)(image + 1);
-
         for (uint32_t i = 0; image->magic == MH_MAGIC_64 && i < image->ncmds; i++) {
             load_command loadCommand = {};
             memcpy(&loadCommand, command, sizeof(loadCommand));
@@ -234,7 +233,7 @@ struct ConvertedVertexInputDescMetal {
 static inline uint8_t* WriteConvertedShader(Vector<uint8_t>& storage, ConvertedShaderHeaderMetal& header, const char* entryPoint, const char* functionName, size_t functionNameLength,
     const ConvertedVertexInputDescMetal* vertexInputs, uint32_t vertexInputNum, size_t metallibSize) {
     auto append = [&](const char* string, size_t length) {
-        const uint32_t offset = (uint32_t)storage.size();
+        uint32_t offset = (uint32_t)storage.size();
         storage.insert(storage.end(), (const uint8_t*)string, (const uint8_t*)string + length);
         storage.push_back(0);
 
@@ -293,8 +292,8 @@ static inline bool ForEachJsonValue(JsonValueMetal container, F callback, uint32
     if (s >= container.end || (*s != '{' && *s != '['))
         return false;
 
-    const bool isObject = *s == '{';
-    const char close = isObject ? '}' : ']';
+    bool isObject = *s == '{';
+    char close = isObject ? '}' : ']';
     s = SkipJsonSpaces(s + 1, container.end);
 
     if (s < container.end && *s == close)
@@ -351,7 +350,7 @@ static inline const char* SkipJsonValue(const char* s, const char* end, uint32_t
     }
 
     if (*s == '{' || *s == '[') {
-        const char close = *s == '{' ? '}' : ']';
+        char close = *s == '{' ? '}' : ']';
         const char* last = nullptr;
 
         if (!ForEachJsonValue({s, end}, [&](JsonValueMetal, JsonValueMetal value) { last = value.end; return true; }, depth))
@@ -372,7 +371,7 @@ static inline const char* SkipJsonValue(const char* s, const char* end, uint32_t
 }
 
 static inline bool FindJsonMember(JsonValueMetal object, const char* name, JsonValueMetal& value) {
-    const size_t nameLength = strlen(name);
+    size_t nameLength = strlen(name);
     bool isFound = false;
 
     ForEachJsonValue(object, [&](JsonValueMetal key, JsonValueMetal member) {
@@ -398,7 +397,7 @@ static inline bool GetJsonString(JsonValueMetal value, const char*& string, size
 }
 
 static inline bool GetJsonUint(JsonValueMetal value, uint32_t& result) {
-    const ptrdiff_t length = value.end - value.begin;
+    ptrdiff_t length = value.end - value.begin;
     uint64_t number = 0;
 
     if (length < 1 || length > 10)
@@ -435,7 +434,7 @@ static inline bool GetJsonMemberUints(JsonValueMetal object, const char* name, u
     if (!FindJsonMember(object, name, value))
         return false;
 
-    const bool isParsed = ForEachJsonValue(value, [&](JsonValueMetal, JsonValueMetal element) {
+    bool isParsed = ForEachJsonValue(value, [&](JsonValueMetal, JsonValueMetal element) {
         return i < num && GetJsonUint(element, results[i++]);
     });
 
@@ -451,7 +450,7 @@ static inline void MapConvertedVertexAttributes(const VertexInputDesc& vertexInp
     for (uint32_t i = 0; i < vertexInput.attributeNum; i++) {
         const VertexAttributeDesc& attribute = vertexInput.attributes[i];
         const char* semanticName = attribute.d3d.semanticName ? attribute.d3d.semanticName : "";
-        const size_t semanticNameLength = strlen(semanticName);
+        size_t semanticNameLength = strlen(semanticName);
 
         char semanticIndex[16];
         snprintf(semanticIndex, sizeof(semanticIndex), "%u", attribute.d3d.semanticIndex);
@@ -463,7 +462,6 @@ static inline void MapConvertedVertexAttributes(const VertexInputDesc& vertexInp
             memcpy(&input, container + header.vertexInputOffset + j * sizeof(input), sizeof(input));
 
             const char* name = (const char*)container + input.nameOffset;
-
             if (!strncasecmp(name, semanticName, semanticNameLength) && !strcmp(name + semanticNameLength, semanticIndex)) {
                 slots[i] = uint8_t(CONVERTED_VERTEX_ATTRIBUTE_BASE + input.attributeIndex);
                 break;
@@ -579,7 +577,6 @@ static inline bool IsRootSignatureMatching(const PipelineLayoutMetal& layout, Js
     const Vector<RootArgumentMetal>& arguments = layout.GetRootArguments();
     JsonValueMetal value = {};
     size_t index = 0;
-
     bool isMatching = FindJsonMember(reflection, "TopLevelArgumentBuffer", value) && ForEachJsonValue(value, [&](JsonValueMetal, JsonValueMetal element) {
         if (index >= arguments.size())
             return false;
@@ -598,7 +595,12 @@ static inline bool IsRootSignatureMatching(const PipelineLayoutMetal& layout, Js
         if (!GetJsonMemberUint(element, "Slot", registerIndex) || !GetJsonMemberUint(element, "Space", space))
             return false;
 
-        return typeLength == strlen(argument.type) && !memcmp(type, argument.type, typeLength) && offset == argument.offset && size == argument.size && registerIndex == argument.registerIndex && space == argument.space;
+        return typeLength == strlen(argument.type)
+            && !memcmp(type, argument.type, typeLength)
+            && offset == argument.offset
+            && size == argument.size
+            && registerIndex == argument.registerIndex
+            && space == argument.space;
     });
 
     isMatching = isMatching && index == arguments.size();
@@ -608,7 +610,9 @@ static inline bool IsRootSignatureMatching(const PipelineLayoutMetal& layout, Js
         uint32_t tableOffset = 0;
         uint32_t tableLength = 0;
 
-        if (!GetJsonMemberUint(element, "bindingIndex", argumentIndex) || !GetJsonMemberUint(element, "tableStartIndex", tableOffset) || !GetJsonMemberUint(element, "tableLength", tableLength))
+        if (!GetJsonMemberUint(element, "bindingIndex", argumentIndex)
+            || !GetJsonMemberUint(element, "tableStartIndex", tableOffset)
+            || !GetJsonMemberUint(element, "tableLength", tableLength))
             return false;
 
         if (argumentIndex >= arguments.size())
@@ -660,7 +664,7 @@ static inline Result LoadMetalBundle(DeviceMetal& device, const PipelineLayoutMe
     NRI_CHECK(shader.stage != StageBits::VERTEX_SHADER || load.topology != Topology::POINT_LIST, "Unexpected topology");
 
     const uint8_t* data = (const uint8_t*)shader.bytecode;
-    const JsonValueMetal reflection = {(const char*)data + bundle[4], (const char*)data + bundle[4] + bundle[5]};
+    JsonValueMetal reflection = {(const char*)data + bundle[4], (const char*)data + bundle[4] + bundle[5]};
     const char* shaderType = GetReflectionShaderType(shader.stage);
 
     ConvertedShaderHeaderMetal header = {};
@@ -693,7 +697,7 @@ static inline Result LoadMetalBundle(DeviceMetal& device, const PipelineLayoutMe
                 return false;
 
             ConvertedVertexInputDescMetal& vertexInput = vertexInputs[vertexInputNum++];
-            const bool isParsed = GetJsonMemberString(input, "name", vertexInput.name, vertexInput.nameLength) && GetJsonMemberUint(input, "index", vertexInput.attributeIndex);
+            bool isParsed = GetJsonMemberString(input, "name", vertexInput.name, vertexInput.nameLength) && GetJsonMemberUint(input, "index", vertexInput.attributeIndex);
 
             return isParsed && vertexInput.attributeIndex < CONVERTED_VERTEX_ATTRIBUTE_NUM;
         });
@@ -749,6 +753,9 @@ static inline MTL::RenderPipelineState* NewRenderPipeline(DeviceMetal& device, c
     return device.GetCompiler()->newRenderPipelineState(desc, nullptr, error);
 }
 
+// Ray tracing pipelines take either DXIL shaders (Converter's DXR emulation ABI, conversions are not cached) or native metallibs ("NRI.metal" native
+// ray tracing ABI), not both. Both use the same visible function table layout and 32-byte shader identifiers ("shaderGroupIdentifierSize")
+
 PipelineMetal::PipelineMetal(DeviceMetal& device)
     : m_Device(device), m_ShaderGroupIdentifiers(device.GetStdAllocator()) {
 }
@@ -774,357 +781,478 @@ PipelineMetal::~PipelineMetal() {
         m_DepthStencil->release();
 }
 
+bool PipelineMetal::IsDepthBoundsEnabled() const {
+    return m_DepthBounds;
+}
+
+bool PipelineMetal::HasSampleLocations() const {
+    return m_SampleLocations;
+}
+
+bool PipelineMetal::IsConverted() const {
+    return m_Converted;
+}
+
 #if NRI_ENABLE_METAL_SHADER_CONVERTER
-Result PipelineMetal::ConvertShader(const ShaderDesc& shader, const ShaderLoadDescMetal& load, Vector<uint8_t>& storage, const uint8_t*& container) {
-    const IRShaderStage stage = GetIRShaderStage(shader.stage);
+bool PipelineMetal::IsGeometryEmulation() const {
+    return m_GeometryEmulation;
+}
 
-    if (stage == IRShaderStageInvalid)
-        return Result::UNSUPPORTED;
+bool PipelineMetal::IsTessellationEmulation() const {
+    return m_TessellationEmulation;
+}
 
-    MTL::Device& device = *m_Device.GetNativeObject();
-    const char* entryPoint = shader.entryPointName ? shader.entryPointName : "main";
+IRRuntimePrimitiveType PipelineMetal::GetEmulationPrimitive() const {
+    return m_EmulationPrimitive;
+}
 
-    ConvertedShaderHeaderMetal header = {};
-    header.version = CONVERTED_SHADER_VERSION;
-    header.rootSignatureHash = m_Layout->GetRootSignatureHash();
-    header.stage = shader.stage;
-    header.flags = (GetIRCompatibilityFlags(device) & IRCompatibilityFlagSamplerLODBias) ? CONVERTED_SHADER_SAMPLER_LOD_BIAS : 0;
-    header.gpuFamily = GetIRGPUFamily(device);
-    header.inputTopology = IRInputTopologyUndefined;
-    header.sampleMask = UINT32_MAX;
-    header.threadGroupSize[0] = 1;
-    header.threadGroupSize[1] = 1;
-    header.threadGroupSize[2] = 1;
+const IRRuntimeGeometryPipelineConfig& PipelineMetal::GetGeometryConfig() const {
+    return m_GeometryConfig;
+}
 
-    // Stage-irrelevant settings stay default, so shared shaders are converted (and cached) once
-    if (stage == IRShaderStageVertex && load.topology != Topology::MAX_NUM)
-        header.inputTopology = g_InputTopologies[(uint32_t)load.topology];
-
-    if (stage == IRShaderStageFragment) {
-        if (load.sampleMask != ALL)
-            header.sampleMask = load.sampleMask;
-
-        if (load.dualSourceBlending)
-            header.flags |= CONVERTED_SHADER_DUAL_SOURCE_BLENDING;
-    }
-
-    // Emulation stages depend on other stages and the vertex input layout, thus they are not cached
-    PipelineCacheMetal* cache = load.emulation ? nullptr : load.cache;
-    uint64_t key = 0;
-
-    if (cache) {
-        // Everything affecting the output
-        const uint32_t settings[] = {header.version, (uint32_t)header.stage, (uint32_t)header.flags, header.gpuFamily, header.inputTopology, header.sampleMask, FRAMEBUFFER_FETCH_SPACE, (uint32_t)CONVERTER_OPERATING_SYSTEM};
-        key = Fnv1a64(GetConverterHash(m_Device), settings, sizeof(settings));
-        key = Fnv1a64(key, &header.rootSignatureHash, sizeof(header.rootSignatureHash));
-        key = Fnv1a64(key, CONVERTER_DEPLOYMENT_TARGET, strlen(CONVERTER_DEPLOYMENT_TARGET) + 1);
-        key = Fnv1a64(key, entryPoint, strlen(entryPoint) + 1);
-        key = Fnv1a64(key, shader.bytecode, shader.size);
-
-        // Entries are structurally valid (see "PipelineCacheMetal::Create"), a mismatch is a key collision
-        size_t size = 0;
-
-        if (cache->FindConvertedShader(key, container, size)) {
-            ConvertedShaderHeaderMetal cached = {};
-            memcpy(&cached, container, sizeof(cached));
-
-            if (cached.stage == header.stage && cached.rootSignatureHash == header.rootSignatureHash && !strcmp((const char*)container + cached.entryPointOffset, entryPoint))
-                return Result::SUCCESS;
-
-            container = nullptr;
-        }
-
-        if (load.failOnCacheMiss)
-            return Result::FAILURE;
-    }
-
-    IRCompiler* compiler = CreateIRCompiler(device, *m_Layout);
-    IRCompilerSetFramebufferFetchResourceSpace(compiler, FRAMEBUFFER_FETCH_SPACE);
-    IRCompilerEnableGeometryAndTessellationEmulation(compiler, load.emulation);
-    IRCompilerSetSampleMask(compiler, header.sampleMask);
-
-    // Required for point rendering
-    if (header.inputTopology != IRInputTopologyUndefined)
-        IRCompilerSetInputTopology(compiler, (IRInputTopology)header.inputTopology);
-
-    if (header.flags & CONVERTED_SHADER_DUAL_SOURCE_BLENDING)
-        IRCompilerSetDualSourceBlendingConfiguration(compiler, IRDualSourceBlendingConfigurationForceEnabled);
-
-    if (load.stageInLibrary)
-        IRCompilerSetStageInGenerationMode(compiler, IRStageInCodeGenerationModeUseSeparateStageInFunction);
-
-    IRObject* input = IRObjectCreateFromDXIL((const uint8_t*)shader.bytecode, shader.size, IRBytecodeOwnershipNone);
-
-    IRError* error = nullptr;
-    IRObject* output = IRCompilerAllocCompileAndLink(compiler, entryPoint, input, &error);
-    IRObjectDestroy(input);
-
-    if (!output) {
-        NRI_REPORT_ERROR(&m_Device, "DXIL conversion failed for '%s' (converter error %u)", entryPoint, error ? IRErrorGetCode(error) : 0);
-
-        if (error)
-            IRErrorDestroy(error);
-
-        IRCompilerDestroy(compiler);
-
-        return Result::FAILURE;
-    }
-
-    if (error)
-        IRErrorDestroy(error);
-
-    IRMetalLibBinary* binary = IRMetalLibBinaryCreate();
-    IRShaderReflection* reflection = IRShaderReflectionCreate();
-    IRVersionedVSInfo vertexInfo = {};
-    bool hasVertexInfo = false;
-    const char* functionName = nullptr;
-    Result result = Result::SUCCESS;
-
-    if (!IRObjectGetMetalLibBinary(output, stage, binary))
-        result = Result::FAILURE;
-    else if (IRObjectGetReflection(output, stage, reflection)) {
-        functionName = IRShaderReflectionGetEntryPointFunctionName(reflection);
-
-        if (stage == IRShaderStageCompute) {
-            IRVersionedCSInfo info = {};
-
-            if (IRShaderReflectionCopyComputeInfo(reflection, IRReflectionVersion_1_0, &info)) {
-                memcpy(header.threadGroupSize, info.info_1_0.tg_size, sizeof(header.threadGroupSize));
-                IRShaderReflectionReleaseComputeInfo(&info);
-            }
-        } else if (stage == IRShaderStageMesh) {
-            IRVersionedMSInfo info = {};
-
-            if (IRShaderReflectionCopyMeshInfo(reflection, IRReflectionVersion_1_0, &info)) {
-                memcpy(header.threadGroupSize, info.info_1_0.num_threads, sizeof(header.threadGroupSize));
-                header.payloadSize = info.info_1_0.max_payload_size_in_bytes;
-                IRShaderReflectionReleaseMeshInfo(&info);
-            }
-        } else if (stage == IRShaderStageAmplification) {
-            IRVersionedASInfo info = {};
-
-            if (IRShaderReflectionCopyAmplificationInfo(reflection, IRReflectionVersion_1_0, &info)) {
-                memcpy(header.threadGroupSize, info.info_1_0.num_threads, sizeof(header.threadGroupSize));
-                header.payloadSize = info.info_1_0.max_payload_size_in_bytes;
-                IRShaderReflectionReleaseAmplificationInfo(&info);
-            }
-        } else if (stage == IRShaderStageVertex) {
-            hasVertexInfo = IRShaderReflectionCopyVertexInfo(reflection, IRReflectionVersion_1_0, &vertexInfo);
-
-            if (hasVertexInfo) {
-                m_GeometryConfig.gsVertexSizeInBytes = vertexInfo.info_1_0.vertex_output_size_in_bytes;
-                m_TessellationConfig.vsOutputSizeInBytes = vertexInfo.info_1_0.vertex_output_size_in_bytes;
-            }
-        } else if (stage == IRShaderStageGeometry) {
-            IRVersionedGSInfo info = {};
-
-            if (IRShaderReflectionCopyGeometryInfo(reflection, IRReflectionVersion_1_0, &info)) {
-                m_GeometryConfig.gsMaxInputPrimitivesPerMeshThreadgroup = info.info_1_0.max_input_primitives_per_mesh_threadgroup;
-                m_TessellationConfig.gsMaxInputPrimitivesPerMeshThreadgroup = info.info_1_0.max_input_primitives_per_mesh_threadgroup;
-                m_TessellationConfig.gsInstanceCount = info.info_1_0.instance_count;
-                m_MeshPayloadSize = info.info_1_0.max_payload_size_in_bytes;
-                IRShaderReflectionReleaseGeometryInfo(&info);
-            }
-        } else if (stage == IRShaderStageHull) {
-            IRVersionedHSInfo info = {};
-
-            if (IRShaderReflectionCopyHullInfo(reflection, IRReflectionVersion_1_0, &info)) {
-                m_TessellationConfig.outputPrimitiveType = (IRRuntimeTessellatorOutputPrimitive)info.info_1_0.tessellator_output_primitive;
-                m_TessellationConfig.hsMaxPatchesPerObjectThreadgroup = info.info_1_0.max_patches_per_object_threadgroup;
-                m_TessellationConfig.hsInputControlPointCount = info.info_1_0.input_control_point_count;
-                m_TessellationConfig.hsMaxObjectThreadsPerThreadgroup = info.info_1_0.max_object_threads_per_patch;
-                m_TessellationConfig.hsMaxTessellationFactor = info.info_1_0.max_tessellation_factor;
-                IRShaderReflectionReleaseHullInfo(&info);
-            }
-        } else if (stage == IRShaderStageDomain) {
-            IRVersionedDSInfo info = {};
-
-            if (IRShaderReflectionCopyDomainInfo(reflection, IRReflectionVersion_1_0, &info)) {
-                if (!m_GeometryEmulation)
-                    m_TessellationConfig.gsMaxInputPrimitivesPerMeshThreadgroup = info.info_1_0.max_input_prims_per_mesh_threadgroup;
-
-                IRShaderReflectionReleaseDomainInfo(&info);
-            }
-        }
-    }
-
-    if (result == Result::SUCCESS && load.stageInLibrary) {
-        IRVersionedInputLayoutDescriptor layout = {};
-        layout.version = IRInputLayoutDescriptorVersion_1;
-        layout.desc_1_0.numElements = load.vertexInput ? load.vertexInput->attributeNum : 0;
-
-        for (uint32_t i = 0; i < layout.desc_1_0.numElements; i++) {
-            const VertexAttributeDesc& attribute = load.vertexInput->attributes[i];
-            const VertexStreamDesc& stream = load.vertexInput->streams[attribute.streamIndex];
-            const bool perInstance = stream.stepRate == VertexStreamStepRate::PER_INSTANCE;
-
-            layout.desc_1_0.semanticNames[i] = attribute.d3d.semanticName;
-            const uint32_t instanceStepRate = stream.instanceStepRate ? stream.instanceStepRate : 1;
-            layout.desc_1_0.inputElementDescs[i] = {attribute.d3d.semanticIndex, GetIRVertexFormat(attribute.format), stream.bindingSlot, attribute.offset, perInstance ? instanceStepRate : 0u, perInstance ? IRInputClassificationPerInstanceData : IRInputClassificationPerVertexData};
-        }
-
-        IRMetalLibBinary* stageIn = IRMetalLibBinaryCreate();
-
-        if (IRMetalLibSynthesizeStageInFunction(compiler, reflection, &layout, stageIn)) {
-            NS::Error* stageInError = nullptr;
-            *load.stageInLibrary = device.newLibrary(IRMetalLibGetBytecodeData(stageIn), &stageInError);
-
-            if (!*load.stageInLibrary) {
-                NRI_REPORT_ERROR(&m_Device, "Metal stage-in library creation failed: %s", stageInError ? stageInError->localizedDescription()->utf8String() : "unknown error");
-                result = Result::FAILURE;
-            }
-        } else
-            result = Result::FAILURE;
-
-        IRMetalLibBinaryDestroy(stageIn);
-    }
-
-    // Converted vertex shaders have at most "CONVERTED_VERTEX_ATTRIBUTE_NUM" inputs
-    const uint32_t vertexInputNum = hasVertexInfo ? (uint32_t)vertexInfo.info_1_0.num_vertex_inputs : 0;
-
-    if (result == Result::SUCCESS && vertexInputNum > CONVERTED_VERTEX_ATTRIBUTE_NUM) {
-        NRI_REPORT_WARNING(&m_Device, "Converted vertex shaders support up to %u vertex inputs", CONVERTED_VERTEX_ATTRIBUTE_NUM);
-        result = Result::UNSUPPORTED;
-    }
-
-    // Container
-    if (result == Result::SUCCESS) {
-        std::array<ConvertedVertexInputDescMetal, CONVERTED_VERTEX_ATTRIBUTE_NUM> vertexInputs = {};
-
-        for (uint32_t i = 0; i < vertexInputNum; i++) {
-            const IRVertexInputInfo_1_0& source = vertexInfo.info_1_0.vertex_inputs[i];
-            const char* name = source.name ? source.name : "";
-
-            vertexInputs[i] = {name, strlen(name), source.attributeIndex};
-        }
-
-        const char* name = functionName ? functionName : entryPoint;
-        uint8_t* metallib = WriteConvertedShader(storage, header, entryPoint, name, strlen(name), vertexInputs.data(), vertexInputNum, IRMetalLibGetBytecodeSize(binary));
-        IRMetalLibGetBytecode(binary, metallib);
-
-        if (cache)
-            cache->AddConvertedShader(key, storage.data(), storage.size());
-
-        container = storage.data();
-    }
-
-    if (hasVertexInfo)
-        IRShaderReflectionReleaseVertexInfo(&vertexInfo);
-
-    IRShaderReflectionDestroy(reflection);
-    IRMetalLibBinaryDestroy(binary);
-    IRObjectDestroy(output);
-    IRCompilerDestroy(compiler);
-
-    return result;
+const IRRuntimeTessellationPipelineConfig& PipelineMetal::GetTessellationConfig() const {
+    return m_TessellationConfig;
 }
 #endif
 
-Result PipelineMetal::LoadFunction(const ShaderDesc& shader, MTL::Library*& library, MTL4::FunctionDescriptor*& function, const ShaderLoadDescMetal& load) {
-    const char* functionName = shader.entryPointName ? shader.entryPointName : "main";
-    const uint8_t* bytecode = (const uint8_t*)shader.bytecode;
-    size_t bytecodeSize = shader.size;
-    const uint8_t* container = nullptr;
-    Vector<uint8_t> storage(m_Device.GetStdAllocator()); // converted shader container, its size is known only after conversion
+Result PipelineMetal::Create(const GraphicsPipelineDesc& desc) {
+    m_Layout = (const PipelineLayoutMetal*)desc.pipelineLayout;
+    m_Multiview = desc.outputMerger.multiview;
+    m_ViewMask = desc.outputMerger.viewMask;
+
+    bool hasVertex = false;
+    bool hasMesh = false;
+    bool hasGeometry = false;
+    bool hasTessellation = false;
+    bool hasFragment = false;
+    bool hasNativeShaders = false;
+    bool hasConvertedShaders = false;
+    bool hasConvertedVertex = false;
+
+    for (uint32_t i = 0; i < desc.shaderNum; i++) {
+        const ShaderDesc& shader = desc.shaders[i];
+        bool isConverted = IsConvertedShader(shader);
+
+        hasNativeShaders |= !isConverted;
+        hasConvertedShaders |= isConverted;
+        hasConvertedVertex |= isConverted && shader.stage == StageBits::VERTEX_SHADER;
+        hasVertex |= shader.stage == StageBits::VERTEX_SHADER;
+        hasMesh |= shader.stage == StageBits::MESH_SHADER;
+        hasGeometry |= shader.stage == StageBits::GEOMETRY_SHADER;
+        hasTessellation |= shader.stage == StageBits::TESS_CONTROL_SHADER || shader.stage == StageBits::TESS_EVALUATION_SHADER;
+        hasFragment |= shader.stage == StageBits::FRAGMENT_SHADER;
+    }
+
+    // Converter lacks "SV_ViewID". Native and converted stages share the binding ABI, but view indices are provided only for native pipelines
+    if (hasConvertedShaders && m_ViewMask && (hasNativeShaders || m_Multiview == Multiview::FLEXIBLE)) {
+        NRI_REPORT_WARNING(&m_Device, "Multiview with converted shaders requires converted shaders only and non-'FLEXIBLE' multiview");
+
+        return Result::UNSUPPORTED;
+    }
+
+    // Geometry/tessellation emulation requires converted stages and a vertex shader
+    if ((hasGeometry || hasTessellation) && (hasNativeShaders || !hasVertex || hasMesh)) {
+        NRI_REPORT_WARNING(&m_Device, "Geometry and tessellation shaders require converted shaders only, with a vertex shader");
+
+        return Result::UNSUPPORTED;
+    }
+
+    // The sample mask is applied by the fragment shader
+    if (!hasFragment && desc.multisample && desc.multisample->sampleMask != ALL) {
+        NRI_REPORT_WARNING(&m_Device, "'sampleMask' requires a fragment shader");
+
+        return Result::UNSUPPORTED;
+    }
+
+    // Metal has no adjacency or patch primitives. They are consumed only by the geometry/tessellation emulation, which has no "strip with adjacency" type
+    Topology topology = desc.inputAssembly.topology;
+    bool isAdjacency = topology >= Topology::LINE_LIST_WITH_ADJACENCY && topology <= Topology::TRIANGLE_STRIP_WITH_ADJACENCY;
+    if (!hasMesh) {
+        if ((isAdjacency && !hasGeometry) || (topology == Topology::PATCH_LIST && !hasTessellation) || topology == Topology::TRIANGLE_STRIP_WITH_ADJACENCY) {
+            NRI_REPORT_WARNING(&m_Device, "Adjacency topologies require a geometry shader, 'PATCH_LIST' requires tessellation, 'TRIANGLE_STRIP_WITH_ADJACENCY' is unsupported");
+
+            return Result::UNSUPPORTED;
+        }
+    }
 
 #if NRI_ENABLE_METAL_SHADER_CONVERTER
-    if (IsDXIL(shader)) {
-        const Result result = ConvertShader(shader, load, storage, container);
-
-        if (result != Result::SUCCESS)
-            return result;
-    }
-#else
-    if (IsDXIL(shader)) {
-        NRI_REPORT_ERROR(&m_Device, "DXIL requires Metal Shader Converter ('NRI_ENABLE_METAL_SHADER_CONVERTER'), pass a pre-converted shader instead");
-
-        return Result::UNSUPPORTED;
-    }
+    m_GeometryEmulation = hasGeometry;
+    m_TessellationEmulation = hasTessellation;
+    m_TessellationConfig.gsInstanceCount = 1;
+    m_EmulationPrimitive = g_EmulationPrimitives[(uint32_t)topology];
 #endif
 
-    if (IsMetalBundle(shader)) {
-        const Result result = LoadMetalBundle(m_Device, *m_Layout, shader, load, storage);
+    bool emulation = hasGeometry || hasTessellation;
+    bool isMesh = hasMesh || emulation;
 
-        if (result != Result::SUCCESS)
-            return result;
+    // Vertex formats not reported as "VERTEX_BUFFER" (or not synthesizable by the emulation stage-in)
+    uint32_t vertexAttributeNum = (desc.vertexInput && !hasMesh) ? desc.vertexInput->attributeNum : 0;
+    for (uint32_t i = 0; i < vertexAttributeNum; i++) {
+        Format format = desc.vertexInput->attributes[i].format;
 
-        container = storage.data();
+        if (GetVertexFormatMetal(format) == MTL::VertexFormatInvalid) {
+            NRI_REPORT_WARNING(&m_Device, "'vertexInput->attributes[%u].format' doesn't support 'FormatSupportBits::VERTEX_BUFFER'", i);
+
+            return Result::UNSUPPORTED;
+        }
+
+#if NRI_ENABLE_METAL_SHADER_CONVERTER
+        if (emulation && GetIRVertexFormat(format) == IRFormatUnknown) {
+            NRI_REPORT_WARNING(&m_Device, "'vertexInput->attributes[%u].format' is unsupported by geometry and tessellation emulation", i);
+
+            return Result::UNSUPPORTED;
+        }
+#endif
     }
 
-    if (container) {
-        ConvertedShaderHeaderMetal header = {};
-        memcpy(&header, container, sizeof(header));
+    bool dualSourceBlending = false;
 
-        const MTL::Size threadGroup = MTL::Size(header.threadGroupSize[0], header.threadGroupSize[1], header.threadGroupSize[2]);
-
-        if (header.stage == StageBits::COMPUTE_SHADER)
-            m_ThreadGroup = threadGroup;
-        else if (header.stage == StageBits::MESH_SHADER) {
-            m_MeshGroup = threadGroup;
-            m_MeshPayloadSize = std::max(m_MeshPayloadSize, header.payloadSize);
-        } else if (header.stage == StageBits::TASK_SHADER) {
-            m_TaskGroup = threadGroup;
-            m_MeshPayloadSize = std::max(m_MeshPayloadSize, header.payloadSize);
-        } else if (header.stage == StageBits::VERTEX_SHADER && load.vertexInput && load.vertexAttributeSlots)
-            MapConvertedVertexAttributes(*load.vertexInput, container, header, load.vertexAttributeSlots);
-
-        functionName = (const char*)container + header.functionNameOffset;
-        bytecode = container + header.metallibOffset;
-        bytecodeSize = header.metallibSize;
-        m_Converted = true;
+    for (uint32_t i = 0; i < desc.outputMerger.colorNum; i++) {
+        const ColorAttachmentDesc& color = desc.outputMerger.colors[i];
+        if (color.blendEnabled) {
+            dualSourceBlending |= IsDualSourceBlendFactor(color.colorBlend.srcFactor) || IsDualSourceBlendFactor(color.colorBlend.dstFactor);
+            dualSourceBlending |= IsDualSourceBlendFactor(color.alphaBlend.srcFactor) || IsDualSourceBlendFactor(color.alphaBlend.dstFactor);
+        }
     }
 
-    // Pipelines are built by "MTL4Compiler", but metallibs are still loaded by the device ("MTL4LibraryDescriptor" compiles source only)
-    dispatch_data_t data = dispatch_data_create(bytecode, bytecodeSize, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    // Vertex attribute slots: native - array order, converted - reflected by semantic (array order if no vertex inputs are reflected)
+    uint32_t attributeNum = (desc.vertexInput && !isMesh) ? desc.vertexInput->attributeNum : 0;
+    uint8_t attributeSlots[256] = {};
 
-    NS::Error* error = nullptr;
-    library = m_Device.GetNativeObject()->newLibrary(data, &error);
-    dispatch_release(data);
-
-    if (!library)
-        NRI_REPORT_ERROR(&m_Device, "Metal library creation failed: %s", error ? error->localizedDescription()->utf8String() : "unknown error");
-
-    // Native fragment shaders opt into the sample mask ABI by referencing "NriPipelineSampleMask" ("NRI.metal")
-    bool unsupportedSampleMask = false;
-
-    if (library) {
-        if (!container && shader.stage == StageBits::FRAGMENT_SHADER) {
-            MTL::Function* reflected = library->newFunction(NS::String::string(functionName, NS::UTF8StringEncoding));
-
-            if (reflected) {
-                constexpr NS::UInteger sampleMaskConstantIndex = 65535;
-
-                auto* constant = (MTL::FunctionConstant*)reflected->functionConstantsDictionary()->object(NS::String::string("NriPipelineSampleMask", NS::UTF8StringEncoding));
-                const bool conforms = constant && constant->index() == sampleMaskConstantIndex && constant->type() == MTL::DataTypeUInt;
-                reflected->release();
-
-                if (conforms) {
-                    const uint32_t nativeSampleMask = load.sampleMask == ALL ? UINT32_MAX : load.sampleMask;
-
-                    MTL::FunctionConstantValues* constants = MTL::FunctionConstantValues::alloc()->init();
-                    constants->setConstantValue(&nativeSampleMask, MTL::DataTypeUInt, sampleMaskConstantIndex);
-                    function = NewFunctionDescriptor(library, functionName, constants);
-                    constants->release();
-                } else if (load.sampleMask != ALL)
-                    unsupportedSampleMask = true;
-                else
-                    function = NewFunctionDescriptor(library, functionName);
-            } else
-                NRI_REPORT_ERROR(&m_Device, "Metal entry point '%s' was not found", functionName);
-        } else
-            function = NewFunctionDescriptor(library, functionName);
-    }
-
-    if (!library)
-        return Result::FAILURE;
-
-    if (unsupportedSampleMask) {
-        NRI_REPORT_WARNING(&m_Device, "'sampleMask' requires the native fragment shader to use the 'NriPipelineSampleMask' function constant");
+    if (hasConvertedVertex && attributeNum > CONVERTED_VERTEX_ATTRIBUTE_NUM) {
+        NRI_REPORT_ERROR(&m_Device, "Converted vertex shaders support up to %u vertex attributes", CONVERTED_VERTEX_ATTRIBUTE_NUM);
 
         return Result::UNSUPPORTED;
     }
 
-    return function ? Result::SUCCESS : Result::FAILURE;
+    for (uint32_t i = 0; i < attributeNum; i++)
+        attributeSlots[i] = uint8_t(hasConvertedVertex ? CONVERTED_VERTEX_ATTRIBUTE_BASE + i : i);
+
+    AutoreleasePoolMetal autoreleasePool; // "NS::Error" is autoreleased
+
+    MTL4::RenderPipelineDescriptor* pd = isMesh ? nullptr : MTL4::RenderPipelineDescriptor::alloc()->init();
+    MTL4::MeshRenderPipelineDescriptor* mpd = isMesh ? MTL4::MeshRenderPipelineDescriptor::alloc()->init() : nullptr;
+    // Shader functions and specialized emulation stages (at most 8)
+    uint32_t functionMaxNum = desc.shaderNum + 8;
+    Scratch<MTL::Library*> libraries = NRI_ALLOCATE_SCRATCH(m_Device, MTL::Library*, desc.shaderNum);
+    Scratch<MTL4::FunctionDescriptor*> functions = NRI_ALLOCATE_SCRATCH(m_Device, MTL4::FunctionDescriptor*, functionMaxNum);
+    uint32_t libraryNum = 0;
+    uint32_t functionNum = 0;
+    MTL::Library* stageInLibrary = nullptr;
+    bool hasFragmentFunction = false;
+    Result result = Result::SUCCESS;
+
+    for (uint32_t i = 0; i < desc.shaderNum; i++) {
+        const ShaderDesc& shader = desc.shaders[i];
+
+        ShaderLoadDescMetal loadDesc = {};
+        loadDesc.cache = (PipelineCacheMetal*)desc.cache;
+        loadDesc.vertexInput = desc.vertexInput;
+        loadDesc.vertexAttributeSlots = attributeSlots;
+        loadDesc.stageInLibrary = (shader.stage == StageBits::VERTEX_SHADER && emulation) ? &stageInLibrary : nullptr;
+        loadDesc.sampleMask = desc.multisample ? desc.multisample->sampleMask : ALL;
+        loadDesc.topology = (hasMesh || emulation) ? Topology::MAX_NUM : topology;
+        loadDesc.emulation = emulation;
+        loadDesc.dualSourceBlending = dualSourceBlending;
+        loadDesc.failOnCacheMiss = desc.flags & GraphicsPipelineBits::FAIL_ON_CACHE_MISS;
+
+        MTL::Library* library = nullptr;
+        MTL4::FunctionDescriptor* function = nullptr;
+        result = LoadFunction(shader, library, function, loadDesc);
+
+        if (result != Result::SUCCESS) {
+            if (function)
+                function->release();
+
+            if (library)
+                library->release();
+
+            break;
+        }
+
+        libraries[libraryNum++] = library;
+        functions[functionNum++] = function;
+
+        bool isNative = !IsConvertedShader(shader);
+        if (shader.stage == StageBits::VERTEX_SHADER) {
+            if (!isMesh)
+                pd->setVertexFunctionDescriptor(function);
+        } else if (shader.stage == StageBits::FRAGMENT_SHADER) {
+            hasFragmentFunction = true;
+
+            if (isMesh)
+                mpd->setFragmentFunctionDescriptor(function);
+            else
+                pd->setFragmentFunctionDescriptor(function);
+        } else if (shader.stage == StageBits::MESH_SHADER) {
+            mpd->setMeshFunctionDescriptor(function);
+
+            if (isNative)
+                m_MeshGroup = GetNativeThreadGroupSize(shader);
+        } else if (shader.stage == StageBits::TASK_SHADER) {
+            mpd->setObjectFunctionDescriptor(function);
+
+            if (isNative)
+                m_TaskGroup = GetNativeThreadGroupSize(shader);
+        }
+    }
+
+    // Vertex amplification IDs are dense: "[[amplification_id]]" indexes the set bits of the view mask.
+    // Metal ignores view mappings if the max amplification count is 1, so a single sparse view still needs 2
+    const DeviceDesc& deviceDesc = m_Device.GetDesc();
+    uint32_t amplificationCount = 1;
+
+    if (m_Multiview == Multiview::VIEWPORT_BASED) // the pipeline "viewMask" is unused
+        amplificationCount = deviceDesc.other.viewMaxNum;
+    else if (m_ViewMask)
+        amplificationCount = std::min(std::max((uint32_t)__builtin_popcount(m_ViewMask), 2u), (uint32_t)deviceDesc.other.viewMaxNum);
+
+    uint32_t sampleNum = desc.multisample ? desc.multisample->sampleNum : 1;
+    MTL4::AlphaToCoverageState alphaToCoverage = (desc.multisample && desc.multisample->alphaToCoverage) ? MTL4::AlphaToCoverageStateEnabled : MTL4::AlphaToCoverageStateDisabled;
+    if (isMesh) {
+        // Metal mesh pipelines require a fragment function even for depth-only draws
+        if (!hasFragmentFunction)
+            mpd->setFragmentFunctionDescriptor(m_Device.GetInternalShaders().GetDepthOnlyFragmentFunction());
+
+        mpd->setMaxVertexAmplificationCount(amplificationCount);
+        mpd->setRasterSampleCount(sampleNum);
+        mpd->setAlphaToCoverageState(alphaToCoverage);
+
+        if (emulation) {
+            mpd->setMaxTotalThreadsPerMeshThreadgroup(256);
+            mpd->setMaxTotalThreadsPerObjectThreadgroup(256);
+        } else {
+            mpd->setMaxTotalThreadsPerMeshThreadgroup(m_MeshGroup.width * m_MeshGroup.height * m_MeshGroup.depth);
+            mpd->setRequiredThreadsPerMeshThreadgroup(m_MeshGroup);
+
+            if (mpd->objectFunctionDescriptor()) {
+                mpd->setMaxTotalThreadsPerObjectThreadgroup(m_TaskGroup.width * m_TaskGroup.height * m_TaskGroup.depth);
+                mpd->setRequiredThreadsPerObjectThreadgroup(m_TaskGroup);
+            }
+        }
+
+        mpd->setPayloadMemoryLength(emulation ? 16384 : m_MeshPayloadSize);
+    } else {
+        pd->setInputPrimitiveTopology(g_TopologyClasses[(uint32_t)topology]);
+        pd->setMaxVertexAmplificationCount(amplificationCount);
+        pd->setRasterSampleCount(sampleNum);
+        pd->setAlphaToCoverageState(alphaToCoverage);
+
+        if (attributeNum) {
+            MTL::VertexDescriptor* vertex = MTL::VertexDescriptor::alloc()->init();
+
+            for (uint32_t i = 0; i < attributeNum; i++) {
+                if (attributeSlots[i] == VERTEX_ATTRIBUTE_UNUSED)
+                    continue;
+
+                const VertexAttributeDesc& source = desc.vertexInput->attributes[i];
+                MTL::VertexAttributeDescriptor* attribute = vertex->attributes()->object(attributeSlots[i]);
+                attribute->setFormat(GetVertexFormatMetal(source.format));
+                attribute->setOffset(source.offset);
+                attribute->setBufferIndex(ARGUMENT_SLOT_VERTEX_BUFFER_BASE + desc.vertexInput->streams[source.streamIndex].bindingSlot);
+            }
+
+            for (uint32_t i = 0; i < desc.vertexInput->streamNum; i++) {
+                const VertexStreamDesc& source = desc.vertexInput->streams[i];
+                MTL::VertexBufferLayoutDescriptor* layout = vertex->layouts()->object(ARGUMENT_SLOT_VERTEX_BUFFER_BASE + source.bindingSlot);
+                layout->setStride(MTL::BufferLayoutStrideDynamic);
+                layout->setStepFunction(source.stepRate == VertexStreamStepRate::PER_INSTANCE ? MTL::VertexStepFunctionPerInstance : MTL::VertexStepFunctionPerVertex);
+                layout->setStepRate((source.stepRate == VertexStreamStepRate::PER_INSTANCE && source.instanceStepRate) ? source.instanceStepRate : 1);
+            }
+
+            pd->setVertexDescriptor(vertex);
+            vertex->release();
+        }
+    }
+
+    // Metal 4 pipelines don't include depth / stencil attachment formats
+    MTL4::RenderPipelineColorAttachmentDescriptorArray* colorAttachments = isMesh ? mpd->colorAttachments() : pd->colorAttachments();
+    for (uint32_t i = 0; i < desc.outputMerger.colorNum; i++) {
+        const ColorAttachmentDesc& color = desc.outputMerger.colors[i];
+        MTL::ColorWriteMask mask = MTL::ColorWriteMaskNone;
+
+        if (color.colorWriteMask & ColorWriteBits::R)
+            mask |= MTL::ColorWriteMaskRed;
+
+        if (color.colorWriteMask & ColorWriteBits::G)
+            mask |= MTL::ColorWriteMaskGreen;
+
+        if (color.colorWriteMask & ColorWriteBits::B)
+            mask |= MTL::ColorWriteMaskBlue;
+
+        if (color.colorWriteMask & ColorWriteBits::A)
+            mask |= MTL::ColorWriteMaskAlpha;
+
+        MTL4::RenderPipelineColorAttachmentDescriptor* attachment = colorAttachments->object(i);
+        attachment->setPixelFormat(GetPixelFormatMetal(color.format));
+        attachment->setBlendingState(color.blendEnabled ? MTL4::BlendStateEnabled : MTL4::BlendStateDisabled);
+        attachment->setWriteMask(mask);
+        attachment->setSourceRGBBlendFactor(g_BlendFactors[(uint32_t)color.colorBlend.srcFactor]);
+        attachment->setDestinationRGBBlendFactor(g_BlendFactors[(uint32_t)color.colorBlend.dstFactor]);
+        attachment->setRgbBlendOperation(g_BlendOps[(uint32_t)color.colorBlend.op]);
+        attachment->setSourceAlphaBlendFactor(g_BlendFactors[(uint32_t)color.alphaBlend.srcFactor]);
+        attachment->setDestinationAlphaBlendFactor(g_BlendFactors[(uint32_t)color.alphaBlend.dstFactor]);
+        attachment->setAlphaBlendOperation(g_BlendOps[(uint32_t)color.alphaBlend.op]);
+    }
+
+    if (result == Result::SUCCESS) {
+        bool failOnCacheMiss = desc.flags & GraphicsPipelineBits::FAIL_ON_CACHE_MISS;
+        NS::Error* error = nullptr;
+
+#if NRI_ENABLE_METAL_SHADER_CONVERTER
+        if (emulation) {
+            auto findLibrary = [&](StageBits stage) -> MTL::Library* {
+                for (uint32_t i = 0; i < desc.shaderNum; i++) {
+                    if (desc.shaders[i].stage == stage)
+                        return libraries[i];
+                }
+
+                return nullptr;
+            };
+
+            auto findName = [&](StageBits stage) -> const char* {
+                for (uint32_t i = 0; i < desc.shaderNum; i++) {
+                    if (desc.shaders[i].stage == stage)
+                        return desc.shaders[i].entryPointName ? desc.shaders[i].entryPointName : "main";
+                }
+
+                return nullptr;
+            };
+
+            // Converter runtime ABI: the emulation stages are specialized and linked here, so archive lookups and pipelines without fragment shaders go through NRI's pipeline path
+            auto specialize = [&](MTL::Library* library, const char* name, MTL::FunctionConstantValues* constants = nullptr) -> MTL4::FunctionDescriptor* {
+                if (!library || !name) {
+                    result = Result::FAILURE;
+
+                    return nullptr;
+                }
+
+                MTL4::FunctionDescriptor* function = NewFunctionDescriptor(library, name, constants);
+                functions[functionNum++] = function;
+
+                return function;
+            };
+
+            MTL::FunctionConstantValues* constants = MTL::FunctionConstantValues::alloc()->init();
+            constants->setConstantValue(&hasTessellation, MTL::DataTypeBool, NS::String::string("tessellationEnabled", NS::UTF8StringEncoding));
+
+            // "FunctionConstantValues" are copied by the specialized function descriptor
+            const char* vertexName = findName(StageBits::VERTEX_SHADER); // emulation requires a vertex shader
+            const char objectSuffix[] = ".dxil_irconverter_object_shader";
+            size_t vertexNameLength = strlen(vertexName);
+            Scratch<char> objectName = NRI_ALLOCATE_SCRATCH(m_Device, char, vertexNameLength + sizeof(objectSuffix));
+            memcpy(objectName, vertexName, vertexNameLength);
+            memcpy(objectName + vertexNameLength, objectSuffix, sizeof(objectSuffix));
+            mpd->setObjectFunctionDescriptor(specialize(findLibrary(StageBits::VERTEX_SHADER), objectName, constants));
+
+            uint32_t vertexSize = hasTessellation ? m_TessellationConfig.vsOutputSizeInBytes : m_GeometryConfig.gsVertexSizeInBytes;
+            constants->setConstantValue(&vertexSize, MTL::DataTypeInt, NS::String::string("vertex_shader_output_size_fc", NS::UTF8StringEncoding));
+
+            const bool streamOut = false;
+            constants->setConstantValue(&streamOut, MTL::DataTypeBool, NS::String::string("streamOutEnabled", NS::UTF8StringEncoding));
+
+            MTL4::FunctionDescriptor* objectFunctions[2] = {specialize(stageInLibrary, "irconverter_stage_in_shader"), nullptr};
+            MTL4::FunctionDescriptor* meshFunctions[2] = {};
+
+            if (hasTessellation) {
+                constants->setConstantValue(&m_TessellationConfig.hsMaxTessellationFactor, MTL::DataTypeFloat, NS::String::string("max_tessellation_factor_fc", NS::UTF8StringEncoding));
+                objectFunctions[1] = specialize(findLibrary(StageBits::TESS_CONTROL_SHADER), "irconverter_hull_shader", constants);
+                meshFunctions[0] = specialize(findLibrary(StageBits::TESS_CONTROL_SHADER), "irconverter_tessellator", constants);
+                meshFunctions[1] = specialize(findLibrary(StageBits::TESS_EVALUATION_SHADER), "irconverter_dxil_domain_shader");
+            }
+
+            if (hasGeometry)
+                mpd->setMeshFunctionDescriptor(specialize(findLibrary(StageBits::GEOMETRY_SHADER), findName(StageBits::GEOMETRY_SHADER), constants));
+            else {
+                const char* passthrough = kIRTrianglePassthroughGeometryShader;
+
+                if (m_TessellationConfig.outputPrimitiveType == IRRuntimeTessellatorOutputPoint)
+                    passthrough = kIRPointPassthroughGeometryShader;
+                else if (m_TessellationConfig.outputPrimitiveType == IRRuntimeTessellatorOutputLine)
+                    passthrough = kIRLinePassthroughGeometryShader;
+
+                mpd->setMeshFunctionDescriptor(specialize(findLibrary(StageBits::TESS_EVALUATION_SHADER), passthrough));
+            }
+
+            constants->release();
+
+            if (result == Result::SUCCESS) {
+                MTL4::StaticLinkingDescriptor* linking = MTL4::StaticLinkingDescriptor::alloc()->init();
+                linking->setFunctionDescriptors(NS::Array::array((const NS::Object* const*)objectFunctions, hasTessellation ? 2 : 1));
+                mpd->setObjectStaticLinkingDescriptor(linking);
+                linking->release();
+
+                if (hasTessellation) {
+                    linking = MTL4::StaticLinkingDescriptor::alloc()->init();
+                    linking->setFunctionDescriptors(NS::Array::array((const NS::Object* const*)meshFunctions, 2));
+                    mpd->setMeshStaticLinkingDescriptor(linking);
+                    linking->release();
+                }
+            }
+        }
+#endif
+
+        if (result == Result::SUCCESS) {
+            m_Render = NewRenderPipeline(m_Device, desc.cache, failOnCacheMiss, isMesh ? (MTL4::PipelineDescriptor*)mpd : (MTL4::PipelineDescriptor*)pd, &error);
+
+            if (!m_Render) {
+                result = Result::FAILURE;
+
+                if (!failOnCacheMiss)
+                    NRI_REPORT_ERROR(&m_Device, "Metal render pipeline creation failed: %s", error ? error->localizedDescription()->utf8String() : "unknown error");
+            }
+        }
+    }
+
+    // "CompareOp::NONE" disables the test, including depth writes and stencil operations
+    const DepthAttachmentDesc& depth = desc.outputMerger.depth;
+    const StencilAttachmentDesc& stencil = desc.outputMerger.stencil;
+    MTL::DepthStencilDescriptor* dd = MTL::DepthStencilDescriptor::alloc()->init();
+    dd->setDepthCompareFunction(GetCompareMetal(depth.compareOp));
+    dd->setDepthWriteEnabled(depth.compareOp != CompareOp::NONE && depth.write);
+
+    if (stencil.front.compareOp != CompareOp::NONE || stencil.back.compareOp != CompareOp::NONE) {
+        MTL::StencilDescriptor* front = MTL::StencilDescriptor::alloc()->init();
+        SetStencil(front, stencil.front);
+
+        MTL::StencilDescriptor* back = MTL::StencilDescriptor::alloc()->init();
+        SetStencil(back, stencil.back);
+
+        dd->setFrontFaceStencil(front);
+        dd->setBackFaceStencil(back);
+
+        front->release();
+        back->release();
+    }
+
+    m_DepthStencil = m_Device.GetNativeObject()->newDepthStencilState(dd);
+    dd->release();
+
+    if (pd)
+        pd->release();
+
+    if (mpd)
+        mpd->release();
+
+    if (stageInLibrary)
+        stageInLibrary->release();
+
+    for (uint32_t i = 0; i < functionNum; i++)
+        functions[i]->release();
+
+    for (uint32_t i = 0; i < libraryNum; i++)
+        libraries[i]->release();
+
+    m_Primitive = g_PrimitiveTypes[(uint32_t)topology];
+    m_Cull = g_CullModes[(uint32_t)desc.rasterization.cullMode];
+    m_Winding = desc.rasterization.frontCounterClockwise ? MTL::WindingCounterClockwise : MTL::WindingClockwise;
+    m_Fill = desc.rasterization.fillMode == FillMode::WIREFRAME ? MTL::TriangleFillModeLines : MTL::TriangleFillModeFill;
+    m_DepthClip = desc.rasterization.depthClamp ? MTL::DepthClipModeClamp : MTL::DepthClipModeClip;
+    m_DepthBounds = desc.outputMerger.depth.boundsTest;
+    m_SampleLocations = desc.multisample && desc.multisample->sampleLocations;
+    m_DepthBias = desc.rasterization.depthBias;
+
+    return result;
 }
 
 Result PipelineMetal::Create(const ComputePipelineDesc& desc) {
@@ -1132,7 +1260,7 @@ Result PipelineMetal::Create(const ComputePipelineDesc& desc) {
 
     m_Layout = (const PipelineLayoutMetal*)desc.pipelineLayout;
 
-    const bool failOnCacheMiss = desc.flags & ComputePipelineBits::FAIL_ON_CACHE_MISS;
+    bool failOnCacheMiss = desc.flags & ComputePipelineBits::FAIL_ON_CACHE_MISS;
 
     ShaderLoadDescMetal loadDesc = {};
     loadDesc.cache = (PipelineCacheMetal*)desc.cache;
@@ -1173,12 +1301,8 @@ Result PipelineMetal::Create(const ComputePipelineDesc& desc) {
     return result;
 }
 
-// Ray tracing pipelines take either DXIL shaders (Converter's DXR emulation ABI, conversions are not cached) or native metallibs ("NRI.metal" native
-// ray tracing ABI), not both. Both use the same visible function table layout and 32-byte shader identifiers ("shaderGroupIdentifierSize")
-
 Result PipelineMetal::Create(const RayTracingPipelineDesc& desc) {
     const ShaderLibraryDesc& shaderLibrary = *desc.shaderLibrary;
-
     uint32_t dxilNum = 0;
 
     for (uint32_t i = 0; i < shaderLibrary.shaderNum; i++) {
@@ -1209,15 +1333,200 @@ Result PipelineMetal::Create(const RayTracingPipelineDesc& desc) {
 #endif
 }
 
+uint32_t PipelineMetal::GetViewMask() const {
+    return m_ViewMask;
+}
+
+Multiview PipelineMetal::GetMultiview() const {
+    return m_Multiview;
+}
+
+MTL::Size PipelineMetal::GetThreadGroupSize() const {
+    return m_ThreadGroup;
+}
+
+MTL::Size PipelineMetal::GetMeshThreadGroupSize() const {
+    return m_MeshGroup;
+}
+
+MTL::Size PipelineMetal::GetTaskThreadGroupSize() const {
+    return m_TaskGroup;
+}
+
+DeviceMetal& PipelineMetal::GetDevice() const {
+    return m_Device;
+}
+
+MTL::Winding PipelineMetal::GetWinding() const {
+    return m_Winding;
+}
+
+MTL::CullMode PipelineMetal::GetCullMode() const {
+    return m_Cull;
+}
+
+MTL::ResourceID PipelineMetal::GetVisibleFunctionTableResourceID() const {
+    return m_VisibleFunctionTable ? m_VisibleFunctionTable->gpuResourceID() : MTL::ResourceID{};
+}
+
+MTL::ResourceID PipelineMetal::GetIntersectionFunctionTableResourceID() const {
+    return m_IntersectionFunctionTable ? m_IntersectionFunctionTable->gpuResourceID() : MTL::ResourceID{};
+}
+
+MTL::PrimitiveType PipelineMetal::GetPrimitiveType() const {
+    return m_Primitive;
+}
+
+MTL::DepthClipMode PipelineMetal::GetDepthClipMode() const {
+    return m_DepthClip;
+}
+
+const DepthBiasDesc& PipelineMetal::GetDepthBias() const {
+    return m_DepthBias;
+}
+
+MTL::TriangleFillMode PipelineMetal::GetFillMode() const {
+    return m_Fill;
+}
+
+MTL::DepthStencilState* PipelineMetal::GetDepthStencilState() const {
+    return m_DepthStencil;
+}
+
+MTL::RenderPipelineState* PipelineMetal::GetRenderPipeline() const {
+    return m_Render;
+}
+
+MTL::ComputePipelineState* PipelineMetal::GetComputePipeline() const {
+    return m_Compute;
+}
+
+NRI_INLINE void PipelineMetal::SetDebugName(const char* name) {
+    // Pipeline state labels are immutable after creation
+    MaybeUnused(name);
+}
+
+NRI_INLINE Result PipelineMetal::WriteShaderGroupIdentifiers(uint32_t baseShaderGroupIndex, uint32_t shaderGroupNum, uint32_t dstStride, void* dst) const {
+    const uint8_t* src = m_ShaderGroupIdentifiers.data() + baseShaderGroupIndex * sizeof(ShaderIdentifierMetal);
+    uint8_t* destination = (uint8_t*)dst;
+    for (uint32_t i = 0; i < shaderGroupNum; i++) {
+        memcpy(destination, src, sizeof(ShaderIdentifierMetal));
+        src += sizeof(ShaderIdentifierMetal);
+        destination += dstStride;
+    }
+
+    return Result::SUCCESS;
+}
+
+Result PipelineMetal::LoadFunction(const ShaderDesc& shader, MTL::Library*& library, MTL4::FunctionDescriptor*& function, const ShaderLoadDescMetal& load) {
+    const char* functionName = shader.entryPointName ? shader.entryPointName : "main";
+    const uint8_t* bytecode = (const uint8_t*)shader.bytecode;
+    size_t bytecodeSize = shader.size;
+    const uint8_t* container = nullptr;
+    Vector<uint8_t> storage(m_Device.GetStdAllocator()); // converted shader container, its size is known only after conversion
+
+#if NRI_ENABLE_METAL_SHADER_CONVERTER
+    if (IsDXIL(shader)) {
+        Result result = ConvertShader(shader, load, storage, container);
+        if (result != Result::SUCCESS)
+            return result;
+    }
+#else
+    if (IsDXIL(shader)) {
+        NRI_REPORT_ERROR(&m_Device, "DXIL requires Metal Shader Converter ('NRI_ENABLE_METAL_SHADER_CONVERTER'), pass a pre-converted shader instead");
+
+        return Result::UNSUPPORTED;
+    }
+#endif
+
+    if (IsMetalBundle(shader)) {
+        Result result = LoadMetalBundle(m_Device, *m_Layout, shader, load, storage);
+        if (result != Result::SUCCESS)
+            return result;
+
+        container = storage.data();
+    }
+
+    if (container) {
+        ConvertedShaderHeaderMetal header = {};
+        memcpy(&header, container, sizeof(header));
+
+        MTL::Size threadGroup = MTL::Size(header.threadGroupSize[0], header.threadGroupSize[1], header.threadGroupSize[2]);
+        if (header.stage == StageBits::COMPUTE_SHADER)
+            m_ThreadGroup = threadGroup;
+        else if (header.stage == StageBits::MESH_SHADER) {
+            m_MeshGroup = threadGroup;
+            m_MeshPayloadSize = std::max(m_MeshPayloadSize, header.payloadSize);
+        } else if (header.stage == StageBits::TASK_SHADER) {
+            m_TaskGroup = threadGroup;
+            m_MeshPayloadSize = std::max(m_MeshPayloadSize, header.payloadSize);
+        } else if (header.stage == StageBits::VERTEX_SHADER && load.vertexInput && load.vertexAttributeSlots)
+            MapConvertedVertexAttributes(*load.vertexInput, container, header, load.vertexAttributeSlots);
+
+        functionName = (const char*)container + header.functionNameOffset;
+        bytecode = container + header.metallibOffset;
+        bytecodeSize = header.metallibSize;
+        m_Converted = true;
+    }
+
+    // Pipelines are built by "MTL4Compiler", but metallibs are still loaded by the device ("MTL4LibraryDescriptor" compiles source only)
+    dispatch_data_t data = dispatch_data_create(bytecode, bytecodeSize, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    NS::Error* error = nullptr;
+    library = m_Device.GetNativeObject()->newLibrary(data, &error);
+    dispatch_release(data);
+
+    if (!library)
+        NRI_REPORT_ERROR(&m_Device, "Metal library creation failed: %s", error ? error->localizedDescription()->utf8String() : "unknown error");
+
+    // Native fragment shaders opt into the sample mask ABI by referencing "NriPipelineSampleMask" ("NRI.metal")
+    bool unsupportedSampleMask = false;
+
+    if (library) {
+        if (!container && shader.stage == StageBits::FRAGMENT_SHADER) {
+            MTL::Function* reflected = library->newFunction(NS::String::string(functionName, NS::UTF8StringEncoding));
+            if (reflected) {
+                constexpr NS::UInteger sampleMaskConstantIndex = 65535;
+
+                auto* constant = (MTL::FunctionConstant*)reflected->functionConstantsDictionary()->object(NS::String::string("NriPipelineSampleMask", NS::UTF8StringEncoding));
+                bool conforms = constant && constant->index() == sampleMaskConstantIndex && constant->type() == MTL::DataTypeUInt;
+                reflected->release();
+
+                if (conforms) {
+                    uint32_t nativeSampleMask = load.sampleMask == ALL ? UINT32_MAX : load.sampleMask;
+                    MTL::FunctionConstantValues* constants = MTL::FunctionConstantValues::alloc()->init();
+                    constants->setConstantValue(&nativeSampleMask, MTL::DataTypeUInt, sampleMaskConstantIndex);
+                    function = NewFunctionDescriptor(library, functionName, constants);
+                    constants->release();
+                } else if (load.sampleMask != ALL)
+                    unsupportedSampleMask = true;
+                else
+                    function = NewFunctionDescriptor(library, functionName);
+            } else
+                NRI_REPORT_ERROR(&m_Device, "Metal entry point '%s' was not found", functionName);
+        } else
+            function = NewFunctionDescriptor(library, functionName);
+    }
+
+    if (!library)
+        return Result::FAILURE;
+
+    if (unsupportedSampleMask) {
+        NRI_REPORT_WARNING(&m_Device, "'sampleMask' requires the native fragment shader to use the 'NriPipelineSampleMask' function constant");
+
+        return Result::UNSUPPORTED;
+    }
+
+    return function ? Result::SUCCESS : Result::FAILURE;
+}
+
 // The compute function is "nri_ray_dispatch" ("InternalMetal.metal"), the app's shaders are statically linked visible functions
 Result PipelineMetal::CreateNativeRayTracing(const RayTracingPipelineDesc& desc) {
     const ShaderLibraryDesc& shaderLibrary = *desc.shaderLibrary;
-
     bool hasCallable = false;
     bool hasIntersection = false;
 
     for (uint32_t i = 0; i < shaderLibrary.shaderNum; i++) {
-        const StageBits stage = shaderLibrary.shaders[i].stage;
+        StageBits stage = shaderLibrary.shaders[i].stage;
 
         hasCallable |= stage == StageBits::CALLABLE_SHADER;
         hasIntersection |= stage == StageBits::INTERSECTION_SHADER;
@@ -1233,7 +1542,7 @@ Result PipelineMetal::CreateNativeRayTracing(const RayTracingPipelineDesc& desc)
             if (!index)
                 continue;
 
-            const StageBits stage = shaderLibrary.shaders[index - 1].stage;
+            StageBits stage = shaderLibrary.shaders[index - 1].stage;
             uint64_t& handle = stage == StageBits::INTERSECTION_SHADER ? identifier.intersectionShaderHandle
                 : stage == StageBits::ANY_HIT_SHADER                   ? identifier.anyHitShaderHandle
                                                                        : identifier.shaderHandle;
@@ -1250,7 +1559,7 @@ Result PipelineMetal::CreateNativeRayTracing(const RayTracingPipelineDesc& desc)
     m_Converted = false;
     m_ThreadGroup = MTL::Size(RAY_DISPATCH_GROUP_SIZE, RAY_DISPATCH_GROUP_SIZE, 1);
 
-    const uint32_t shaderNum = shaderLibrary.shaderNum;
+    uint32_t shaderNum = shaderLibrary.shaderNum;
     Scratch<MTL::Library*> libraries = NRI_ALLOCATE_SCRATCH(m_Device, MTL::Library*, shaderNum);
     Scratch<MTL4::FunctionDescriptor*> functions = NRI_ALLOCATE_SCRATCH(m_Device, MTL4::FunctionDescriptor*, shaderNum);
     std::fill_n((MTL::Library**)libraries, shaderNum, nullptr);
@@ -1262,9 +1571,7 @@ Result PipelineMetal::CreateNativeRayTracing(const RayTracingPipelineDesc& desc)
     for (uint32_t i = 0; i < shaderNum && result == Result::SUCCESS; i++) {
         const ShaderDesc& shader = shaderLibrary.shaders[i];
         const char* entry = shader.entryPointName ? shader.entryPointName : "main";
-
         dispatch_data_t data = dispatch_data_create(shader.bytecode, (size_t)shader.size, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-
         NS::Error* error = nullptr;
         libraries[i] = m_Device.GetNativeObject()->newLibrary(data, &error);
         dispatch_release(data);
@@ -1276,7 +1583,7 @@ Result PipelineMetal::CreateNativeRayTracing(const RayTracingPipelineDesc& desc)
         }
 
         MTL::Function* reflected = libraries[i]->newFunction(NS::String::string(entry, NS::UTF8StringEncoding));
-        const bool isVisible = reflected && reflected->functionType() == MTL::FunctionTypeVisible;
+        bool isVisible = reflected && reflected->functionType() == MTL::FunctionTypeVisible;
 
         if (reflected)
             reflected->release();
@@ -1305,14 +1612,12 @@ Result PipelineMetal::CreateNativeRayTracing(const RayTracingPipelineDesc& desc)
 
         // Call depth: ray generation, then per recursion level a closest-hit or miss shader, or an intersection shader and the any-hit shader
         // it calls ("NriReportHit"), plus one. Callable shaders get 2 more levels
-        const uint32_t recursionDepth = std::max(desc.recursionMaxDepth, 1u);
-        const uint32_t callStackDepth = 2 + recursionDepth + (hasIntersection ? 1 : 0) + (hasCallable ? 2 : 0);
-
+        uint32_t recursionDepth = std::max(desc.recursionMaxDepth, 1u);
+        uint32_t callStackDepth = 2 + recursionDepth + (hasIntersection ? 1 : 0) + (hasCallable ? 2 : 0);
         MTL4::PipelineStageDynamicLinkingDescriptor* dynamicLinking = MTL4::PipelineStageDynamicLinkingDescriptor::alloc()->init();
         dynamicLinking->setMaxCallStackDepth(callStackDepth);
 
-        const bool failOnCacheMiss = desc.flags & RayTracingPipelineBits::FAIL_ON_CACHE_MISS;
-
+        bool failOnCacheMiss = desc.flags & RayTracingPipelineBits::FAIL_ON_CACHE_MISS;
         NS::Error* error = nullptr;
         m_Compute = NewComputePipeline(m_Device, desc.cache, failOnCacheMiss, pipelineDesc, dynamicLinking, &error);
 
@@ -1363,20 +1668,242 @@ Result PipelineMetal::CreateNativeRayTracing(const RayTracingPipelineDesc& desc)
     return result;
 }
 
-NRI_INLINE Result PipelineMetal::WriteShaderGroupIdentifiers(uint32_t baseShaderGroupIndex, uint32_t shaderGroupNum, uint32_t dstStride, void* dst) const {
-    const uint8_t* src = m_ShaderGroupIdentifiers.data() + baseShaderGroupIndex * sizeof(ShaderIdentifierMetal);
-    uint8_t* destination = (uint8_t*)dst;
+#if NRI_ENABLE_METAL_SHADER_CONVERTER
+Result PipelineMetal::ConvertShader(const ShaderDesc& shader, const ShaderLoadDescMetal& load, Vector<uint8_t>& storage, const uint8_t*& container) {
+    IRShaderStage stage = GetIRShaderStage(shader.stage);
 
-    for (uint32_t i = 0; i < shaderGroupNum; i++) {
-        memcpy(destination, src, sizeof(ShaderIdentifierMetal));
-        src += sizeof(ShaderIdentifierMetal);
-        destination += dstStride;
+    if (stage == IRShaderStageInvalid)
+        return Result::UNSUPPORTED;
+
+    MTL::Device& device = *m_Device.GetNativeObject();
+    const char* entryPoint = shader.entryPointName ? shader.entryPointName : "main";
+
+    ConvertedShaderHeaderMetal header = {};
+    header.version = CONVERTED_SHADER_VERSION;
+    header.rootSignatureHash = m_Layout->GetRootSignatureHash();
+    header.stage = shader.stage;
+    header.flags = (GetIRCompatibilityFlags(device) & IRCompatibilityFlagSamplerLODBias) ? CONVERTED_SHADER_SAMPLER_LOD_BIAS : 0;
+    header.gpuFamily = GetIRGPUFamily(device);
+    header.inputTopology = IRInputTopologyUndefined;
+    header.sampleMask = UINT32_MAX;
+    header.threadGroupSize[0] = 1;
+    header.threadGroupSize[1] = 1;
+    header.threadGroupSize[2] = 1;
+
+    // Stage-irrelevant settings stay default, so shared shaders are converted (and cached) once
+    if (stage == IRShaderStageVertex && load.topology != Topology::MAX_NUM)
+        header.inputTopology = g_InputTopologies[(uint32_t)load.topology];
+
+    if (stage == IRShaderStageFragment) {
+        if (load.sampleMask != ALL)
+            header.sampleMask = load.sampleMask;
+
+        if (load.dualSourceBlending)
+            header.flags |= CONVERTED_SHADER_DUAL_SOURCE_BLENDING;
     }
 
-    return Result::SUCCESS;
-}
+    // Emulation stages depend on other stages and the vertex input layout, thus they are not cached
+    PipelineCacheMetal* cache = load.emulation ? nullptr : load.cache;
+    uint64_t key = 0;
 
-#if NRI_ENABLE_METAL_SHADER_CONVERTER
+    if (cache) {
+        // Everything affecting the output
+        uint32_t settings[] = {header.version, (uint32_t)header.stage, (uint32_t)header.flags, header.gpuFamily, header.inputTopology, header.sampleMask, FRAMEBUFFER_FETCH_SPACE, (uint32_t)CONVERTER_OPERATING_SYSTEM};
+        key = Fnv1a64(GetConverterHash(m_Device), settings, sizeof(settings));
+        key = Fnv1a64(key, &header.rootSignatureHash, sizeof(header.rootSignatureHash));
+        key = Fnv1a64(key, CONVERTER_DEPLOYMENT_TARGET, strlen(CONVERTER_DEPLOYMENT_TARGET) + 1);
+        key = Fnv1a64(key, entryPoint, strlen(entryPoint) + 1);
+        key = Fnv1a64(key, shader.bytecode, shader.size);
+
+        // Entries are structurally valid (see "PipelineCacheMetal::Create"), a mismatch is a key collision
+        size_t size = 0;
+        if (cache->FindConvertedShader(key, container, size)) {
+            ConvertedShaderHeaderMetal cached = {};
+            memcpy(&cached, container, sizeof(cached));
+
+            if (cached.stage == header.stage && cached.rootSignatureHash == header.rootSignatureHash && !strcmp((const char*)container + cached.entryPointOffset, entryPoint))
+                return Result::SUCCESS;
+
+            container = nullptr;
+        }
+
+        if (load.failOnCacheMiss)
+            return Result::FAILURE;
+    }
+
+    IRCompiler* compiler = CreateIRCompiler(device, *m_Layout);
+    IRCompilerSetFramebufferFetchResourceSpace(compiler, FRAMEBUFFER_FETCH_SPACE);
+    IRCompilerEnableGeometryAndTessellationEmulation(compiler, load.emulation);
+    IRCompilerSetSampleMask(compiler, header.sampleMask);
+
+    // Required for point rendering
+    if (header.inputTopology != IRInputTopologyUndefined)
+        IRCompilerSetInputTopology(compiler, (IRInputTopology)header.inputTopology);
+
+    if (header.flags & CONVERTED_SHADER_DUAL_SOURCE_BLENDING)
+        IRCompilerSetDualSourceBlendingConfiguration(compiler, IRDualSourceBlendingConfigurationForceEnabled);
+
+    if (load.stageInLibrary)
+        IRCompilerSetStageInGenerationMode(compiler, IRStageInCodeGenerationModeUseSeparateStageInFunction);
+
+    IRObject* input = IRObjectCreateFromDXIL((const uint8_t*)shader.bytecode, shader.size, IRBytecodeOwnershipNone);
+    IRError* error = nullptr;
+    IRObject* output = IRCompilerAllocCompileAndLink(compiler, entryPoint, input, &error);
+    IRObjectDestroy(input);
+
+    if (!output) {
+        NRI_REPORT_ERROR(&m_Device, "DXIL conversion failed for '%s' (converter error %u)", entryPoint, error ? IRErrorGetCode(error) : 0);
+
+        if (error)
+            IRErrorDestroy(error);
+
+        IRCompilerDestroy(compiler);
+
+        return Result::FAILURE;
+    }
+
+    if (error)
+        IRErrorDestroy(error);
+
+    IRMetalLibBinary* binary = IRMetalLibBinaryCreate();
+    IRShaderReflection* reflection = IRShaderReflectionCreate();
+    IRVersionedVSInfo vertexInfo = {};
+    bool hasVertexInfo = false;
+    const char* functionName = nullptr;
+    Result result = Result::SUCCESS;
+
+    if (!IRObjectGetMetalLibBinary(output, stage, binary))
+        result = Result::FAILURE;
+    else if (IRObjectGetReflection(output, stage, reflection)) {
+        functionName = IRShaderReflectionGetEntryPointFunctionName(reflection);
+
+        if (stage == IRShaderStageCompute) {
+            IRVersionedCSInfo info = {};
+            if (IRShaderReflectionCopyComputeInfo(reflection, IRReflectionVersion_1_0, &info)) {
+                memcpy(header.threadGroupSize, info.info_1_0.tg_size, sizeof(header.threadGroupSize));
+                IRShaderReflectionReleaseComputeInfo(&info);
+            }
+        } else if (stage == IRShaderStageMesh) {
+            IRVersionedMSInfo info = {};
+            if (IRShaderReflectionCopyMeshInfo(reflection, IRReflectionVersion_1_0, &info)) {
+                memcpy(header.threadGroupSize, info.info_1_0.num_threads, sizeof(header.threadGroupSize));
+                header.payloadSize = info.info_1_0.max_payload_size_in_bytes;
+                IRShaderReflectionReleaseMeshInfo(&info);
+            }
+        } else if (stage == IRShaderStageAmplification) {
+            IRVersionedASInfo info = {};
+            if (IRShaderReflectionCopyAmplificationInfo(reflection, IRReflectionVersion_1_0, &info)) {
+                memcpy(header.threadGroupSize, info.info_1_0.num_threads, sizeof(header.threadGroupSize));
+                header.payloadSize = info.info_1_0.max_payload_size_in_bytes;
+                IRShaderReflectionReleaseAmplificationInfo(&info);
+            }
+        } else if (stage == IRShaderStageVertex) {
+            hasVertexInfo = IRShaderReflectionCopyVertexInfo(reflection, IRReflectionVersion_1_0, &vertexInfo);
+
+            if (hasVertexInfo) {
+                m_GeometryConfig.gsVertexSizeInBytes = vertexInfo.info_1_0.vertex_output_size_in_bytes;
+                m_TessellationConfig.vsOutputSizeInBytes = vertexInfo.info_1_0.vertex_output_size_in_bytes;
+            }
+        } else if (stage == IRShaderStageGeometry) {
+            IRVersionedGSInfo info = {};
+            if (IRShaderReflectionCopyGeometryInfo(reflection, IRReflectionVersion_1_0, &info)) {
+                m_GeometryConfig.gsMaxInputPrimitivesPerMeshThreadgroup = info.info_1_0.max_input_primitives_per_mesh_threadgroup;
+                m_TessellationConfig.gsMaxInputPrimitivesPerMeshThreadgroup = info.info_1_0.max_input_primitives_per_mesh_threadgroup;
+                m_TessellationConfig.gsInstanceCount = info.info_1_0.instance_count;
+                m_MeshPayloadSize = info.info_1_0.max_payload_size_in_bytes;
+                IRShaderReflectionReleaseGeometryInfo(&info);
+            }
+        } else if (stage == IRShaderStageHull) {
+            IRVersionedHSInfo info = {};
+            if (IRShaderReflectionCopyHullInfo(reflection, IRReflectionVersion_1_0, &info)) {
+                m_TessellationConfig.outputPrimitiveType = (IRRuntimeTessellatorOutputPrimitive)info.info_1_0.tessellator_output_primitive;
+                m_TessellationConfig.hsMaxPatchesPerObjectThreadgroup = info.info_1_0.max_patches_per_object_threadgroup;
+                m_TessellationConfig.hsInputControlPointCount = info.info_1_0.input_control_point_count;
+                m_TessellationConfig.hsMaxObjectThreadsPerThreadgroup = info.info_1_0.max_object_threads_per_patch;
+                m_TessellationConfig.hsMaxTessellationFactor = info.info_1_0.max_tessellation_factor;
+                IRShaderReflectionReleaseHullInfo(&info);
+            }
+        } else if (stage == IRShaderStageDomain) {
+            IRVersionedDSInfo info = {};
+            if (IRShaderReflectionCopyDomainInfo(reflection, IRReflectionVersion_1_0, &info)) {
+                if (!m_GeometryEmulation)
+                    m_TessellationConfig.gsMaxInputPrimitivesPerMeshThreadgroup = info.info_1_0.max_input_prims_per_mesh_threadgroup;
+
+                IRShaderReflectionReleaseDomainInfo(&info);
+            }
+        }
+    }
+
+    if (result == Result::SUCCESS && load.stageInLibrary) {
+        IRVersionedInputLayoutDescriptor layout = {};
+        layout.version = IRInputLayoutDescriptorVersion_1;
+        layout.desc_1_0.numElements = load.vertexInput ? load.vertexInput->attributeNum : 0;
+
+        for (uint32_t i = 0; i < layout.desc_1_0.numElements; i++) {
+            const VertexAttributeDesc& attribute = load.vertexInput->attributes[i];
+            const VertexStreamDesc& stream = load.vertexInput->streams[attribute.streamIndex];
+            bool perInstance = stream.stepRate == VertexStreamStepRate::PER_INSTANCE;
+
+            layout.desc_1_0.semanticNames[i] = attribute.d3d.semanticName;
+            uint32_t instanceStepRate = stream.instanceStepRate ? stream.instanceStepRate : 1;
+            layout.desc_1_0.inputElementDescs[i] = {attribute.d3d.semanticIndex, GetIRVertexFormat(attribute.format), stream.bindingSlot, attribute.offset, perInstance ? instanceStepRate : 0u, perInstance ? IRInputClassificationPerInstanceData : IRInputClassificationPerVertexData};
+        }
+
+        IRMetalLibBinary* stageIn = IRMetalLibBinaryCreate();
+
+        if (IRMetalLibSynthesizeStageInFunction(compiler, reflection, &layout, stageIn)) {
+            NS::Error* stageInError = nullptr;
+            *load.stageInLibrary = device.newLibrary(IRMetalLibGetBytecodeData(stageIn), &stageInError);
+
+            if (!*load.stageInLibrary) {
+                NRI_REPORT_ERROR(&m_Device, "Metal stage-in library creation failed: %s", stageInError ? stageInError->localizedDescription()->utf8String() : "unknown error");
+                result = Result::FAILURE;
+            }
+        } else
+            result = Result::FAILURE;
+
+        IRMetalLibBinaryDestroy(stageIn);
+    }
+
+    // Converted vertex shaders have at most "CONVERTED_VERTEX_ATTRIBUTE_NUM" inputs
+    uint32_t vertexInputNum = hasVertexInfo ? (uint32_t)vertexInfo.info_1_0.num_vertex_inputs : 0;
+
+    if (result == Result::SUCCESS && vertexInputNum > CONVERTED_VERTEX_ATTRIBUTE_NUM) {
+        NRI_REPORT_WARNING(&m_Device, "Converted vertex shaders support up to %u vertex inputs", CONVERTED_VERTEX_ATTRIBUTE_NUM);
+        result = Result::UNSUPPORTED;
+    }
+
+    // Container
+    if (result == Result::SUCCESS) {
+        std::array<ConvertedVertexInputDescMetal, CONVERTED_VERTEX_ATTRIBUTE_NUM> vertexInputs = {};
+
+        for (uint32_t i = 0; i < vertexInputNum; i++) {
+            const IRVertexInputInfo_1_0& source = vertexInfo.info_1_0.vertex_inputs[i];
+            const char* name = source.name ? source.name : "";
+
+            vertexInputs[i] = {name, strlen(name), source.attributeIndex};
+        }
+
+        const char* name = functionName ? functionName : entryPoint;
+        uint8_t* metallib = WriteConvertedShader(storage, header, entryPoint, name, strlen(name), vertexInputs.data(), vertexInputNum, IRMetalLibGetBytecodeSize(binary));
+        IRMetalLibGetBytecode(binary, metallib);
+
+        if (cache)
+            cache->AddConvertedShader(key, storage.data(), storage.size());
+
+        container = storage.data();
+    }
+
+    if (hasVertexInfo)
+        IRShaderReflectionReleaseVertexInfo(&vertexInfo);
+
+    IRShaderReflectionDestroy(reflection);
+    IRMetalLibBinaryDestroy(binary);
+    IRObjectDestroy(output);
+    IRCompilerDestroy(compiler);
+
+    return result;
+}
 
 Result PipelineMetal::CreateConvertedRayTracing(const RayTracingPipelineDesc& desc) {
     const ShaderLibraryDesc& shaderLibrary = *desc.shaderLibrary;
@@ -1386,7 +1913,7 @@ Result PipelineMetal::CreateConvertedRayTracing(const RayTracingPipelineDesc& de
     m_Layout = (const PipelineLayoutMetal*)desc.pipelineLayout;
     m_Converted = true;
 
-    const uint32_t slotNum = shaderLibrary.shaderNum + desc.shaderGroupNum;
+    uint32_t slotNum = shaderLibrary.shaderNum + desc.shaderGroupNum;
     Scratch<MTL::Library*> libraries = NRI_ALLOCATE_SCRATCH(m_Device, MTL::Library*, slotNum);
     Scratch<MTL4::FunctionDescriptor*> functions = NRI_ALLOCATE_SCRATCH(m_Device, MTL4::FunctionDescriptor*, slotNum);
     std::fill_n((MTL::Library**)libraries, slotNum, nullptr);
@@ -1409,6 +1936,31 @@ Result PipelineMetal::CreateConvertedRayTracing(const RayTracingPipelineDesc& de
 
     IRCompiler* compiler = CreateIRCompiler(*m_Device.GetNativeObject(), *m_Layout);
     IRCompilerSetRayTracingPipelineConfiguration(compiler, configuration);
+
+    IRRootSignature* localRootSignature = nullptr;
+    if (desc.shaderRecord.size) {
+        IRRootParameter1 parameter = {};
+        parameter.ParameterType = IRRootParameterType32BitConstants;
+        parameter.Constants = {desc.shaderRecord.registerIndex, desc.shaderRecord.registerSpace, desc.shaderRecord.size / 4};
+        parameter.ShaderVisibility = IRShaderVisibilityAll;
+
+        IRVersionedRootSignatureDescriptor root = {};
+        root.version = IRRootSignatureVersion_1_1;
+        root.desc_1_1.NumParameters = 1;
+        root.desc_1_1.pParameters = &parameter;
+        root.desc_1_1.Flags = IRRootSignatureFlagLocalRootSignature;
+
+        IRError* error = nullptr;
+        localRootSignature = IRRootSignatureCreateFromDescriptor(&root, &error);
+        if (error)
+            IRErrorDestroy(error);
+        if (!localRootSignature) {
+            IRCompilerDestroy(compiler);
+            IRRayTracingPipelineConfigurationDestroy(configuration);
+            return Result::FAILURE;
+        }
+        IRCompilerSetLocalRootSignature(compiler, localRootSignature);
+    }
 
     auto reportConversionError = [&](const char* name, IRError* error) {
         m_Device.ReportMessage(Message::ERROR, Result::FAILURE, __FILE__, __LINE__, "DXIL ray-tracing conversion failed for '%s' (converter error %u)", name, error ? IRErrorGetCode(error) : 0);
@@ -1434,12 +1986,10 @@ Result PipelineMetal::CreateConvertedRayTracing(const RayTracingPipelineDesc& de
     auto loadOutput = [&](IRObject* output, IRShaderStage stage, const char* entry, size_t slot) {
         IRMetalLibBinary* binary = IRMetalLibBinaryCreate();
         IRShaderReflection* reflection = IRShaderReflectionCreate();
-
         const char* name = entry;
 
         if (IRObjectGetReflection(output, stage, reflection)) {
             const char* reflectedName = IRShaderReflectionGetEntryPointFunctionName(reflection);
-
             if (reflectedName)
                 name = reflectedName;
         }
@@ -1514,7 +2064,6 @@ Result PipelineMetal::CreateConvertedRayTracing(const RayTracingPipelineDesc& de
                 continue;
 
             const ShaderDesc& shader = shaderLibrary.shaders[index - 1];
-
             if (shader.stage == StageBits::INTERSECTION_SHADER)
                 intersection = &shader;
             else if (shader.stage == StageBits::ANY_HIT_SHADER)
@@ -1536,9 +2085,8 @@ Result PipelineMetal::CreateConvertedRayTracing(const RayTracingPipelineDesc& de
         IRObject* output = intersection ? IRCompilerAllocCombineCompileAndLink(compiler, intersectionEntry, intersectionIR, anyHitEntry, anyHitIR, &error)
                                         : IRCompilerAllocCompileAndLink(compiler, anyHitEntry, anyHitIR, &error);
 
-        const uint32_t slot = shaderLibrary.shaderNum + i;
+        uint32_t slot = shaderLibrary.shaderNum + i;
         const char* entry = intersection ? intersectionEntry : anyHitEntry;
-
         if (!output) {
             reportConversionError(entry, error);
             result = Result::FAILURE;
@@ -1620,8 +2168,7 @@ Result PipelineMetal::CreateConvertedRayTracing(const RayTracingPipelineDesc& de
         MTL4::PipelineStageDynamicLinkingDescriptor* dynamicLinking = MTL4::PipelineStageDynamicLinkingDescriptor::alloc()->init();
         dynamicLinking->setMaxCallStackDepth(desc.recursionMaxDepth + 3);
 
-        const bool failOnCacheMiss = desc.flags & RayTracingPipelineBits::FAIL_ON_CACHE_MISS;
-
+        bool failOnCacheMiss = desc.flags & RayTracingPipelineBits::FAIL_ON_CACHE_MISS;
         NS::Error* error = nullptr;
         m_Compute = NewComputePipeline(m_Device, desc.cache, failOnCacheMiss, pipelineDesc, dynamicLinking, &error);
 
@@ -1689,8 +2236,7 @@ Result PipelineMetal::CreateConvertedRayTracing(const RayTracingPipelineDesc& de
                 if (!index)
                     continue;
 
-                const StageBits stage = shaderLibrary.shaders[index - 1].stage;
-
+                StageBits stage = shaderLibrary.shaders[index - 1].stage;
                 if (stage == StageBits::INTERSECTION_SHADER || stage == StageBits::ANY_HIT_SHADER)
                     intersectionHandle = shaderLibrary.shaderNum + i + 1;
                 else
@@ -1733,565 +2279,9 @@ Result PipelineMetal::CreateConvertedRayTracing(const RayTracingPipelineDesc& de
 
     IRCompilerDestroy(compiler);
     IRRayTracingPipelineConfigurationDestroy(configuration);
+    if (localRootSignature)
+        IRRootSignatureDestroy(localRootSignature);
 
     return result;
 }
-
 #endif
-
-Result PipelineMetal::Create(const GraphicsPipelineDesc& desc) {
-    m_Layout = (const PipelineLayoutMetal*)desc.pipelineLayout;
-    m_Multiview = desc.outputMerger.multiview;
-    m_ViewMask = desc.outputMerger.viewMask;
-
-    bool hasVertex = false;
-    bool hasMesh = false;
-    bool hasGeometry = false;
-    bool hasTessellation = false;
-    bool hasFragment = false;
-    bool hasNativeShaders = false;
-    bool hasConvertedShaders = false;
-    bool hasConvertedVertex = false;
-
-    for (uint32_t i = 0; i < desc.shaderNum; i++) {
-        const ShaderDesc& shader = desc.shaders[i];
-        const bool isConverted = IsConvertedShader(shader);
-
-        hasNativeShaders |= !isConverted;
-        hasConvertedShaders |= isConverted;
-        hasConvertedVertex |= isConverted && shader.stage == StageBits::VERTEX_SHADER;
-        hasVertex |= shader.stage == StageBits::VERTEX_SHADER;
-        hasMesh |= shader.stage == StageBits::MESH_SHADER;
-        hasGeometry |= shader.stage == StageBits::GEOMETRY_SHADER;
-        hasTessellation |= shader.stage == StageBits::TESS_CONTROL_SHADER || shader.stage == StageBits::TESS_EVALUATION_SHADER;
-        hasFragment |= shader.stage == StageBits::FRAGMENT_SHADER;
-    }
-
-    // Converter lacks "SV_ViewID". Native and converted stages share the binding ABI, but view indices are provided only for native pipelines
-    if (hasConvertedShaders && m_ViewMask && (hasNativeShaders || m_Multiview == Multiview::FLEXIBLE)) {
-        NRI_REPORT_WARNING(&m_Device, "Multiview with converted shaders requires converted shaders only and non-'FLEXIBLE' multiview");
-
-        return Result::UNSUPPORTED;
-    }
-
-    // Geometry/tessellation emulation requires converted stages and a vertex shader
-    if ((hasGeometry || hasTessellation) && (hasNativeShaders || !hasVertex || hasMesh)) {
-        NRI_REPORT_WARNING(&m_Device, "Geometry and tessellation shaders require converted shaders only, with a vertex shader");
-
-        return Result::UNSUPPORTED;
-    }
-
-    // The sample mask is applied by the fragment shader
-    if (!hasFragment && desc.multisample && desc.multisample->sampleMask != ALL) {
-        NRI_REPORT_WARNING(&m_Device, "'sampleMask' requires a fragment shader");
-
-        return Result::UNSUPPORTED;
-    }
-
-    // Metal has no adjacency or patch primitives. They are consumed only by the geometry/tessellation emulation, which has no "strip with adjacency" type
-    const Topology topology = desc.inputAssembly.topology;
-    const bool isAdjacency = topology >= Topology::LINE_LIST_WITH_ADJACENCY && topology <= Topology::TRIANGLE_STRIP_WITH_ADJACENCY;
-
-    if (!hasMesh) {
-        if ((isAdjacency && !hasGeometry) || (topology == Topology::PATCH_LIST && !hasTessellation) || topology == Topology::TRIANGLE_STRIP_WITH_ADJACENCY) {
-            NRI_REPORT_WARNING(&m_Device, "Adjacency topologies require a geometry shader, 'PATCH_LIST' requires tessellation, 'TRIANGLE_STRIP_WITH_ADJACENCY' is unsupported");
-
-            return Result::UNSUPPORTED;
-        }
-    }
-
-#if NRI_ENABLE_METAL_SHADER_CONVERTER
-    m_GeometryEmulation = hasGeometry;
-    m_TessellationEmulation = hasTessellation;
-    m_TessellationConfig.gsInstanceCount = 1;
-    m_EmulationPrimitive = g_EmulationPrimitives[(uint32_t)topology];
-#endif
-
-    const bool emulation = hasGeometry || hasTessellation;
-    const bool isMesh = hasMesh || emulation;
-
-    // Vertex formats not reported as "VERTEX_BUFFER" (or not synthesizable by the emulation stage-in)
-    const uint32_t vertexAttributeNum = (desc.vertexInput && !hasMesh) ? desc.vertexInput->attributeNum : 0;
-
-    for (uint32_t i = 0; i < vertexAttributeNum; i++) {
-        const Format format = desc.vertexInput->attributes[i].format;
-
-        if (GetVertexFormatMetal(format) == MTL::VertexFormatInvalid) {
-            NRI_REPORT_WARNING(&m_Device, "'vertexInput->attributes[%u].format' doesn't support 'FormatSupportBits::VERTEX_BUFFER'", i);
-
-            return Result::UNSUPPORTED;
-        }
-
-#if NRI_ENABLE_METAL_SHADER_CONVERTER
-        if (emulation && GetIRVertexFormat(format) == IRFormatUnknown) {
-            NRI_REPORT_WARNING(&m_Device, "'vertexInput->attributes[%u].format' is unsupported by geometry and tessellation emulation", i);
-
-            return Result::UNSUPPORTED;
-        }
-#endif
-    }
-
-    bool dualSourceBlending = false;
-
-    for (uint32_t i = 0; i < desc.outputMerger.colorNum; i++) {
-        const ColorAttachmentDesc& color = desc.outputMerger.colors[i];
-
-        if (color.blendEnabled) {
-            dualSourceBlending |= IsDualSourceBlendFactor(color.colorBlend.srcFactor) || IsDualSourceBlendFactor(color.colorBlend.dstFactor);
-            dualSourceBlending |= IsDualSourceBlendFactor(color.alphaBlend.srcFactor) || IsDualSourceBlendFactor(color.alphaBlend.dstFactor);
-        }
-    }
-
-    // Vertex attribute slots: native - array order, converted - reflected by semantic (array order if no vertex inputs are reflected)
-    const uint32_t attributeNum = (desc.vertexInput && !isMesh) ? desc.vertexInput->attributeNum : 0;
-    uint8_t attributeSlots[256] = {};
-
-    if (hasConvertedVertex && attributeNum > CONVERTED_VERTEX_ATTRIBUTE_NUM) {
-        NRI_REPORT_ERROR(&m_Device, "Converted vertex shaders support up to %u vertex attributes", CONVERTED_VERTEX_ATTRIBUTE_NUM);
-
-        return Result::UNSUPPORTED;
-    }
-
-    for (uint32_t i = 0; i < attributeNum; i++)
-        attributeSlots[i] = uint8_t(hasConvertedVertex ? CONVERTED_VERTEX_ATTRIBUTE_BASE + i : i);
-
-    AutoreleasePoolMetal autoreleasePool; // "NS::Error" is autoreleased
-
-    MTL4::RenderPipelineDescriptor* pd = isMesh ? nullptr : MTL4::RenderPipelineDescriptor::alloc()->init();
-    MTL4::MeshRenderPipelineDescriptor* mpd = isMesh ? MTL4::MeshRenderPipelineDescriptor::alloc()->init() : nullptr;
-    // Shader functions and specialized emulation stages (at most 8)
-    const uint32_t functionMaxNum = desc.shaderNum + 8;
-    Scratch<MTL::Library*> libraries = NRI_ALLOCATE_SCRATCH(m_Device, MTL::Library*, desc.shaderNum);
-    Scratch<MTL4::FunctionDescriptor*> functions = NRI_ALLOCATE_SCRATCH(m_Device, MTL4::FunctionDescriptor*, functionMaxNum);
-    uint32_t libraryNum = 0;
-    uint32_t functionNum = 0;
-    MTL::Library* stageInLibrary = nullptr;
-    bool hasFragmentFunction = false;
-    Result result = Result::SUCCESS;
-
-    for (uint32_t i = 0; i < desc.shaderNum; i++) {
-        const ShaderDesc& shader = desc.shaders[i];
-
-        ShaderLoadDescMetal loadDesc = {};
-        loadDesc.cache = (PipelineCacheMetal*)desc.cache;
-        loadDesc.vertexInput = desc.vertexInput;
-        loadDesc.vertexAttributeSlots = attributeSlots;
-        loadDesc.stageInLibrary = (shader.stage == StageBits::VERTEX_SHADER && emulation) ? &stageInLibrary : nullptr;
-        loadDesc.sampleMask = desc.multisample ? desc.multisample->sampleMask : ALL;
-        loadDesc.topology = (hasMesh || emulation) ? Topology::MAX_NUM : topology;
-        loadDesc.emulation = emulation;
-        loadDesc.dualSourceBlending = dualSourceBlending;
-        loadDesc.failOnCacheMiss = desc.flags & GraphicsPipelineBits::FAIL_ON_CACHE_MISS;
-
-        MTL::Library* library = nullptr;
-        MTL4::FunctionDescriptor* function = nullptr;
-        result = LoadFunction(shader, library, function, loadDesc);
-
-        if (result != Result::SUCCESS) {
-            if (function)
-                function->release();
-
-            if (library)
-                library->release();
-
-            break;
-        }
-
-        libraries[libraryNum++] = library;
-        functions[functionNum++] = function;
-
-        const bool isNative = !IsConvertedShader(shader);
-
-        if (shader.stage == StageBits::VERTEX_SHADER) {
-            if (!isMesh)
-                pd->setVertexFunctionDescriptor(function);
-        } else if (shader.stage == StageBits::FRAGMENT_SHADER) {
-            hasFragmentFunction = true;
-
-            if (isMesh)
-                mpd->setFragmentFunctionDescriptor(function);
-            else
-                pd->setFragmentFunctionDescriptor(function);
-        } else if (shader.stage == StageBits::MESH_SHADER) {
-            mpd->setMeshFunctionDescriptor(function);
-
-            if (isNative)
-                m_MeshGroup = GetNativeThreadGroupSize(shader);
-        } else if (shader.stage == StageBits::TASK_SHADER) {
-            mpd->setObjectFunctionDescriptor(function);
-
-            if (isNative)
-                m_TaskGroup = GetNativeThreadGroupSize(shader);
-        }
-    }
-
-    // Vertex amplification IDs are dense: "[[amplification_id]]" indexes the set bits of the view mask.
-    // Metal ignores view mappings if the max amplification count is 1, so a single sparse view still needs 2
-    const DeviceDesc& deviceDesc = m_Device.GetDesc();
-    uint32_t amplificationCount = 1;
-
-    if (m_Multiview == Multiview::VIEWPORT_BASED) // the pipeline "viewMask" is unused
-        amplificationCount = deviceDesc.other.viewMaxNum;
-    else if (m_ViewMask)
-        amplificationCount = std::min(std::max((uint32_t)__builtin_popcount(m_ViewMask), 2u), (uint32_t)deviceDesc.other.viewMaxNum);
-
-    const uint32_t sampleNum = desc.multisample ? desc.multisample->sampleNum : 1;
-    const MTL4::AlphaToCoverageState alphaToCoverage = (desc.multisample && desc.multisample->alphaToCoverage) ? MTL4::AlphaToCoverageStateEnabled : MTL4::AlphaToCoverageStateDisabled;
-
-    if (isMesh) {
-        // Metal mesh pipelines require a fragment function even for depth-only draws
-        if (!hasFragmentFunction)
-            mpd->setFragmentFunctionDescriptor(m_Device.GetInternalShaders().GetDepthOnlyFragmentFunction());
-
-        mpd->setMaxVertexAmplificationCount(amplificationCount);
-        mpd->setRasterSampleCount(sampleNum);
-        mpd->setAlphaToCoverageState(alphaToCoverage);
-
-        if (emulation) {
-            mpd->setMaxTotalThreadsPerMeshThreadgroup(256);
-            mpd->setMaxTotalThreadsPerObjectThreadgroup(256);
-        } else {
-            mpd->setMaxTotalThreadsPerMeshThreadgroup(m_MeshGroup.width * m_MeshGroup.height * m_MeshGroup.depth);
-            mpd->setRequiredThreadsPerMeshThreadgroup(m_MeshGroup);
-
-            if (mpd->objectFunctionDescriptor()) {
-                mpd->setMaxTotalThreadsPerObjectThreadgroup(m_TaskGroup.width * m_TaskGroup.height * m_TaskGroup.depth);
-                mpd->setRequiredThreadsPerObjectThreadgroup(m_TaskGroup);
-            }
-        }
-
-        mpd->setPayloadMemoryLength(emulation ? 16384 : m_MeshPayloadSize);
-    } else {
-        pd->setInputPrimitiveTopology(g_TopologyClasses[(uint32_t)topology]);
-        pd->setMaxVertexAmplificationCount(amplificationCount);
-        pd->setRasterSampleCount(sampleNum);
-        pd->setAlphaToCoverageState(alphaToCoverage);
-
-        if (attributeNum) {
-            MTL::VertexDescriptor* vertex = MTL::VertexDescriptor::alloc()->init();
-
-            for (uint32_t i = 0; i < attributeNum; i++) {
-                if (attributeSlots[i] == VERTEX_ATTRIBUTE_UNUSED)
-                    continue;
-
-                const VertexAttributeDesc& source = desc.vertexInput->attributes[i];
-
-                MTL::VertexAttributeDescriptor* attribute = vertex->attributes()->object(attributeSlots[i]);
-                attribute->setFormat(GetVertexFormatMetal(source.format));
-                attribute->setOffset(source.offset);
-                attribute->setBufferIndex(ARGUMENT_SLOT_VERTEX_BUFFER_BASE + desc.vertexInput->streams[source.streamIndex].bindingSlot);
-            }
-
-            for (uint32_t i = 0; i < desc.vertexInput->streamNum; i++) {
-                const VertexStreamDesc& source = desc.vertexInput->streams[i];
-
-                MTL::VertexBufferLayoutDescriptor* layout = vertex->layouts()->object(ARGUMENT_SLOT_VERTEX_BUFFER_BASE + source.bindingSlot);
-                layout->setStride(MTL::BufferLayoutStrideDynamic);
-                layout->setStepFunction(source.stepRate == VertexStreamStepRate::PER_INSTANCE ? MTL::VertexStepFunctionPerInstance : MTL::VertexStepFunctionPerVertex);
-                layout->setStepRate((source.stepRate == VertexStreamStepRate::PER_INSTANCE && source.instanceStepRate) ? source.instanceStepRate : 1);
-            }
-
-            pd->setVertexDescriptor(vertex);
-            vertex->release();
-        }
-    }
-
-    // Metal 4 pipelines don't include depth / stencil attachment formats
-    MTL4::RenderPipelineColorAttachmentDescriptorArray* colorAttachments = isMesh ? mpd->colorAttachments() : pd->colorAttachments();
-
-    for (uint32_t i = 0; i < desc.outputMerger.colorNum; i++) {
-        const ColorAttachmentDesc& color = desc.outputMerger.colors[i];
-
-        MTL::ColorWriteMask mask = MTL::ColorWriteMaskNone;
-
-        if (color.colorWriteMask & ColorWriteBits::R)
-            mask |= MTL::ColorWriteMaskRed;
-
-        if (color.colorWriteMask & ColorWriteBits::G)
-            mask |= MTL::ColorWriteMaskGreen;
-
-        if (color.colorWriteMask & ColorWriteBits::B)
-            mask |= MTL::ColorWriteMaskBlue;
-
-        if (color.colorWriteMask & ColorWriteBits::A)
-            mask |= MTL::ColorWriteMaskAlpha;
-
-        MTL4::RenderPipelineColorAttachmentDescriptor* attachment = colorAttachments->object(i);
-        attachment->setPixelFormat(GetPixelFormatMetal(color.format));
-        attachment->setBlendingState(color.blendEnabled ? MTL4::BlendStateEnabled : MTL4::BlendStateDisabled);
-        attachment->setWriteMask(mask);
-        attachment->setSourceRGBBlendFactor(g_BlendFactors[(uint32_t)color.colorBlend.srcFactor]);
-        attachment->setDestinationRGBBlendFactor(g_BlendFactors[(uint32_t)color.colorBlend.dstFactor]);
-        attachment->setRgbBlendOperation(g_BlendOps[(uint32_t)color.colorBlend.op]);
-        attachment->setSourceAlphaBlendFactor(g_BlendFactors[(uint32_t)color.alphaBlend.srcFactor]);
-        attachment->setDestinationAlphaBlendFactor(g_BlendFactors[(uint32_t)color.alphaBlend.dstFactor]);
-        attachment->setAlphaBlendOperation(g_BlendOps[(uint32_t)color.alphaBlend.op]);
-    }
-
-    if (result == Result::SUCCESS) {
-        const bool failOnCacheMiss = desc.flags & GraphicsPipelineBits::FAIL_ON_CACHE_MISS;
-        NS::Error* error = nullptr;
-
-#if NRI_ENABLE_METAL_SHADER_CONVERTER
-        if (emulation) {
-            auto findLibrary = [&](StageBits stage) -> MTL::Library* {
-                for (uint32_t i = 0; i < desc.shaderNum; i++) {
-                    if (desc.shaders[i].stage == stage)
-                        return libraries[i];
-                }
-
-                return nullptr;
-            };
-
-            auto findName = [&](StageBits stage) -> const char* {
-                for (uint32_t i = 0; i < desc.shaderNum; i++) {
-                    if (desc.shaders[i].stage == stage)
-                        return desc.shaders[i].entryPointName ? desc.shaders[i].entryPointName : "main";
-                }
-
-                return nullptr;
-            };
-
-            // Converter runtime ABI: the emulation stages are specialized and linked here, so archive lookups and pipelines without fragment shaders go through NRI's pipeline path
-            auto specialize = [&](MTL::Library* library, const char* name, MTL::FunctionConstantValues* constants = nullptr) -> MTL4::FunctionDescriptor* {
-                if (!library || !name) {
-                    result = Result::FAILURE;
-
-                    return nullptr;
-                }
-
-                MTL4::FunctionDescriptor* function = NewFunctionDescriptor(library, name, constants);
-                functions[functionNum++] = function;
-
-                return function;
-            };
-
-            MTL::FunctionConstantValues* constants = MTL::FunctionConstantValues::alloc()->init();
-            constants->setConstantValue(&hasTessellation, MTL::DataTypeBool, NS::String::string("tessellationEnabled", NS::UTF8StringEncoding));
-
-            // "FunctionConstantValues" are copied by the specialized function descriptor
-            const char* vertexName = findName(StageBits::VERTEX_SHADER); // emulation requires a vertex shader
-            const char objectSuffix[] = ".dxil_irconverter_object_shader";
-            const size_t vertexNameLength = strlen(vertexName);
-            Scratch<char> objectName = NRI_ALLOCATE_SCRATCH(m_Device, char, vertexNameLength + sizeof(objectSuffix));
-            memcpy(objectName, vertexName, vertexNameLength);
-            memcpy(objectName + vertexNameLength, objectSuffix, sizeof(objectSuffix));
-            mpd->setObjectFunctionDescriptor(specialize(findLibrary(StageBits::VERTEX_SHADER), objectName, constants));
-
-            const uint32_t vertexSize = hasTessellation ? m_TessellationConfig.vsOutputSizeInBytes : m_GeometryConfig.gsVertexSizeInBytes;
-            constants->setConstantValue(&vertexSize, MTL::DataTypeInt, NS::String::string("vertex_shader_output_size_fc", NS::UTF8StringEncoding));
-
-            const bool streamOut = false;
-            constants->setConstantValue(&streamOut, MTL::DataTypeBool, NS::String::string("streamOutEnabled", NS::UTF8StringEncoding));
-
-            MTL4::FunctionDescriptor* objectFunctions[2] = {specialize(stageInLibrary, "irconverter_stage_in_shader"), nullptr};
-            MTL4::FunctionDescriptor* meshFunctions[2] = {};
-
-            if (hasTessellation) {
-                constants->setConstantValue(&m_TessellationConfig.hsMaxTessellationFactor, MTL::DataTypeFloat, NS::String::string("max_tessellation_factor_fc", NS::UTF8StringEncoding));
-                objectFunctions[1] = specialize(findLibrary(StageBits::TESS_CONTROL_SHADER), "irconverter_hull_shader", constants);
-                meshFunctions[0] = specialize(findLibrary(StageBits::TESS_CONTROL_SHADER), "irconverter_tessellator", constants);
-                meshFunctions[1] = specialize(findLibrary(StageBits::TESS_EVALUATION_SHADER), "irconverter_dxil_domain_shader");
-            }
-
-            if (hasGeometry)
-                mpd->setMeshFunctionDescriptor(specialize(findLibrary(StageBits::GEOMETRY_SHADER), findName(StageBits::GEOMETRY_SHADER), constants));
-            else {
-                const char* passthrough = kIRTrianglePassthroughGeometryShader;
-
-                if (m_TessellationConfig.outputPrimitiveType == IRRuntimeTessellatorOutputPoint)
-                    passthrough = kIRPointPassthroughGeometryShader;
-                else if (m_TessellationConfig.outputPrimitiveType == IRRuntimeTessellatorOutputLine)
-                    passthrough = kIRLinePassthroughGeometryShader;
-
-                mpd->setMeshFunctionDescriptor(specialize(findLibrary(StageBits::TESS_EVALUATION_SHADER), passthrough));
-            }
-
-            constants->release();
-
-            if (result == Result::SUCCESS) {
-                MTL4::StaticLinkingDescriptor* linking = MTL4::StaticLinkingDescriptor::alloc()->init();
-                linking->setFunctionDescriptors(NS::Array::array((const NS::Object* const*)objectFunctions, hasTessellation ? 2 : 1));
-                mpd->setObjectStaticLinkingDescriptor(linking);
-                linking->release();
-
-                if (hasTessellation) {
-                    linking = MTL4::StaticLinkingDescriptor::alloc()->init();
-                    linking->setFunctionDescriptors(NS::Array::array((const NS::Object* const*)meshFunctions, 2));
-                    mpd->setMeshStaticLinkingDescriptor(linking);
-                    linking->release();
-                }
-            }
-        }
-#endif
-
-        if (result == Result::SUCCESS) {
-            m_Render = NewRenderPipeline(m_Device, desc.cache, failOnCacheMiss, isMesh ? (MTL4::PipelineDescriptor*)mpd : (MTL4::PipelineDescriptor*)pd, &error);
-
-            if (!m_Render) {
-                result = Result::FAILURE;
-
-                if (!failOnCacheMiss)
-                    NRI_REPORT_ERROR(&m_Device, "Metal render pipeline creation failed: %s", error ? error->localizedDescription()->utf8String() : "unknown error");
-            }
-        }
-    }
-
-    // "CompareOp::NONE" disables the test, including depth writes and stencil operations
-    const DepthAttachmentDesc& depth = desc.outputMerger.depth;
-    const StencilAttachmentDesc& stencil = desc.outputMerger.stencil;
-
-    MTL::DepthStencilDescriptor* dd = MTL::DepthStencilDescriptor::alloc()->init();
-    dd->setDepthCompareFunction(GetCompareMetal(depth.compareOp));
-    dd->setDepthWriteEnabled(depth.compareOp != CompareOp::NONE && depth.write);
-
-    if (stencil.front.compareOp != CompareOp::NONE || stencil.back.compareOp != CompareOp::NONE) {
-        MTL::StencilDescriptor* front = MTL::StencilDescriptor::alloc()->init();
-        SetStencil(front, stencil.front);
-
-        MTL::StencilDescriptor* back = MTL::StencilDescriptor::alloc()->init();
-        SetStencil(back, stencil.back);
-
-        dd->setFrontFaceStencil(front);
-        dd->setBackFaceStencil(back);
-
-        front->release();
-        back->release();
-    }
-
-    m_DepthStencil = m_Device.GetNativeObject()->newDepthStencilState(dd);
-    dd->release();
-
-    if (pd)
-        pd->release();
-
-    if (mpd)
-        mpd->release();
-
-    if (stageInLibrary)
-        stageInLibrary->release();
-
-    for (uint32_t i = 0; i < functionNum; i++)
-        functions[i]->release();
-
-    for (uint32_t i = 0; i < libraryNum; i++)
-        libraries[i]->release();
-
-    m_Primitive = g_PrimitiveTypes[(uint32_t)topology];
-    m_Cull = g_CullModes[(uint32_t)desc.rasterization.cullMode];
-    m_Winding = desc.rasterization.frontCounterClockwise ? MTL::WindingCounterClockwise : MTL::WindingClockwise;
-    m_Fill = desc.rasterization.fillMode == FillMode::WIREFRAME ? MTL::TriangleFillModeLines : MTL::TriangleFillModeFill;
-    m_DepthClip = desc.rasterization.depthClamp ? MTL::DepthClipModeClamp : MTL::DepthClipModeClip;
-    m_DepthBounds = desc.outputMerger.depth.boundsTest;
-    m_SampleLocations = desc.multisample && desc.multisample->sampleLocations;
-    m_DepthBias = desc.rasterization.depthBias;
-
-    return result;
-}
-
-DeviceMetal& PipelineMetal::GetDevice() const {
-    return m_Device;
-}
-
-MTL::RenderPipelineState* PipelineMetal::GetRenderPipeline() const {
-    return m_Render;
-}
-
-MTL::ComputePipelineState* PipelineMetal::GetComputePipeline() const {
-    return m_Compute;
-}
-
-MTL::ResourceID PipelineMetal::GetVisibleFunctionTableResourceID() const {
-    return m_VisibleFunctionTable ? m_VisibleFunctionTable->gpuResourceID() : MTL::ResourceID{};
-}
-
-MTL::ResourceID PipelineMetal::GetIntersectionFunctionTableResourceID() const {
-    return m_IntersectionFunctionTable ? m_IntersectionFunctionTable->gpuResourceID() : MTL::ResourceID{};
-}
-
-Multiview PipelineMetal::GetMultiview() const {
-    return m_Multiview;
-}
-
-uint32_t PipelineMetal::GetViewMask() const {
-    return m_ViewMask;
-}
-
-MTL::DepthStencilState* PipelineMetal::GetDepthStencilState() const {
-    return m_DepthStencil;
-}
-
-MTL::PrimitiveType PipelineMetal::GetPrimitiveType() const {
-    return m_Primitive;
-}
-
-MTL::CullMode PipelineMetal::GetCullMode() const {
-    return m_Cull;
-}
-
-MTL::Winding PipelineMetal::GetWinding() const {
-    return m_Winding;
-}
-
-MTL::TriangleFillMode PipelineMetal::GetFillMode() const {
-    return m_Fill;
-}
-
-MTL::DepthClipMode PipelineMetal::GetDepthClipMode() const {
-    return m_DepthClip;
-}
-
-bool PipelineMetal::IsDepthBoundsEnabled() const {
-    return m_DepthBounds;
-}
-
-bool PipelineMetal::HasSampleLocations() const {
-    return m_SampleLocations;
-}
-
-const DepthBiasDesc& PipelineMetal::GetDepthBias() const {
-    return m_DepthBias;
-}
-
-MTL::Size PipelineMetal::GetThreadGroupSize() const {
-    return m_ThreadGroup;
-}
-
-MTL::Size PipelineMetal::GetMeshThreadGroupSize() const {
-    return m_MeshGroup;
-}
-
-MTL::Size PipelineMetal::GetTaskThreadGroupSize() const {
-    return m_TaskGroup;
-}
-
-bool PipelineMetal::IsConverted() const {
-    return m_Converted;
-}
-
-#if NRI_ENABLE_METAL_SHADER_CONVERTER
-bool PipelineMetal::IsGeometryEmulation() const {
-    return m_GeometryEmulation;
-}
-
-bool PipelineMetal::IsTessellationEmulation() const {
-    return m_TessellationEmulation;
-}
-
-const IRRuntimeGeometryPipelineConfig& PipelineMetal::GetGeometryConfig() const {
-    return m_GeometryConfig;
-}
-
-const IRRuntimeTessellationPipelineConfig& PipelineMetal::GetTessellationConfig() const {
-    return m_TessellationConfig;
-}
-
-IRRuntimePrimitiveType PipelineMetal::GetEmulationPrimitive() const {
-    return m_EmulationPrimitive;
-}
-#endif
-
-NRI_INLINE void PipelineMetal::SetDebugName(const char* name) {
-    // Pipeline state labels are immutable after creation
-    MaybeUnused(name);
-}

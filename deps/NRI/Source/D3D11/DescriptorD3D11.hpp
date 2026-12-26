@@ -18,13 +18,12 @@ static inline DXGI_FORMAT GetPatchedShaderResourceViewFormat(DXGI_FORMAT format,
 Result DescriptorD3D11::Create(const TextureViewDesc& textureViewDesc) {
     const TextureD3D11& textureD3D11 = *(TextureD3D11*)textureViewDesc.texture;
     const TextureDesc& textureDesc = textureD3D11.GetDesc();
-    const TextureViewDesc textureViewDescFixed = FixTextureViewDesc(textureViewDesc, textureDesc);
-
+    TextureViewDesc textureViewDescFixed = FixTextureViewDesc(textureViewDesc, textureDesc);
     DXGI_FORMAT format = GetDxgiFormat(textureViewDescFixed.format).typed;
     Dim_t mipNum = textureViewDescFixed.mipNum == REMAINING ? (textureDesc.mipNum - textureViewDescFixed.mipOffset) : textureViewDescFixed.mipNum;
     Dim_t layerNum = textureViewDescFixed.layerNum == REMAINING ? (textureDesc.layerNum - textureViewDescFixed.layerOffset) : textureViewDescFixed.layerNum;
-    Dim_t sliceNum = textureViewDescFixed.sliceNum == REMAINING ? (textureDesc.depth - textureViewDescFixed.sliceOffset) : textureViewDescFixed.sliceNum;
-
+    Dim_t depth = GetDimension(GraphicsAPI::D3D11, textureDesc, 2, textureViewDescFixed.mipOffset);
+    Dim_t sliceNum = textureViewDescFixed.sliceNum == REMAINING ? (depth - textureViewDescFixed.sliceOffset) : textureViewDescFixed.sliceNum;
     HRESULT hr = E_INVALIDARG;
 
     if (textureDesc.type == TextureType::TEXTURE_1D) {
@@ -262,7 +261,7 @@ Result DescriptorD3D11::Create(const BufferViewDesc& bufferViewDesc) {
             NRI_REPORT_ERROR(&m_Device, "Constant buffers with non-zero offsets require 11.1+ feature level!");
     } else if (bufferViewDesc.type == BufferView::STRUCTURED_BUFFER || bufferViewDesc.type == BufferView::STORAGE_STRUCTURED_BUFFER) {
         if (bufferDesc.byteAddress) {
-            // D3D11 requires "structureStride" passed during creation, but we violate the spec and treat "structured" buffers as "raw" to allow multiple views creation for a single buffer // TODO: this may not work on some HW!
+            // D3D11 fixes the structured stride at creation. Raw views let one buffer use several strides
             patchedFormat = Format::R32_UINT;
             isRaw = true;
         }
@@ -277,7 +276,6 @@ Result DescriptorD3D11::Create(const BufferViewDesc& bufferViewDesc) {
     uint32_t elementSize = structureStride ? structureStride : formatProps.stride;
     uint32_t elementOffset = (uint32_t)(bufferViewDesc.offset / elementSize);
     uint32_t elementNum = (uint32_t)(size / elementSize);
-
     HRESULT hr = E_INVALIDARG;
     switch (bufferViewDesc.type) {
         case BufferView::CONSTANT_BUFFER: {

@@ -5,16 +5,6 @@
 namespace nri {
 
 struct MemoryVal final : public ObjectVal {
-    inline MemoryVal(DeviceVal& device, Memory* memory, uint64_t size, MemoryLocation memoryLocation)
-        : ObjectVal(device, memory)
-        , m_Buffers(device.GetStdAllocator())
-        , m_Textures(device.GetStdAllocator())
-        , m_AccelerationStructures(device.GetStdAllocator())
-        , m_Micromaps(device.GetStdAllocator())
-        , m_Size(size)
-        , m_MemoryLocation(memoryLocation) {
-    }
-
     inline Memory* GetImpl() const {
         return (Memory*)m_Impl;
     }
@@ -29,6 +19,37 @@ struct MemoryVal final : public ObjectVal {
 
     inline bool IsWrapped() const {
         return m_MemoryLocation == MemoryLocation::MAX_NUM;
+    }
+
+    inline MemoryType GetType() const {
+        return m_Type;
+    }
+
+    inline uint32_t GetVmaAlignment() const {
+        return m_VmaAlignment;
+    }
+
+    inline void SetAllocation(MemoryType type, uint32_t vmaAlignment) {
+        m_Type = type;
+        m_VmaAlignment = vmaAlignment;
+    }
+
+    inline uint64_t GetBaseOffset() const {
+        return m_BaseOffset;
+    }
+
+    inline void SetBaseOffset(uint64_t offset) {
+        m_BaseOffset = offset;
+    }
+
+    inline MemoryVal(DeviceVal& device, Memory* memory, uint64_t size, MemoryLocation memoryLocation)
+        : ObjectVal(device, memory)
+        , m_Buffers(device.GetStdAllocator())
+        , m_Textures(device.GetStdAllocator())
+        , m_AccelerationStructures(device.GetStdAllocator())
+        , m_Micromaps(device.GetStdAllocator())
+        , m_Size(size)
+        , m_MemoryLocation(memoryLocation) {
     }
 
     bool HasBoundResources();
@@ -48,6 +69,9 @@ private:
     Vector<AccelerationStructureVal*> m_AccelerationStructures;
     Vector<MicromapVal*> m_Micromaps;
     uint64_t m_Size = 0;
+    MemoryType m_Type = 0;
+    uint32_t m_VmaAlignment = 0;                               // 0 without "vma" suballocation
+    uint64_t m_BaseOffset = 0;                                 // offset in wrapped native memory
     MemoryLocation m_MemoryLocation = MemoryLocation::MAX_NUM; // wrapped object
     Lock m_Lock;
 };

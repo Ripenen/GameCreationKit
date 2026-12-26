@@ -1,5 +1,7 @@
 // © 2025 NVIDIA Corporation
 
+// TODO: return a Result from the ImGui copy and draw entry points so callers can handle resource creation failures now guarded by "NRI_CHECK"
+
 #if NRI_ENABLE_IMGUI_EXTENSION
 #    if NRI_ENABLE_SHADERMAKE
 #        if NRI_ENABLE_D3D11_SUPPORT
@@ -244,7 +246,7 @@ const uint8_t g_Imgui_fs_spirv[] = {
 #    include "../Shaders/Imgui.fs.hlsl"
 #    include "../Shaders/Imgui.vs.hlsl"
 
-// Copied from Imgui // TODO: always keep in sync with latest
+// Keep these declarations in sync with the supported ImGui version to preserve the binary layout
 
 typedef uint16_t ImDrawIdx;
 typedef uint64_t ImTextureID;
@@ -350,6 +352,9 @@ static inline uint64_t GetImguiTextureKey(const ImTextureData& imTextureData) {
 
 Lock ImguiImpl::s_TextureLock;
 
+#endif
+
+#if NRI_ENABLE_IMGUI_EXTENSION
 ImguiImpl::~ImguiImpl() {
     for (auto& entry : m_Textures) {
         m_iCore.DestroyDescriptor(entry.second.descriptor);
@@ -373,7 +378,7 @@ Result ImguiImpl::Create(const ImguiDesc& imguiDesc) {
             return result;
     }
 
-    { // Create sampller
+    {
         SamplerDesc viewDesc = {};
         viewDesc.filters.min = Filter::LINEAR;
         viewDesc.filters.mag = Filter::LINEAR;
@@ -425,6 +430,9 @@ Result ImguiImpl::Create(const ImguiDesc& imguiDesc) {
     }
 
     { // Descriptor pool
+        uint32_t dynamicPoolSize = imguiDesc.descriptorPoolSize ? imguiDesc.descriptorPoolSize : 128;
+        m_DescriptorSets1.resize(dynamicPoolSize);
+
         DescriptorPoolDesc descriptorPoolDesc = {};
 
         // Static
@@ -432,9 +440,6 @@ Result ImguiImpl::Create(const ImguiDesc& imguiDesc) {
         descriptorPoolDesc.samplerMaxNum = 1;
 
         // Dynamic
-        uint32_t dynamicPoolSize = imguiDesc.descriptorPoolSize ? imguiDesc.descriptorPoolSize : 128;
-        m_DescriptorSets1.resize(dynamicPoolSize);
-
         descriptorPoolDesc.descriptorSetMaxNum += dynamicPoolSize;
         descriptorPoolDesc.textureMaxNum += dynamicPoolSize;
         descriptorPoolDesc.flags = DescriptorPoolBits::ALLOW_UPDATE_AFTER_SET;
@@ -482,14 +487,12 @@ void ImguiImpl::CmdCopyDataInternal(CommandBuffer& commandBuffer, Streamer& stre
         return;
 
     StreamerCopyBatch copyBatch = 0;
-
     Scratch<TextureBarrierDesc> textureBarriers = NRI_ALLOCATE_SCRATCH((DeviceBase&)m_Device, TextureBarrierDesc, copyImguiDataDesc.textureNum);
     uint32_t textureBarrierNum = 0;
 
     const AccessLayoutStage copyState = {AccessBits::COPY_DESTINATION, Layout::COPY_DESTINATION, StageBits::COPY};
     const AccessLayoutStage drawState = {AccessBits::SHADER_RESOURCE, Layout::SHADER_RESOURCE, StageBits::FRAGMENT_SHADER};
 
-    // Update textures
     for (uint32_t i = 0; i < copyImguiDataDesc.textureNum; i++) {
         ImTextureData* imTextureData = copyImguiDataDesc.textures[i];
         uint64_t key = GetImguiTextureKey(*imTextureData);
@@ -497,19 +500,17 @@ void ImguiImpl::CmdCopyDataInternal(CommandBuffer& commandBuffer, Streamer& stre
         ImTextureStatus currentStatus;
         uint64_t updateTick;
 
-        { // Phase 1: satisfy ImGui
+        { // ImGui texture state is shared across NRI devices
             ExclusiveScope lock(s_TextureLock);
 
             currentStatus = imTextureData->Status;
 
-            // Destroy
             if (currentStatus == ImTextureStatus_WantDestroy && imTextureData->UnusedFrames > 8) { // TODO: keep an eye on 8...
                 imTextureData->TexID = ImTextureID_Invalid;
                 imTextureData->BackendUserData = nullptr; // reset counter
                 imTextureData->Status = ImTextureStatus_Destroyed;
             }
 
-            // Create or update
             if (currentStatus == ImTextureStatus_WantCreate || currentStatus == ImTextureStatus_WantUpdates) {
                 imTextureData->TexID = key;
                 imTextureData->BackendUserData = (void*)((uint64_t)imTextureData->BackendUserData + 1); // increment counter
@@ -519,31 +520,24 @@ void ImguiImpl::CmdCopyDataInternal(CommandBuffer& commandBuffer, Streamer& stre
             updateTick = (uint64_t)imTextureData->BackendUserData;
         }
 
-        { // Phase 2: real logic - NRI supports rendering of the same UI instance on multiple devices
-            auto entry = m_Textures.find(key);
-            if (entry == m_Textures.end())
-                entry = m_Textures.insert({key, {}}).first;
-
+        { // Each device owns its GPU textures
+            auto entry = m_Textures.try_emplace(key).first;
             ImguiTexture& imguiTexture = entry->second;
             Format format = imTextureData->Format == ImTextureFormat_RGBA32 ? Format::RGBA8_UNORM : Format::R8_UNORM;
 
-            // Destroy
             if (updateTick == 0) {
                 NRI_CHECK(imTextureData->Status == ImTextureStatus_Destroyed, "Unexpected");
 
-                // TODO: this is valid only in the current frame. Otherwise an "ImguiImpl" instance can get a zombie texture in "m_Textures" because
-                // starting from the next frame "copyImguiDataDesc.textures" won't contain textures with "ImTextureStatus_Destroyed" status
+                // TODO: a renderer that misses this frame can retain a stale texture because ImGui stops reporting destroyed textures
                 m_iCore.DestroyDescriptor(imguiTexture.descriptor);
                 m_iCore.DestroyTexture(imguiTexture.texture);
 
-                m_Textures.erase(key);
+                m_Textures.erase(entry);
 
                 continue;
             }
 
-            // A newly added texture requires creation
             if (imguiTexture.updateTick == 0) {
-                // Create texture
                 TextureDesc textureDesc = {};
                 textureDesc.type = TextureType::TEXTURE_2D;
                 textureDesc.usage = TextureUsageBits::SHADER_RESOURCE;
@@ -554,7 +548,6 @@ void ImguiImpl::CmdCopyDataInternal(CommandBuffer& commandBuffer, Streamer& stre
                 Result result = m_iCore.CreateCommittedTexture(m_Device, MemoryLocation::DEVICE, 0.0f, textureDesc, imguiTexture.texture);
                 NRI_CHECK(result == Result::SUCCESS, "Unexpected");
 
-                // Create descriptor
                 TextureViewDesc viewDesc = {};
                 viewDesc.texture = imguiTexture.texture;
                 viewDesc.type = TextureView::TEXTURE;
@@ -564,7 +557,6 @@ void ImguiImpl::CmdCopyDataInternal(CommandBuffer& commandBuffer, Streamer& stre
                 NRI_CHECK(result == Result::SUCCESS, "Unexpected");
             }
 
-            // Update if needed
             NRI_CHECK(imguiTexture.texture && imguiTexture.descriptor, "Unexpected");
 
             if (imguiTexture.updateTick < updateTick) {
@@ -572,9 +564,7 @@ void ImguiImpl::CmdCopyDataInternal(CommandBuffer& commandBuffer, Streamer& stre
                     copyBatch = m_iStreamer.BeginStreamerCopyBatch(streamer);
 
                 const FormatProps& formatProps = GetFormatProps(format);
-
                 if (imguiTexture.updateTick == 0) {
-                    // A newly created texture must be fully updated
                     StreamTextureDataDesc streamTextureDataDesc = {};
                     streamTextureDataDesc.data = imTextureData->Pixels;
                     streamTextureDataDesc.dataRowPitch = imTextureData->Width * formatProps.stride;
@@ -584,7 +574,7 @@ void ImguiImpl::CmdCopyDataInternal(CommandBuffer& commandBuffer, Streamer& stre
 
                     m_iStreamer.StreamTextureData(streamer, streamTextureDataDesc);
                 } else if (currentStatus == ImTextureStatus_WantUpdates) {
-                    // "Updates" vector is valid only "here and now", i.e. first renderer encountering "ImTextureStatus_WantUpdates" takes it // TODO: improve
+                    // Only the renderer that sees WantUpdates can use the pending update rectangles
                     for (int32_t j = 0; j < imTextureData->Updates.Size; j++) {
                         const ImTextureRect& rect = imTextureData->Updates.Data[j];
 
@@ -643,7 +633,6 @@ void ImguiImpl::CmdCopyDataInternal(CommandBuffer& commandBuffer, Streamer& stre
             drawCmdNum += copyImguiDataDesc.drawLists[n]->CmdBuffer.Size;
 
         Scratch<ImguiDrawCmd> drawCmds = NRI_ALLOCATE_SCRATCH((DeviceBase&)m_Device, ImguiDrawCmd, drawCmdNum);
-
         uint32_t drawCmdIndex = 0;
         uint32_t vertexOffset = 0;
         uint32_t indexOffset = 0;
@@ -658,7 +647,8 @@ void ImguiImpl::CmdCopyDataInternal(CommandBuffer& commandBuffer, Streamer& stre
                 dst.clipRect = src.ClipRect;
 
                 if (src.UserCallback) {
-                    dst.hdrScale = *(float*)&src.UserCallbackData;
+                    uint32_t bits = (uint32_t)(uintptr_t)src.UserCallbackData;
+                    memcpy(&dst.hdrScale, &bits, sizeof(bits));
                     dst.isHdrScaleOverride = true;
                 } else {
                     dst.drawIndexedDesc.indexNum = src.ElemCount;
@@ -710,7 +700,6 @@ void ImguiImpl::CmdCopyDataInternal(CommandBuffer& commandBuffer, Streamer& stre
             }
 
             BufferOffset vertices = m_iStreamer.StreamBufferData(streamer, streamBufferDataDesc);
-
             if (vertices.buffer) {
                 imguiRenderData.drawCommands = drawCommands;
                 imguiRenderData.vertices = vertices;
@@ -897,7 +886,6 @@ void ImguiImpl::CmdDrawInternal(CommandBuffer& commandBuffer, const ImguiRenderD
     float currentHdrScale = -1.0f;
     float hdrScale = 0.0f;
     const ImguiDrawCmd* drawCmds = (const ImguiDrawCmd*)imguiRenderData.drawCommands;
-
     for (uint32_t i = 0; i < imguiRenderData.drawCmdNum; i++) {
         const ImguiDrawCmd& drawCmd = drawCmds[i];
         ImVec4 clipRect = drawCmd.clipRect; // min.x, min.y, max.x, max.y
@@ -925,7 +913,6 @@ void ImguiImpl::CmdDrawInternal(CommandBuffer& commandBuffer, const ImguiRenderD
 
             // Change texture
             Descriptor* descriptor = drawCmd.descriptor;
-
             if (descriptor != currentDescriptor) {
                 currentDescriptor = descriptor;
 
@@ -951,5 +938,4 @@ void ImguiImpl::CmdDrawInternal(CommandBuffer& commandBuffer, const ImguiRenderD
         }
     }
 }
-
 #endif

@@ -113,15 +113,18 @@ static inline bool IsVideoSessionParametersDescValid(const VideoSessionDesc& ses
     constexpr uint8_t h265Main10ProfileIdc = 2;
     constexpr uint8_t av1MainProfile = 0;
 
-    const VideoCodec codec = sessionDesc.codec;
-    const bool hasH264 = desc.h264Parameters != nullptr;
-    const bool hasH265 = desc.h265Parameters != nullptr;
-    const bool hasAV1 = desc.av1Parameters != nullptr;
+    VideoCodec codec = sessionDesc.codec;
+    bool hasH264 = desc.h264Parameters != nullptr;
+    bool hasH265 = desc.h265Parameters != nullptr;
+    bool hasAV1 = desc.av1Parameters != nullptr;
 
-    if ((uint32_t)hasH264 + (uint32_t)hasH265 + (uint32_t)hasAV1 > 1 || (hasH264 && codec != VideoCodec::H264) || (hasH265 && codec != VideoCodec::H265) || (hasAV1 && codec != VideoCodec::AV1))
+    if ((uint32_t)hasH264 + (uint32_t)hasH265 + (uint32_t)hasAV1 > 1
+        || (hasH264 && codec != VideoCodec::H264)
+        || (hasH265 && codec != VideoCodec::H265)
+        || (hasAV1 && codec != VideoCodec::AV1))
         return false;
 
-    const bool canOmitH264Parameters = sessionDesc.type == VideoSessionType::DECODE && capabilities.decodeNativeArgumentsSupported;
+    bool canOmitH264Parameters = sessionDesc.type == VideoSessionType::DECODE && capabilities.decodeNativeArgumentsSupported;
     if (codec == VideoCodec::H264 && !hasH264 && !canOmitH264Parameters)
         return false;
 
@@ -130,14 +133,22 @@ static inline bool IsVideoSessionParametersDescValid(const VideoSessionDesc& ses
 
         if (!parameters.sequenceParameterSetNum || !parameters.sequenceParameterSets || !parameters.pictureParameterSetNum || !parameters.pictureParameterSets)
             return false;
-        if ((parameters.maxSequenceParameterSetNum && parameters.maxSequenceParameterSetNum < parameters.sequenceParameterSetNum) || (parameters.maxPictureParameterSetNum && parameters.maxPictureParameterSetNum < parameters.pictureParameterSetNum))
+        if ((parameters.maxSequenceParameterSetNum && parameters.maxSequenceParameterSetNum < parameters.sequenceParameterSetNum)
+            || (parameters.maxPictureParameterSetNum && parameters.maxPictureParameterSetNum < parameters.pictureParameterSetNum))
             return false;
 
         uint32_t sequenceParameterSetMask = 0;
         for (uint32_t i = 0; i < parameters.sequenceParameterSetNum; i++) {
             const VideoH264SequenceParameterSetDesc& sequence = parameters.sequenceParameterSets[i];
-            const bool isProgressive = (sequence.flags & VideoH264SequenceParameterSetBits::FRAME_MBS_ONLY) && !(sequence.flags & VideoH264SequenceParameterSetBits::MB_ADAPTIVE_FRAME_FIELD);
-            if (sequence.sequenceParameterSetId >= 32 || (sequenceParameterSetMask & (1u << sequence.sequenceParameterSetId)) != 0 || sequence.profileIdc != h264HighProfileIdc || sequence.chromaFormatIdc != 1 || sequence.bitDepthLumaMinus8 != 0 || sequence.bitDepthChromaMinus8 != 0 || !isProgressive || !video::h264::IsFrameCroppingValid(sequence))
+            bool isProgressive = (sequence.flags & VideoH264SequenceParameterSetBits::FRAME_MBS_ONLY) && !(sequence.flags & VideoH264SequenceParameterSetBits::MB_ADAPTIVE_FRAME_FIELD);
+            if (sequence.sequenceParameterSetId >= 32
+                || (sequenceParameterSetMask & (1u << sequence.sequenceParameterSetId)) != 0
+                || sequence.profileIdc != h264HighProfileIdc
+                || sequence.chromaFormatIdc != 1
+                || sequence.bitDepthLumaMinus8 != 0
+                || sequence.bitDepthChromaMinus8 != 0
+                || !isProgressive
+                || !video::h264::IsFrameCroppingValid(sequence))
                 return false;
 
             sequenceParameterSetMask |= 1u << sequence.sequenceParameterSetId;
@@ -146,9 +157,11 @@ static inline bool IsVideoSessionParametersDescValid(const VideoSessionDesc& ses
         std::array<uint64_t, 4> pictureParameterSetMasks = {};
         for (uint32_t i = 0; i < parameters.pictureParameterSetNum; i++) {
             const VideoH264PictureParameterSetDesc& picture = parameters.pictureParameterSets[i];
-            const uint64_t pictureParameterSetBit = 1ull << (picture.pictureParameterSetId % 64);
+            uint64_t pictureParameterSetBit = 1ull << (picture.pictureParameterSetId % 64);
             uint64_t& pictureParameterSetMask = pictureParameterSetMasks[picture.pictureParameterSetId / 64];
-            if (picture.sequenceParameterSetId >= 32 || (sequenceParameterSetMask & (1u << picture.sequenceParameterSetId)) == 0 || (pictureParameterSetMask & pictureParameterSetBit) != 0)
+            if (picture.sequenceParameterSetId >= 32
+                || (sequenceParameterSetMask & (1u << picture.sequenceParameterSetId)) == 0
+                || (pictureParameterSetMask & pictureParameterSetBit) != 0)
                 return false;
 
             pictureParameterSetMask |= pictureParameterSetBit;
@@ -158,14 +171,17 @@ static inline bool IsVideoSessionParametersDescValid(const VideoSessionDesc& ses
     if (hasH265) {
         const VideoH265SessionParametersDesc& parameters = *desc.h265Parameters;
 
-        if ((parameters.videoParameterSetNum && !parameters.videoParameterSets) || (parameters.sequenceParameterSetNum && !parameters.sequenceParameterSets) || (parameters.pictureParameterSetNum && !parameters.pictureParameterSets))
+        if ((parameters.videoParameterSetNum && !parameters.videoParameterSets)
+            || (parameters.sequenceParameterSetNum && !parameters.sequenceParameterSets)
+            || (parameters.pictureParameterSetNum && !parameters.pictureParameterSets))
             return false;
-        if ((parameters.maxVideoParameterSetNum && parameters.maxVideoParameterSetNum < parameters.videoParameterSetNum) || (parameters.maxSequenceParameterSetNum && parameters.maxSequenceParameterSetNum < parameters.sequenceParameterSetNum) || (parameters.maxPictureParameterSetNum && parameters.maxPictureParameterSetNum < parameters.pictureParameterSetNum))
+        if ((parameters.maxVideoParameterSetNum && parameters.maxVideoParameterSetNum < parameters.videoParameterSetNum)
+            || (parameters.maxSequenceParameterSetNum && parameters.maxSequenceParameterSetNum < parameters.sequenceParameterSetNum)
+            || (parameters.maxPictureParameterSetNum && parameters.maxPictureParameterSetNum < parameters.pictureParameterSetNum))
             return false;
 
-        const uint8_t bitDepthMinus8 = GetVideoSessionBitDepth(sessionDesc.format) - 8;
-        const uint8_t profileIdc = bitDepthMinus8 ? h265Main10ProfileIdc : h265MainProfileIdc;
-
+        uint8_t bitDepthMinus8 = GetVideoSessionBitDepth(sessionDesc.format) - 8;
+        uint8_t profileIdc = bitDepthMinus8 ? h265Main10ProfileIdc : h265MainProfileIdc;
         uint16_t videoParameterSetMask = 0;
         for (uint32_t i = 0; i < parameters.videoParameterSetNum; i++) {
             const VideoH265VideoParameterSetDesc& video = parameters.videoParameterSets[i];
@@ -179,7 +195,16 @@ static inline bool IsVideoSessionParametersDescValid(const VideoSessionDesc& ses
         for (uint32_t i = 0; i < parameters.sequenceParameterSetNum; i++) {
             const VideoH265SequenceParameterSetDesc& sequence = parameters.sequenceParameterSets[i];
 
-            if (sequence.videoParameterSetId >= 16 || sequence.sequenceParameterSetId >= 16 || !(videoParameterSetMask & (1u << sequence.videoParameterSetId)) || sequenceParameterSetToVpsPlusOne[sequence.sequenceParameterSetId] || (sequence.numShortTermRefPicSets && !sequence.shortTermRefPicSets) || (sequence.numLongTermRefPicsSps && !sequence.longTermRefPicsSps) || sequence.profileTierLevel.generalProfileIdc != profileIdc || sequence.chromaFormatIdc != 1 || sequence.bitDepthLumaMinus8 != bitDepthMinus8 || sequence.bitDepthChromaMinus8 != bitDepthMinus8)
+            if (sequence.videoParameterSetId >= 16
+                || sequence.sequenceParameterSetId >= 16
+                || !(videoParameterSetMask & (1u << sequence.videoParameterSetId))
+                || sequenceParameterSetToVpsPlusOne[sequence.sequenceParameterSetId]
+                || (sequence.numShortTermRefPicSets && !sequence.shortTermRefPicSets)
+                || (sequence.numLongTermRefPicsSps && !sequence.longTermRefPicsSps)
+                || sequence.profileTierLevel.generalProfileIdc != profileIdc
+                || sequence.chromaFormatIdc != 1
+                || sequence.bitDepthLumaMinus8 != bitDepthMinus8
+                || sequence.bitDepthChromaMinus8 != bitDepthMinus8)
                 return false;
 
             sequenceParameterSetToVpsPlusOne[sequence.sequenceParameterSetId] = sequence.videoParameterSetId + 1;
@@ -188,10 +213,13 @@ static inline bool IsVideoSessionParametersDescValid(const VideoSessionDesc& ses
         uint64_t pictureParameterSetMask = 0;
         for (uint32_t i = 0; i < parameters.pictureParameterSetNum; i++) {
             const VideoH265PictureParameterSetDesc& picture = parameters.pictureParameterSets[i];
-            if (picture.pictureParameterSetId >= 64 || picture.sequenceParameterSetId >= 16 || picture.videoParameterSetId >= 16 || sequenceParameterSetToVpsPlusOne[picture.sequenceParameterSetId] != picture.videoParameterSetId + 1)
+            if (picture.pictureParameterSetId >= 64
+                || picture.sequenceParameterSetId >= 16
+                || picture.videoParameterSetId >= 16
+                || sequenceParameterSetToVpsPlusOne[picture.sequenceParameterSetId] != picture.videoParameterSetId + 1)
                 return false;
 
-            const uint64_t pictureParameterSetBit = 1ull << picture.pictureParameterSetId;
+            uint64_t pictureParameterSetBit = 1ull << picture.pictureParameterSetId;
             if (pictureParameterSetMask & pictureParameterSetBit)
                 return false;
 
@@ -212,13 +240,18 @@ static inline bool IsVideoPictureDescValid(const VideoPictureDesc& desc, const T
     if (!desc.texture || (uint8_t)desc.usage >= (uint8_t)VideoPictureUsage::MAX_NUM || textureDesc.type != TextureType::TEXTURE_2D)
         return false;
 
-    const TextureUsageBits requiredUsage = desc.usage == VideoPictureUsage::DECODE_OUTPUT || desc.usage == VideoPictureUsage::DECODE_REFERENCE ? TextureUsageBits::VIDEO_DECODE : TextureUsageBits::VIDEO_ENCODE;
-    const bool requiresOperationUsage = desc.usage == VideoPictureUsage::DECODE_OUTPUT || desc.usage == VideoPictureUsage::ENCODE_INPUT;
-    const bool isReferenceOnly = (textureDesc.usage & TextureUsageBits::VIDEO_REFERENCE_ONLY) != 0;
-    const bool isOutputOnly = (textureDesc.usage & TextureUsageBits::VIDEO_OUTPUT_ONLY) != 0;
-    const uint32_t layerNum = textureDesc.layerNum ? textureDesc.layerNum : 1;
+    TextureUsageBits requiredUsage = (desc.usage == VideoPictureUsage::DECODE_OUTPUT || desc.usage == VideoPictureUsage::DECODE_REFERENCE) ? TextureUsageBits::VIDEO_DECODE : TextureUsageBits::VIDEO_ENCODE;
+    bool requiresOperationUsage = desc.usage == VideoPictureUsage::DECODE_OUTPUT || desc.usage == VideoPictureUsage::ENCODE_INPUT;
+    bool isReferenceOnly = (textureDesc.usage & TextureUsageBits::VIDEO_REFERENCE_ONLY) != 0;
+    bool isOutputOnly = (textureDesc.usage & TextureUsageBits::VIDEO_OUTPUT_ONLY) != 0;
+    uint32_t layerNum = textureDesc.layerNum ? textureDesc.layerNum : 1;
 
-    return (textureDesc.usage & requiredUsage) != 0 && (!requiresOperationUsage || !isReferenceOnly) && (requiresOperationUsage || !isOutputOnly) && desc.layer < layerNum && (!desc.width || desc.width <= textureDesc.width) && (!desc.height || desc.height <= textureDesc.height);
+    return (textureDesc.usage & requiredUsage) != 0
+        && (!requiresOperationUsage || !isReferenceOnly)
+        && (requiresOperationUsage || !isOutputOnly)
+        && desc.layer < layerNum
+        && (!desc.width || desc.width <= textureDesc.width)
+        && (!desc.height || desc.height <= textureDesc.height);
 }
 
 static inline bool IsVideoPictureRoleCompatible(VideoPictureUsage usage, bool isOutputOnly, VideoPictureRole role) {
@@ -276,7 +309,10 @@ static inline bool IsVideoAV1ReferenceLayoutValid(const VideoAV1ReferenceDesc* r
 }
 
 static inline bool IsVideoDecodeDpbLayoutValid(const VideoDecodeDesc& desc, uint32_t maxReferenceNum) {
-    if (desc.referenceNum > maxReferenceNum || (desc.referenceNum && !desc.references) || video::GetDecodeSetupSlot(desc) > maxReferenceNum || (desc.references && !HasUniqueVideoReferenceSlots(desc.references, desc.referenceNum)))
+    if (desc.referenceNum > maxReferenceNum
+        || (desc.referenceNum && !desc.references)
+        || video::GetDecodeSetupSlot(desc) > maxReferenceNum
+        || (desc.references && !HasUniqueVideoReferenceSlots(desc.references, desc.referenceNum)))
         return false;
 
     for (uint32_t i = 0; i < desc.referenceNum; i++) {
@@ -315,7 +351,10 @@ static inline bool IsVideoDecodeDpbLayoutValid(const VideoDecodeDesc& desc, uint
 }
 
 static inline bool IsVideoEncodeDpbLayoutValid(const VideoEncodeDesc& desc, uint32_t maxReferenceNum) {
-    if (desc.referenceNum > maxReferenceNum || (desc.referenceNum && !desc.references) || (desc.reconstructedPicture && desc.reconstructedSlot > maxReferenceNum) || (desc.references && !HasUniqueVideoReferenceSlots(desc.references, desc.referenceNum)))
+    if (desc.referenceNum > maxReferenceNum
+        || (desc.referenceNum && !desc.references)
+        || (desc.reconstructedPicture && desc.reconstructedSlot > maxReferenceNum)
+        || (desc.references && !HasUniqueVideoReferenceSlots(desc.references, desc.referenceNum)))
         return false;
 
     for (uint32_t i = 0; i < desc.referenceNum; i++) {
@@ -357,21 +396,26 @@ static inline bool HasValidVideoAV1ReferenceKeys(const VideoAV1ReferenceDesc* re
 
         for (uint32_t j = 0; j < i; j++) {
             const VideoAV1ReferenceDesc& previous = references[j];
-            const bool sameRefFrameIndex = reference.refFrameIndex == previous.refFrameIndex;
-            const bool sameSlot = reference.slot == previous.slot;
+            bool sameRefFrameIndex = reference.refFrameIndex == previous.refFrameIndex;
+            bool sameSlot = reference.slot == previous.slot;
 
             if (!sameRefFrameIndex && !sameSlot)
                 continue;
 
-            const bool savedOrderHintsMatch = (!reference.savedOrderHints && !previous.savedOrderHints) || (reference.savedOrderHints && previous.savedOrderHints && memcmp(reference.savedOrderHints, previous.savedOrderHints, 8) == 0);
-            if ((sameRefFrameIndex && !sameSlot) || reference.frameType != previous.frameType || reference.orderHint != previous.orderHint || reference.frameId != previous.frameId || !savedOrderHintsMatch)
+            bool savedOrderHintsMatch = (!reference.savedOrderHints && !previous.savedOrderHints)
+                || (reference.savedOrderHints && previous.savedOrderHints && memcmp(reference.savedOrderHints, previous.savedOrderHints, 8) == 0);
+            if ((sameRefFrameIndex && !sameSlot)
+                || reference.frameType != previous.frameType
+                || reference.orderHint != previous.orderHint
+                || reference.frameId != previous.frameId
+                || !savedOrderHintsMatch)
                 return false;
         }
 
         if (reference.name == VideoAV1ReferenceName::NONE)
             continue;
 
-        const uint32_t referenceNameBit = 1u << (uint8_t)reference.name;
+        uint32_t referenceNameBit = 1u << (uint8_t)reference.name;
         if (referenceNameMask & referenceNameBit)
             return false;
 
@@ -558,52 +602,6 @@ static Result NRI_CALL AllocateMemory(Device& device, const AllocateMemoryDesc& 
 static void NRI_CALL FreeMemory(Memory* memory) {
     if (memory)
         GetDeviceVal(*memory).FreeMemory(memory);
-}
-
-static Result NRI_CALL CreateBuffer(Device& device, const BufferDesc& bufferDesc, Buffer*& buffer) {
-    return ((DeviceVal&)device).CreateBuffer(bufferDesc, buffer);
-}
-
-static Result NRI_CALL CreateTexture(Device& device, const TextureDesc& textureDesc, Texture*& texture) {
-    return ((DeviceVal&)device).CreateTexture(textureDesc, texture);
-}
-
-static void NRI_CALL GetBufferMemoryDesc(const Buffer& buffer, MemoryLocation memoryLocation, MemoryDesc& memoryDesc) {
-    const BufferVal& bufferVal = (BufferVal&)buffer;
-    DeviceVal& deviceVal = bufferVal.GetDevice();
-
-    deviceVal.GetCoreInterfaceImpl().GetBufferMemoryDesc(*bufferVal.GetImpl(), memoryLocation, memoryDesc);
-    deviceVal.RegisterMemoryType(memoryDesc.type, memoryLocation);
-}
-
-static void NRI_CALL GetTextureMemoryDesc(const Texture& texture, MemoryLocation memoryLocation, MemoryDesc& memoryDesc) {
-    const TextureVal& bufferVal = (TextureVal&)texture;
-    DeviceVal& deviceVal = bufferVal.GetDevice();
-
-    deviceVal.GetCoreInterfaceImpl().GetTextureMemoryDesc(*bufferVal.GetImpl(), memoryLocation, memoryDesc);
-    deviceVal.RegisterMemoryType(memoryDesc.type, memoryLocation);
-}
-
-static Result NRI_CALL BindBufferMemory(const BindBufferMemoryDesc* bindBufferMemoryDescs, uint32_t bindBufferMemoryDescNum) {
-    if (!bindBufferMemoryDescNum)
-        return Result::SUCCESS;
-
-    if (!bindBufferMemoryDescs)
-        return Result::INVALID_ARGUMENT;
-
-    DeviceVal& deviceVal = ((BufferVal*)bindBufferMemoryDescs->buffer)->GetDevice();
-    return deviceVal.BindBufferMemory(bindBufferMemoryDescs, bindBufferMemoryDescNum);
-}
-
-static Result NRI_CALL BindTextureMemory(const BindTextureMemoryDesc* bindTextureMemoryDescs, uint32_t bindTextureMemoryDescNum) {
-    if (!bindTextureMemoryDescNum)
-        return Result::SUCCESS;
-
-    if (!bindTextureMemoryDescs)
-        return Result::INVALID_ARGUMENT;
-
-    DeviceVal& deviceVal = ((TextureVal*)bindTextureMemoryDescs->texture)->GetDevice();
-    return deviceVal.BindTextureMemory(bindTextureMemoryDescs, bindTextureMemoryDescNum);
 }
 
 static void NRI_CALL GetBufferMemoryDesc2(const Device& device, const BufferDesc& bufferDesc, MemoryLocation memoryLocation, MemoryDesc& memoryDesc) {
@@ -1103,12 +1101,6 @@ Result DeviceVal::FillFunctionTable(CoreInterface& table) const {
     table.DestroyFence = ::DestroyFence;
     table.AllocateMemory = ::AllocateMemory;
     table.FreeMemory = ::FreeMemory;
-    table.CreateBuffer = ::CreateBuffer;
-    table.CreateTexture = ::CreateTexture;
-    table.GetBufferMemoryDesc = ::GetBufferMemoryDesc;
-    table.GetTextureMemoryDesc = ::GetTextureMemoryDesc;
-    table.BindBufferMemory = ::BindBufferMemory;
-    table.BindTextureMemory = ::BindTextureMemory;
     table.GetBufferMemoryDesc2 = ::GetBufferMemoryDesc2;
     table.GetTextureMemoryDesc2 = ::GetTextureMemoryDesc2;
     table.CreateCommittedBuffer = ::CreateCommittedBuffer;
@@ -1255,12 +1247,202 @@ Result DeviceVal::FillFunctionTable(DescriptorHeapInterface& table) const {
 #pragma endregion
 
 //============================================================================================================================================================================================
+#pragma region[  Legacy  ]
+
+static Result NRI_CALL CreateBuffer(Device& device, const BufferDesc& bufferDesc, Buffer*& buffer) {
+    NRI_RETURN_ON_FAILURE((DeviceVal*)&device, !(bufferDesc.usage & BufferUsageBits::SPARSE), Result::INVALID_ARGUMENT, "'SPARSE' resources must be created with 'CreateSparseBuffer'");
+
+    return ((DeviceVal&)device).CreateBuffer(bufferDesc, buffer);
+}
+
+static Result NRI_CALL CreateTexture(Device& device, const TextureDesc& textureDesc, Texture*& texture) {
+    NRI_RETURN_ON_FAILURE((DeviceVal*)&device, !(textureDesc.usage & TextureUsageBits::SPARSE), Result::INVALID_ARGUMENT, "'SPARSE' resources must be created with 'CreateSparseTexture'");
+
+    return ((DeviceVal&)device).CreateTexture(textureDesc, texture);
+}
+
+static Result NRI_CALL CreateAccelerationStructure(Device& device, const AccelerationStructureDesc& accelerationStructureDesc, AccelerationStructure*& accelerationStructure) {
+    return ((DeviceVal&)device).CreateAccelerationStructure(accelerationStructureDesc, accelerationStructure);
+}
+
+static Result NRI_CALL CreateMicromap(Device& device, const MicromapDesc& micromapDesc, Micromap*& micromap) {
+    return ((DeviceVal&)device).CreateMicromap(micromapDesc, micromap);
+}
+
+static void NRI_CALL GetBufferMemoryDesc(const Buffer& buffer, MemoryLocation memoryLocation, MemoryDesc& memoryDesc) {
+    const BufferVal& bufferVal = (BufferVal&)buffer;
+    DeviceVal& deviceVal = bufferVal.GetDevice();
+
+    deviceVal.GetLegacyInterfaceImpl().GetBufferMemoryDesc(*bufferVal.GetImpl(), memoryLocation, memoryDesc);
+    deviceVal.RegisterMemoryType(memoryDesc.type, memoryLocation);
+}
+
+static void NRI_CALL GetTextureMemoryDesc(const Texture& texture, MemoryLocation memoryLocation, MemoryDesc& memoryDesc) {
+    const TextureVal& bufferVal = (TextureVal&)texture;
+    DeviceVal& deviceVal = bufferVal.GetDevice();
+
+    deviceVal.GetLegacyInterfaceImpl().GetTextureMemoryDesc(*bufferVal.GetImpl(), memoryLocation, memoryDesc);
+    deviceVal.RegisterMemoryType(memoryDesc.type, memoryLocation);
+}
+
+static void NRI_CALL GetAccelerationStructureMemoryDesc(const AccelerationStructure& accelerationStructure, MemoryLocation memoryLocation, MemoryDesc& memoryDesc) {
+    const AccelerationStructureVal& accelerationStructureVal = (AccelerationStructureVal&)accelerationStructure;
+    DeviceVal& deviceVal = (DeviceVal&)accelerationStructureVal.GetDevice();
+
+    deviceVal.GetLegacyInterfaceImpl().GetAccelerationStructureMemoryDesc(*accelerationStructureVal.GetImpl(), memoryLocation, memoryDesc);
+    deviceVal.RegisterMemoryType(memoryDesc.type, memoryLocation);
+}
+
+static void NRI_CALL GetMicromapMemoryDesc(const Micromap& micromap, MemoryLocation memoryLocation, MemoryDesc& memoryDesc) {
+    const MicromapVal& micromapVal = (MicromapVal&)micromap;
+    DeviceVal& deviceVal = (DeviceVal&)micromapVal.GetDevice();
+
+    deviceVal.GetLegacyInterfaceImpl().GetMicromapMemoryDesc(*micromapVal.GetImpl(), memoryLocation, memoryDesc);
+    deviceVal.RegisterMemoryType(memoryDesc.type, memoryLocation);
+}
+
+static Result NRI_CALL BindBufferMemory(const BindBufferMemoryDesc* bindBufferMemoryDescs, uint32_t bindBufferMemoryDescNum) {
+    if (!bindBufferMemoryDescNum)
+        return Result::SUCCESS;
+
+    if (!bindBufferMemoryDescs)
+        return Result::INVALID_ARGUMENT;
+
+    DeviceVal& deviceVal = ((BufferVal*)bindBufferMemoryDescs->buffer)->GetDevice();
+    return deviceVal.BindBufferMemory(bindBufferMemoryDescs, bindBufferMemoryDescNum);
+}
+
+static Result NRI_CALL BindTextureMemory(const BindTextureMemoryDesc* bindTextureMemoryDescs, uint32_t bindTextureMemoryDescNum) {
+    if (!bindTextureMemoryDescNum)
+        return Result::SUCCESS;
+
+    if (!bindTextureMemoryDescs)
+        return Result::INVALID_ARGUMENT;
+
+    DeviceVal& deviceVal = ((TextureVal*)bindTextureMemoryDescs->texture)->GetDevice();
+    return deviceVal.BindTextureMemory(bindTextureMemoryDescs, bindTextureMemoryDescNum);
+}
+
+static Result NRI_CALL BindAccelerationStructureMemory(const BindAccelerationStructureMemoryDesc* bindAccelerationStructureMemoryDescs, uint32_t bindAccelerationStructureMemoryDescNum) {
+    if (!bindAccelerationStructureMemoryDescNum)
+        return Result::SUCCESS;
+
+    if (!bindAccelerationStructureMemoryDescs)
+        return Result::INVALID_ARGUMENT;
+
+    DeviceVal& deviceVal = ((AccelerationStructureVal*)bindAccelerationStructureMemoryDescs->accelerationStructure)->GetDevice();
+    return deviceVal.BindAccelerationStructureMemory(bindAccelerationStructureMemoryDescs, bindAccelerationStructureMemoryDescNum);
+}
+
+static Result NRI_CALL BindMicromapMemory(const BindMicromapMemoryDesc* bindMicromapMemoryDescs, uint32_t bindMicromapMemoryDescNum) {
+    if (!bindMicromapMemoryDescNum)
+        return Result::SUCCESS;
+
+    if (!bindMicromapMemoryDescs)
+        return Result::INVALID_ARGUMENT;
+
+    DeviceVal& deviceVal = ((MicromapVal*)bindMicromapMemoryDescs->micromap)->GetDevice();
+    return deviceVal.BindMicromapMemory(bindMicromapMemoryDescs, bindMicromapMemoryDescNum);
+}
+
+static inline bool ValidateResourceGroupDesc(DeviceVal& deviceVal, const ResourceGroupDesc& resourceGroupDesc) {
+    NRI_RETURN_ON_FAILURE(&deviceVal, resourceGroupDesc.memoryLocation < MemoryLocation::MAX_NUM, false, "'memoryLocation' is invalid");
+    NRI_RETURN_ON_FAILURE(&deviceVal, resourceGroupDesc.bufferNum == 0 || resourceGroupDesc.buffers != nullptr, false, "'buffers' is NULL");
+    NRI_RETURN_ON_FAILURE(&deviceVal, resourceGroupDesc.textureNum == 0 || resourceGroupDesc.textures != nullptr, false, "'textures' is NULL");
+
+    NRI_RETURN_ON_FAILURE(&deviceVal, resourceGroupDesc.accelerationStructureNum == 0 || resourceGroupDesc.accelerationStructures != nullptr, false, "'accelerationStructures' is NULL");
+    NRI_RETURN_ON_FAILURE(&deviceVal, resourceGroupDesc.micromapNum == 0 || resourceGroupDesc.micromaps != nullptr, false, "'micromaps' is NULL");
+    NRI_RETURN_ON_FAILURE(&deviceVal, resourceGroupDesc.accelerationStructureNum == 0 || deviceVal.GetDesc().tiers.rayTracing >= 1, false, "'accelerationStructures' requires 'tiers.rayTracing >= 1'");
+    NRI_RETURN_ON_FAILURE(&deviceVal, resourceGroupDesc.micromapNum == 0 || deviceVal.GetDesc().tiers.rayTracing >= 3, false, "'micromaps' requires 'tiers.rayTracing >= 3'");
+
+    for (uint32_t i = 0; i < resourceGroupDesc.bufferNum; i++) {
+        NRI_RETURN_ON_FAILURE(&deviceVal, resourceGroupDesc.buffers[i] != nullptr, false, "'buffers[%u]' is NULL", i);
+        NRI_RETURN_ON_FAILURE(&deviceVal, !(((BufferVal*)resourceGroupDesc.buffers[i])->GetDesc().usage & BufferUsageBits::SPARSE), false, "'buffers[%u]' is sparse (see 'QueueBindSparseMemory')", i);
+    }
+
+    for (uint32_t i = 0; i < resourceGroupDesc.textureNum; i++) {
+        NRI_RETURN_ON_FAILURE(&deviceVal, resourceGroupDesc.textures[i] != nullptr, false, "'textures[%u]' is NULL", i);
+        NRI_RETURN_ON_FAILURE(&deviceVal, !(((TextureVal*)resourceGroupDesc.textures[i])->GetDesc().usage & TextureUsageBits::SPARSE), false, "'textures[%u]' is sparse (see 'QueueBindSparseMemory')", i);
+    }
+
+    for (uint32_t i = 0; i < resourceGroupDesc.accelerationStructureNum; i++) {
+        NRI_RETURN_ON_FAILURE(&deviceVal, resourceGroupDesc.accelerationStructures[i] != nullptr, false, "'accelerationStructures[%u]' is NULL", i);
+        NRI_RETURN_ON_FAILURE(&deviceVal, !((AccelerationStructureVal*)resourceGroupDesc.accelerationStructures[i])->IsBoundToMemory(), false, "'accelerationStructures[%u]' is already bound to memory", i);
+    }
+
+    for (uint32_t i = 0; i < resourceGroupDesc.micromapNum; i++) {
+        NRI_RETURN_ON_FAILURE(&deviceVal, resourceGroupDesc.micromaps[i] != nullptr, false, "'micromaps[%u]' is NULL", i);
+        NRI_RETURN_ON_FAILURE(&deviceVal, !((MicromapVal*)resourceGroupDesc.micromaps[i])->IsBoundToMemory(), false, "'micromaps[%u]' is already bound to memory", i);
+    }
+
+    return true;
+}
+
+static uint32_t NRI_CALL CalculateAllocationNumber(const Device& device, const ResourceGroupDesc& resourceGroupDesc) {
+    DeviceVal& deviceVal = (DeviceVal&)device;
+
+    if (!ValidateResourceGroupDesc(deviceVal, resourceGroupDesc))
+        return 0;
+
+    HelperDeviceMemoryAllocator allocator(deviceVal.GetCoreInterface(), (Device&)device);
+
+    return allocator.CalculateAllocationNumber(resourceGroupDesc);
+}
+
+static Result NRI_CALL AllocateAndBindMemory(Device& device, const ResourceGroupDesc& resourceGroupDesc, Memory** allocations) {
+    DeviceVal& deviceVal = (DeviceVal&)device;
+
+    NRI_RETURN_ON_FAILURE(&deviceVal, allocations != nullptr, Result::INVALID_ARGUMENT, "'allocations' is NULL");
+
+    if (!ValidateResourceGroupDesc(deviceVal, resourceGroupDesc))
+        return Result::INVALID_ARGUMENT;
+
+    HelperDeviceMemoryAllocator allocator(deviceVal.GetCoreInterface(), device);
+
+    return allocator.AllocateAndBindMemory(resourceGroupDesc, allocations);
+}
+
+Result DeviceVal::FillFunctionTable(LegacyInterface& table) const {
+    table.CreateBuffer = ::CreateBuffer;
+    table.CreateTexture = ::CreateTexture;
+    table.CreateAccelerationStructure = ::CreateAccelerationStructure;
+    table.CreateMicromap = ::CreateMicromap;
+    table.GetBufferMemoryDesc = ::GetBufferMemoryDesc;
+    table.GetTextureMemoryDesc = ::GetTextureMemoryDesc;
+    table.GetAccelerationStructureMemoryDesc = ::GetAccelerationStructureMemoryDesc;
+    table.GetMicromapMemoryDesc = ::GetMicromapMemoryDesc;
+    table.BindBufferMemory = ::BindBufferMemory;
+    table.BindTextureMemory = ::BindTextureMemory;
+    table.BindAccelerationStructureMemory = ::BindAccelerationStructureMemory;
+    table.BindMicromapMemory = ::BindMicromapMemory;
+    table.CalculateAllocationNumber = ::CalculateAllocationNumber;
+    table.AllocateAndBindMemory = ::AllocateAndBindMemory;
+
+    return Result::SUCCESS;
+}
+
+#pragma endregion
+
+//============================================================================================================================================================================================
 #pragma region[  Helper  ]
 
-static bool ValidateTextureUploadDesc(DeviceVal& device, uint32_t i, const TextureUploadDesc& textureUploadDesc) {
-    if (!textureUploadDesc.subresources)
-        return true;
+static inline bool ValidateTextureUploadPlane(DeviceVal& device, const TextureDesc& textureDesc, PlaneBits planes) {
+    const DeviceDesc& deviceDesc = device.GetDesc();
+    const FormatProps& formatProps = GetFormatProps(textureDesc.format);
+    bool isPlanar = textureDesc.format == Format::NV12_UNORM || textureDesc.format == Format::P010_UNORM || textureDesc.format == Format::P016_UNORM;
+    bool isDepthStencil = formatProps.isDepth && formatProps.isStencil;
+    NRI_RETURN_ON_FAILURE(&device, !isPlanar || planes == PlaneBits::PLANE_0 || planes == PlaneBits::PLANE_1, false, "multi-planar uploads require one plane");
+    NRI_RETURN_ON_FAILURE(&device, !isDepthStencil || planes == PlaneBits::DEPTH || planes == PlaneBits::STENCIL, false, "combined depth/stencil uploads require one aspect");
 
+    bool isUnsupportedD3D11 = isPlanar || isDepthStencil || (textureDesc.usage & TextureUsageBits::DEPTH_STENCIL_ATTACHMENT);
+    NRI_RETURN_ON_FAILURE(&device, deviceDesc.graphicsAPI != GraphicsAPI::D3D11 || !isUnsupportedD3D11, false, "D3D11 doesn't support uploads to individual planes or depth-stencil attachments");
+    bool isDepthAspect = formatProps.isDepth && planes != PlaneBits::STENCIL;
+    NRI_RETURN_ON_FAILURE(&device, deviceDesc.graphicsAPI != GraphicsAPI::WGPU || !isDepthAspect || textureDesc.format == Format::D16_UNORM, false, "WGPU depth uploads require 'D16_UNORM'");
+
+    return true;
+}
+
+static bool ValidateTextureUploadDesc(DeviceVal& device, uint32_t i, const TextureUploadDesc& textureUploadDesc) {
     NRI_RETURN_ON_FAILURE(&device, textureUploadDesc.texture != nullptr, false, "'textureUploadDescs[%u].texture' is NULL", i);
 
     const TextureVal& textureVal = *(TextureVal*)textureUploadDesc.texture;
@@ -1269,6 +1451,13 @@ static bool ValidateTextureUploadDesc(DeviceVal& device, uint32_t i, const Textu
     NRI_RETURN_ON_FAILURE(&device, textureVal.IsBoundToMemory(), false, "'textureUploadDescs[%u].texture' is not bound to memory", i);
     NRI_RETURN_ON_FAILURE(&device, textureUploadDesc.after.layout < Layout::MAX_NUM, false, "'textureUploadDescs[%u].after.layout' is invalid", i);
 
+    if (!textureUploadDesc.subresources)
+        return true;
+
+    if (!ValidateTextureUploadPlane(device, textureDesc, textureUploadDesc.planes))
+        return false;
+
+    const DeviceDesc& deviceDesc = device.GetDesc();
     uint32_t subresourceNum = (uint32_t)textureDesc.layerNum * (uint32_t)textureDesc.mipNum;
     for (uint32_t j = 0; j < subresourceNum; j++) {
         const TextureSubresourceUploadDesc& subresource = textureUploadDesc.subresources[j];
@@ -1277,15 +1466,16 @@ static bool ValidateTextureUploadDesc(DeviceVal& device, uint32_t i, const Textu
         NRI_RETURN_ON_FAILURE(&device, subresource.sliceNum != 0, false, "'textureUploadDescs[%u].subresources[%u].sliceNum' is 0", i, j);
         NRI_RETURN_ON_FAILURE(&device, subresource.rowPitch != 0, false, "'textureUploadDescs[%u].subresources[%u].rowPitch' is 0", i, j);
         NRI_RETURN_ON_FAILURE(&device, subresource.slicePitch != 0, false, "'textureUploadDescs[%u].subresources[%u].slicePitch' is 0", i, j);
+
+        uint64_t alignedRowPitch = Align(uint64_t(subresource.rowPitch), deviceDesc.memoryAlignment.uploadBufferTextureRow);
+        uint64_t alignedSlicePitch = Align((subresource.slicePitch / subresource.rowPitch) * alignedRowPitch, deviceDesc.memoryAlignment.uploadBufferTextureSlice);
+        NRI_RETURN_ON_FAILURE(&device, alignedRowPitch <= UINT32_MAX && alignedSlicePitch <= UINT32_MAX, false, "'textureUploadDescs[%u].subresources[%u]' staging pitches exceed UINT32_MAX", i, j);
     }
 
     return true;
 }
 
 static bool ValidateBufferUploadDesc(DeviceVal& device, uint32_t i, const BufferUploadDesc& bufferUploadDesc) {
-    if (!bufferUploadDesc.data)
-        return true;
-
     NRI_RETURN_ON_FAILURE(&device, bufferUploadDesc.buffer != nullptr, false, "'bufferUploadDescs[%u].buffer' is NULL", i);
 
     const BufferVal& bufferVal = *(BufferVal*)bufferUploadDesc.buffer;
@@ -1317,48 +1507,6 @@ static Result NRI_CALL UploadData(Queue& queue, const TextureUploadDesc* texture
     return helperDataUpload.UploadData(textureUploadDescs, textureUploadDescNum, bufferUploadDescs, bufferUploadDescNum);
 }
 
-static uint32_t NRI_CALL CalculateAllocationNumber(const Device& device, const ResourceGroupDesc& resourceGroupDesc) {
-    DeviceVal& deviceVal = (DeviceVal&)device;
-
-    NRI_RETURN_ON_FAILURE(&deviceVal, resourceGroupDesc.memoryLocation < MemoryLocation::MAX_NUM, 0, "'memoryLocation' is invalid");
-    NRI_RETURN_ON_FAILURE(&deviceVal, resourceGroupDesc.bufferNum == 0 || resourceGroupDesc.buffers != nullptr, 0, "'buffers' is NULL");
-    NRI_RETURN_ON_FAILURE(&deviceVal, resourceGroupDesc.textureNum == 0 || resourceGroupDesc.textures != nullptr, 0, "'textures' is NULL");
-
-    for (uint32_t i = 0; i < resourceGroupDesc.bufferNum; i++) {
-        NRI_RETURN_ON_FAILURE(&deviceVal, resourceGroupDesc.buffers[i] != nullptr, 0, "'buffers[%u]' is NULL", i);
-    }
-
-    for (uint32_t i = 0; i < resourceGroupDesc.textureNum; i++) {
-        NRI_RETURN_ON_FAILURE(&deviceVal, resourceGroupDesc.textures[i] != nullptr, 0, "'textures[%u]' is NULL", i);
-    }
-
-    HelperDeviceMemoryAllocator allocator(deviceVal.GetCoreInterface(), (Device&)device);
-
-    return allocator.CalculateAllocationNumber(resourceGroupDesc);
-}
-
-static Result NRI_CALL AllocateAndBindMemory(Device& device, const ResourceGroupDesc& resourceGroupDesc, Memory** allocations) {
-    DeviceVal& deviceVal = (DeviceVal&)device;
-
-    NRI_RETURN_ON_FAILURE(&deviceVal, allocations != nullptr, Result::INVALID_ARGUMENT, "'allocations' is NULL");
-    NRI_RETURN_ON_FAILURE(&deviceVal, resourceGroupDesc.memoryLocation < MemoryLocation::MAX_NUM, Result::INVALID_ARGUMENT, "'memoryLocation' is invalid");
-    NRI_RETURN_ON_FAILURE(&deviceVal, resourceGroupDesc.bufferNum == 0 || resourceGroupDesc.buffers != nullptr, Result::INVALID_ARGUMENT, "'buffers' is NULL");
-    NRI_RETURN_ON_FAILURE(&deviceVal, resourceGroupDesc.textureNum == 0 || resourceGroupDesc.textures != nullptr, Result::INVALID_ARGUMENT, "'textures' is NULL");
-
-    for (uint32_t i = 0; i < resourceGroupDesc.bufferNum; i++) {
-        NRI_RETURN_ON_FAILURE(&deviceVal, resourceGroupDesc.buffers[i] != nullptr, Result::INVALID_ARGUMENT, "'buffers[%u]' is NULL", i);
-    }
-
-    for (uint32_t i = 0; i < resourceGroupDesc.textureNum; i++) {
-        NRI_RETURN_ON_FAILURE(&deviceVal, resourceGroupDesc.textures[i] != nullptr, Result::INVALID_ARGUMENT, "'textures[%u]' is NULL", i);
-    }
-
-    HelperDeviceMemoryAllocator allocator(deviceVal.GetCoreInterface(), device);
-    Result result = allocator.AllocateAndBindMemory(resourceGroupDesc, allocations);
-
-    return result;
-}
-
 static Result NRI_CALL QueryVideoMemoryInfo(const Device& device, MemoryLocation memoryLocation, VideoMemoryInfo& videoMemoryInfo) {
     DeviceVal& deviceVal = (DeviceVal&)device;
 
@@ -1366,8 +1514,6 @@ static Result NRI_CALL QueryVideoMemoryInfo(const Device& device, MemoryLocation
 }
 
 Result DeviceVal::FillFunctionTable(HelperInterface& table) const {
-    table.CalculateAllocationNumber = ::CalculateAllocationNumber;
-    table.AllocateAndBindMemory = ::AllocateAndBindMemory;
     table.UploadData = ::UploadData;
     table.QueryVideoMemoryInfo = ::QueryVideoMemoryInfo;
 
@@ -1403,12 +1549,12 @@ static inline bool ValidateDrawImguiDesc(DeviceVal& deviceVal, const DrawImguiDe
 }
 
 struct ImguiVal final : public ObjectVal {
-    inline ImguiVal(DeviceVal& device, ImguiImpl* impl)
-        : ObjectVal(device, impl) {
-    }
-
     inline ImguiImpl* GetImpl() const {
         return (ImguiImpl*)m_Impl;
+    }
+
+    inline ImguiVal(DeviceVal& device, ImguiImpl* impl)
+        : ObjectVal(device, impl) {
     }
 };
 
@@ -1460,7 +1606,6 @@ static void NRI_CALL CmdDrawImgui(CommandBuffer& commandBuffer, const ImguiRende
 
     if (imguiRenderData.vertices.buffer) {
         BufferVal& bufferVal = (BufferVal&)*imguiRenderData.vertices.buffer;
-
         const BufferDesc& bufferDesc = bufferVal.GetDesc();
         NRI_RETURN_ON_FAILURE(&deviceVal, imguiRenderData.vertices.offset <= imguiRenderData.indexBufferOffset, ReturnVoid(), "'imguiRenderData.vertices.offset' is invalid");
         NRI_RETURN_ON_FAILURE(&deviceVal, imguiRenderData.indexBufferOffset <= bufferDesc.size, ReturnVoid(), "'imguiRenderData.indexBufferOffset' is out of bounds");
@@ -1544,6 +1689,74 @@ Result DeviceVal::FillFunctionTable(MeshShaderInterface& table) const {
 #pragma endregion
 
 //============================================================================================================================================================================================
+#pragma region[  Sparse  ]
+
+static Result NRI_CALL CreateSparseBuffer(Device& device, const BufferDesc& bufferDesc, Buffer*& buffer) {
+    BufferDesc desc = bufferDesc;
+    desc.usage |= BufferUsageBits::SPARSE;
+
+    return ((DeviceVal&)device).CreateBuffer(desc, buffer);
+}
+
+static Result NRI_CALL CreateSparseTexture(Device& device, const TextureDesc& textureDesc, Texture*& texture) {
+    TextureDesc desc = textureDesc;
+    desc.usage |= TextureUsageBits::SPARSE;
+
+    return ((DeviceVal&)device).CreateTexture(desc, texture);
+}
+
+static void NRI_CALL GetSparseBufferMemoryDesc(const Buffer& buffer, MemoryDesc& memoryDesc) {
+    const BufferVal& bufferVal = (BufferVal&)buffer;
+    DeviceVal& deviceVal = bufferVal.GetDevice();
+
+    memoryDesc = {};
+    NRI_RETURN_ON_FAILURE(&deviceVal, bufferVal.GetDesc().usage & BufferUsageBits::SPARSE, ReturnVoid(), "'buffer' is not 'SPARSE'");
+
+    deviceVal.GetSparseInterfaceImpl().GetSparseBufferMemoryDesc(*bufferVal.GetImpl(), memoryDesc);
+    deviceVal.RegisterMemoryType(memoryDesc.type, MemoryLocation::DEVICE);
+}
+
+static void NRI_CALL GetSparseTextureMemoryDesc(const Texture& texture, MemoryDesc& memoryDesc) {
+    const TextureVal& textureVal = (TextureVal&)texture;
+    DeviceVal& deviceVal = textureVal.GetDevice();
+
+    memoryDesc = {};
+    NRI_RETURN_ON_FAILURE(&deviceVal, textureVal.GetDesc().usage & TextureUsageBits::SPARSE, ReturnVoid(), "'texture' is not 'SPARSE'");
+
+    deviceVal.GetSparseInterfaceImpl().GetSparseTextureMemoryDesc(*textureVal.GetImpl(), memoryDesc);
+    deviceVal.RegisterMemoryType(memoryDesc.type, MemoryLocation::DEVICE);
+}
+
+static void NRI_CALL GetTextureSparseDesc(const Texture& texture, TextureSparseDesc& textureSparseDesc) {
+    const TextureVal& textureVal = (TextureVal&)texture;
+
+    textureSparseDesc = {};
+    NRI_RETURN_ON_FAILURE(&textureVal.GetDevice(), textureVal.GetDesc().usage & TextureUsageBits::SPARSE, ReturnVoid(), "'texture' is not 'SPARSE'");
+
+    textureVal.GetSparseInterfaceImpl().GetTextureSparseDesc(*textureVal.GetImpl(), textureSparseDesc);
+}
+
+static Result NRI_CALL QueueBindSparseMemory(Queue& queue, const BindSparseMemoryDesc& bindSparseMemoryDesc) {
+    return ((QueueVal&)queue).BindSparseMemory(bindSparseMemoryDesc);
+}
+
+Result DeviceVal::FillFunctionTable(SparseInterface& table) const {
+    if (!m_IsExtSupported.sparse)
+        return Result::UNSUPPORTED;
+
+    table.CreateSparseBuffer = ::CreateSparseBuffer;
+    table.CreateSparseTexture = ::CreateSparseTexture;
+    table.GetSparseBufferMemoryDesc = ::GetSparseBufferMemoryDesc;
+    table.GetSparseTextureMemoryDesc = ::GetSparseTextureMemoryDesc;
+    table.GetTextureSparseDesc = ::GetTextureSparseDesc;
+    table.QueueBindSparseMemory = ::QueueBindSparseMemory;
+
+    return Result::SUCCESS;
+}
+
+#pragma endregion
+
+//============================================================================================================================================================================================
 #pragma region[  RayTracing  ]
 
 static Result NRI_CALL CreateRayTracingPipeline(Device& device, const RayTracingPipelineDesc& pipelineDesc, Pipeline*& pipeline) {
@@ -1588,52 +1801,6 @@ static void NRI_CALL DestroyMicromap(Micromap* micromap) {
         GetDeviceVal(*micromap).DestroyMicromap(micromap);
 }
 
-static Result NRI_CALL CreateAccelerationStructure(Device& device, const AccelerationStructureDesc& accelerationStructureDesc, AccelerationStructure*& accelerationStructure) {
-    return ((DeviceVal&)device).CreateAccelerationStructure(accelerationStructureDesc, accelerationStructure);
-}
-
-static Result NRI_CALL CreateMicromap(Device& device, const MicromapDesc& micromapDesc, Micromap*& micromap) {
-    return ((DeviceVal&)device).CreateMicromap(micromapDesc, micromap);
-}
-
-static void NRI_CALL GetAccelerationStructureMemoryDesc(const AccelerationStructure& accelerationStructure, MemoryLocation memoryLocation, MemoryDesc& memoryDesc) {
-    const AccelerationStructureVal& accelerationStructureVal = (AccelerationStructureVal&)accelerationStructure;
-    DeviceVal& deviceVal = (DeviceVal&)accelerationStructureVal.GetDevice();
-
-    deviceVal.GetRayTracingInterfaceImpl().GetAccelerationStructureMemoryDesc(*accelerationStructureVal.GetImpl(), memoryLocation, memoryDesc);
-    deviceVal.RegisterMemoryType(memoryDesc.type, memoryLocation);
-}
-
-static void NRI_CALL GetMicromapMemoryDesc(const Micromap& micromap, MemoryLocation memoryLocation, MemoryDesc& memoryDesc) {
-    const MicromapVal& micromapVal = (MicromapVal&)micromap;
-    DeviceVal& deviceVal = (DeviceVal&)micromapVal.GetDevice();
-
-    deviceVal.GetRayTracingInterfaceImpl().GetMicromapMemoryDesc(*micromapVal.GetImpl(), memoryLocation, memoryDesc);
-    deviceVal.RegisterMemoryType(memoryDesc.type, memoryLocation);
-}
-
-static Result NRI_CALL BindAccelerationStructureMemory(const BindAccelerationStructureMemoryDesc* bindAccelerationStructureMemoryDescs, uint32_t bindAccelerationStructureMemoryDescNum) {
-    if (!bindAccelerationStructureMemoryDescNum)
-        return Result::SUCCESS;
-
-    if (!bindAccelerationStructureMemoryDescs)
-        return Result::INVALID_ARGUMENT;
-
-    DeviceVal& deviceVal = ((AccelerationStructureVal*)bindAccelerationStructureMemoryDescs->accelerationStructure)->GetDevice();
-    return deviceVal.BindAccelerationStructureMemory(bindAccelerationStructureMemoryDescs, bindAccelerationStructureMemoryDescNum);
-}
-
-static Result NRI_CALL BindMicromapMemory(const BindMicromapMemoryDesc* bindMicromapMemoryDescs, uint32_t bindMicromapMemoryDescNum) {
-    if (!bindMicromapMemoryDescNum)
-        return Result::SUCCESS;
-
-    if (!bindMicromapMemoryDescs)
-        return Result::INVALID_ARGUMENT;
-
-    DeviceVal& deviceVal = ((MicromapVal*)bindMicromapMemoryDescs->micromap)->GetDevice();
-    return deviceVal.BindMicromapMemory(bindMicromapMemoryDescs, bindMicromapMemoryDescNum);
-}
-
 static void NRI_CALL GetAccelerationStructureMemoryDesc2(const Device& device, const AccelerationStructureDesc& accelerationStructureDesc, MemoryLocation memoryLocation, MemoryDesc& memoryDesc) {
     DeviceVal& deviceVal = (DeviceVal&)device;
 
@@ -1663,7 +1830,6 @@ static void NRI_CALL GetAccelerationStructureMemoryDesc2(const Device& device, c
 
     Scratch<BottomLevelGeometryDesc> geometriesImplScratch = NRI_ALLOCATE_SCRATCH(deviceVal, BottomLevelGeometryDesc, geometryNum);
     Scratch<BottomLevelTrianglesMicromapDesc> micromapsImplScratch = NRI_ALLOCATE_SCRATCH(deviceVal, BottomLevelTrianglesMicromapDesc, micromapNum);
-
     BottomLevelGeometryDesc* geometriesImpl = geometriesImplScratch;
     BottomLevelTrianglesMicromapDesc* micromapsImpl = micromapsImplScratch;
 
@@ -1701,6 +1867,14 @@ static Result NRI_CALL CreatePlacedAccelerationStructure(Device& device, Memory*
 
 static Result NRI_CALL CreatePlacedMicromap(Device& device, Memory* memory, uint64_t offset, const MicromapDesc& micromapDesc, Micromap*& micromap) {
     return ((DeviceVal&)device).CreatePlacedMicromap(memory, offset, micromapDesc, micromap);
+}
+
+static Result NRI_CALL GetShaderBindingTableLayout(const Device& device, const ShaderBindingTableDesc& desc, ShaderBindingTableLayout& layout) {
+    return ((const DeviceVal&)device).GetShaderBindingTableLayout(desc, layout);
+}
+
+static Result NRI_CALL WriteShaderBindingTable(const Pipeline& pipeline, const ShaderBindingTableDesc& desc, uint64_t dstSize, void* dst) {
+    return ((const PipelineVal&)pipeline).WriteShaderBindingTable(desc, dstSize, dst);
 }
 
 static Result NRI_CALL WriteShaderGroupIdentifiers(const Pipeline& pipeline, uint32_t baseShaderGroupIndex, uint32_t shaderGroupNum, uint32_t dstStride, void* dst) {
@@ -1771,18 +1945,14 @@ Result DeviceVal::FillFunctionTable(RayTracingInterface& table) const {
     table.GetMicromapBuffer = ::GetMicromapBuffer;
     table.DestroyAccelerationStructure = ::DestroyAccelerationStructure;
     table.DestroyMicromap = ::DestroyMicromap;
-    table.CreateAccelerationStructure = ::CreateAccelerationStructure;
-    table.CreateMicromap = ::CreateMicromap;
-    table.GetAccelerationStructureMemoryDesc = ::GetAccelerationStructureMemoryDesc;
-    table.GetMicromapMemoryDesc = ::GetMicromapMemoryDesc;
-    table.BindAccelerationStructureMemory = ::BindAccelerationStructureMemory;
-    table.BindMicromapMemory = ::BindMicromapMemory;
     table.GetAccelerationStructureMemoryDesc2 = ::GetAccelerationStructureMemoryDesc2;
     table.GetMicromapMemoryDesc2 = ::GetMicromapMemoryDesc2;
     table.CreateCommittedAccelerationStructure = ::CreateCommittedAccelerationStructure;
     table.CreateCommittedMicromap = ::CreateCommittedMicromap;
     table.CreatePlacedAccelerationStructure = ::CreatePlacedAccelerationStructure;
     table.CreatePlacedMicromap = ::CreatePlacedMicromap;
+    table.GetShaderBindingTableLayout = ::GetShaderBindingTableLayout;
+    table.WriteShaderBindingTable = ::WriteShaderBindingTable;
     table.WriteShaderGroupIdentifiers = ::WriteShaderGroupIdentifiers;
     table.CmdBuildTopLevelAccelerationStructures = ::CmdBuildTopLevelAccelerationStructures;
     table.CmdBuildBottomLevelAccelerationStructures = ::CmdBuildBottomLevelAccelerationStructures;
@@ -1864,10 +2034,8 @@ static Result NRI_CALL CreateVideoSessionParameters(Device& device, const VideoS
     VideoSessionVal& sessionVal = *(VideoSessionVal*)videoSessionParametersDesc.session;
 
     NRI_RETURN_ON_FAILURE(&deviceVal, IsVideoSessionParametersDescValid(sessionVal.GetDesc(), sessionVal.GetCapabilities(), videoSessionParametersDesc), Result::INVALID_ARGUMENT, "'videoSessionParametersDesc' is invalid for the fixed session profile, format or picture layout");
-    NRI_RETURN_ON_FAILURE(&deviceVal, AreVideoH264LevelsValid(videoSessionParametersDesc), Result::INVALID_ARGUMENT,
-        "H.264 'levelIdc' must be 10 times a level of H.264 Table A-1 (10, 11, 12, 13, 20, 21, 22, 30, 31, 32, 40, 41, 42, 50, 51, 52, 60, 61 or 62)");
-    NRI_RETURN_ON_FAILURE(&deviceVal, AreVideoH265LevelsValid(videoSessionParametersDesc), Result::INVALID_ARGUMENT,
-        "H.265 'generalLevelIdc' must be 30 times a level of H.265 Table A.8 (30, 60, 63, 90, 93, 120, 123, 150, 153, 156, 180, 183 or 186)");
+    NRI_RETURN_ON_FAILURE(&deviceVal, AreVideoH264LevelsValid(videoSessionParametersDesc), Result::INVALID_ARGUMENT, "H.264 'levelIdc' must be 10 times a level of H.264 Table A-1 (10, 11, 12, 13, 20, 21, 22, 30, 31, 32, 40, 41, 42, 50, 51, 52, 60, 61 or 62)");
+    NRI_RETURN_ON_FAILURE(&deviceVal, AreVideoH265LevelsValid(videoSessionParametersDesc), Result::INVALID_ARGUMENT, "H.265 'generalLevelIdc' must be 30 times a level of H.265 Table A.8 (30, 60, 63, 90, 93, 120, 123, 150, 153, 156, 180, 183 or 186)");
 
     VideoSessionParametersDesc descImpl = videoSessionParametersDesc;
     descImpl.session = sessionVal.GetImpl();
@@ -1982,7 +2150,7 @@ static Result NRI_CALL GetVideoAV1EncodeDecodeInfo(VideoSession& videoSession, B
     BufferVal& resolvedMetadataReadbackVal = (BufferVal&)resolvedMetadataReadback;
     NRI_RETURN_ON_FAILURE(&videoSessionVal.GetDevice(), desc.feedback && desc.sequence, Result::INVALID_ARGUMENT, "'feedback' and 'sequence' must be valid");
 
-    const bool hasPayloadHeader = desc.encodedPayloadHeader && desc.encodedPayloadHeaderSize;
+    bool hasPayloadHeader = desc.encodedPayloadHeader && desc.encodedPayloadHeaderSize;
     NRI_RETURN_ON_FAILURE(&videoSessionVal.GetDevice(), hasPayloadHeader || (desc.pictureDesc && desc.av1PictureDesc), Result::INVALID_ARGUMENT, "'pictureDesc' and 'av1PictureDesc' are required if 'encodedPayloadHeader' is not provided");
     NRI_RETURN_ON_FAILURE(&videoSessionVal.GetDevice(), hasPayloadHeader || resolvedMetadataReadbackVal.IsHostVisible(), Result::INVALID_ARGUMENT, "'resolvedMetadataReadback' must be bound to CPU-visible memory");
     NRI_RETURN_ON_FAILURE(&videoSessionVal.GetDevice(), (desc.references == nullptr) == (desc.referenceNum == 0) && desc.referenceNum <= 8, Result::INVALID_ARGUMENT, "'references' and 'referenceNum' are inconsistent");
@@ -2024,17 +2192,17 @@ Result DeviceVal::FillFunctionTable(VideoInterface& table) const {
 #pragma region[  Streamer  ]
 
 struct StreamerVal final : public ObjectVal {
+    inline StreamerImpl* GetImpl() const {
+        return (StreamerImpl*)m_Impl;
+    }
+
     inline StreamerVal(DeviceVal& device, StreamerImpl* impl, const StreamerDesc& desc)
         : ObjectVal(device, impl)
         , m_Desc(desc)
         , m_CopyBatches(device.GetStdAllocator()) {
     }
 
-    inline StreamerImpl* GetImpl() const {
-        return (StreamerImpl*)m_Impl;
-    }
-
-    StreamerDesc m_Desc = {}; // only for .natvis
+    StreamerDesc m_Desc = {}; // .natvis
     Vector<StreamerCopyBatch> m_CopyBatches;
     Lock m_Lock;
 };
@@ -2054,6 +2222,7 @@ static Result NRI_CALL CreateStreamer(Device& device, const StreamerDesc& stream
     NRI_RETURN_ON_FAILURE(&deviceVal, streamerDesc.constantBufferMemoryLocation < MemoryLocation::MAX_NUM, Result::INVALID_ARGUMENT, "'constantBufferMemoryLocation' is invalid");
     NRI_RETURN_ON_FAILURE(&deviceVal, streamerDesc.dynamicBufferMemoryLocation < MemoryLocation::MAX_NUM, Result::INVALID_ARGUMENT, "'dynamicBufferMemoryLocation' is invalid");
     NRI_RETURN_ON_FAILURE(&deviceVal, streamerDesc.hostDataCapacity <= SIZE_MAX, Result::INVALID_ARGUMENT, "'hostDataCapacity' exceeds the HOST address space");
+    NRI_RETURN_ON_FAILURE(&deviceVal, streamerDesc.queuedFrameNum < UINT32_MAX, Result::INVALID_ARGUMENT, "'queuedFrameNum' is too large");
 
     // "constantBufferMemoryLocation" is optional: no constant buffer is created without "constantBufferSize"
     bool isUpload = streamerDesc.constantBufferMemoryLocation == MemoryLocation::HOST_UPLOAD || streamerDesc.constantBufferMemoryLocation == MemoryLocation::DEVICE_UPLOAD;
@@ -2100,13 +2269,14 @@ static Buffer* NRI_CALL GetStreamerConstantBuffer(Streamer& streamer) {
     return streamerImpl->GetConstantBuffer();
 }
 
-static uint32_t NRI_CALL StreamConstantData(Streamer& streamer, const void* data, uint32_t dataSize) {
+static uint64_t NRI_CALL StreamConstantData(Streamer& streamer, const void* data, uint32_t dataSize) {
     DeviceVal& deviceVal = GetDeviceVal(streamer);
     StreamerVal& streamerVal = (StreamerVal&)streamer;
     StreamerImpl* streamerImpl = streamerVal.GetImpl();
 
     NRI_RETURN_ON_FAILURE(&deviceVal, dataSize, 0, "'dataSize' is 0");
     NRI_RETURN_ON_FAILURE(&deviceVal, data, 0, "'data' is NULL");
+    NRI_RETURN_ON_FAILURE(&deviceVal, dataSize <= streamerVal.m_Desc.constantBufferSize, 0, "'dataSize' exceeds 'constantBufferSize'");
 
     return streamerImpl->StreamConstantData(data, dataSize);
 }
@@ -2155,10 +2325,21 @@ static BufferOffset NRI_CALL StreamTextureData(Streamer& streamer, const StreamT
 
     NRI_RETURN_ON_FAILURE(&deviceVal, FindStreamerCopyBatch(streamerVal.m_CopyBatches, streamTextureDataDesc.copyBatch) != SIZE_MAX, {}, "'streamTextureDataDesc.copyBatch' is invalid or inactive");
 
-    constexpr TextureUsageBits attachmentBits = TextureUsageBits::COLOR_ATTACHMENT | TextureUsageBits::DEPTH_STENCIL_ATTACHMENT | TextureUsageBits::SHADING_RATE_ATTACHMENT;
-    const TextureVal& textureVal = *(TextureVal*)streamTextureDataDesc.dstTexture;
-    const TextureDesc& textureDesc = textureVal.GetDesc();
-    NRI_RETURN_ON_FAILURE(&deviceVal, !(textureDesc.usage & attachmentBits), {}, "streaming data into potentially compressed attachments is unrecommended");
+    const TextureDesc& textureDesc = ((const TextureVal*)streamTextureDataDesc.dstTexture)->GetDesc();
+    const TextureRegionDesc& region = streamTextureDataDesc.dstRegion;
+    NRI_RETURN_ON_FAILURE(&deviceVal, region.mipOffset < textureDesc.mipNum, {}, "'dstRegion.mipOffset' is out of bounds");
+
+    const DeviceDesc& deviceDesc = deviceVal.GetDesc();
+    if (!ValidateTextureUploadPlane(deviceVal, textureDesc, region.planes))
+        return {};
+
+    uint64_t rowPitch = 0;
+    uint32_t rowNum = 0;
+    GetTextureRegionRowLayout(deviceDesc.graphicsAPI, textureDesc, region, rowPitch, rowNum);
+
+    uint64_t alignedRowPitch = Align(rowPitch, deviceDesc.memoryAlignment.uploadBufferTextureRow);
+    uint64_t alignedSlicePitch = Align(alignedRowPitch * rowNum, deviceDesc.memoryAlignment.uploadBufferTextureSlice);
+    NRI_RETURN_ON_FAILURE(&deviceVal, alignedRowPitch <= UINT32_MAX && alignedSlicePitch <= UINT32_MAX, {}, "single-slice staging pitch exceeds UINT32_MAX; split the upload into smaller regions");
 
     return streamerImpl->StreamTextureData(streamTextureDataDesc);
 }
@@ -2271,11 +2452,6 @@ Result DeviceVal::FillFunctionTable(SwapChainInterface& table) const {
 #pragma region[  Upscaler  ]
 
 struct UpscalerVal final : public ObjectVal {
-    inline UpscalerVal(DeviceVal& device, UpscalerImpl* impl, const UpscalerDesc& desc)
-        : ObjectVal(device, impl)
-        , m_Desc(desc) {
-    }
-
     inline UpscalerImpl* GetImpl() const {
         return (UpscalerImpl*)m_Impl;
     }
@@ -2288,7 +2464,12 @@ struct UpscalerVal final : public ObjectVal {
         m_MetalFxInputSize = size;
     }
 
-    UpscalerDesc m_Desc = {}; // only for .natvis
+    inline UpscalerVal(DeviceVal& device, UpscalerImpl* impl, const UpscalerDesc& desc)
+        : ObjectVal(device, impl)
+        , m_Desc(desc) {
+    }
+
+    UpscalerDesc m_Desc = {}; // .natvis
 
 private:
     Dim2_t m_MetalFxInputSize = {}; // MetalFX scalers are created for the "input" size of the first dispatch
@@ -2381,7 +2562,9 @@ static void NRI_CALL CmdDispatchUpscale(CommandBuffer& commandBuffer, Upscaler& 
         return;
 
     // MetalFX encodes directly into the native command buffer, bypassing command validation
-    const bool isMetalFx = upscalerVal.m_Desc.type == UpscalerType::METALFX_SPATIAL || upscalerVal.m_Desc.type == UpscalerType::METALFX_TEMPORAL || upscalerVal.m_Desc.type == UpscalerType::METALFX_DENOISER;
+    bool isMetalFx = upscalerVal.m_Desc.type == UpscalerType::METALFX_SPATIAL
+        || upscalerVal.m_Desc.type == UpscalerType::METALFX_TEMPORAL
+        || upscalerVal.m_Desc.type == UpscalerType::METALFX_DENOISER;
 
     if (isMetalFx) {
         const TextureDesc& outputDesc = ((TextureVal*)dispatchUpscaleDesc.output.texture)->GetDesc();

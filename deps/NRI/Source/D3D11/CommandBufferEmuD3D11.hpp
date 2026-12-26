@@ -50,8 +50,8 @@ NRI_INLINE size_t GetElementNum(size_t dataSize) {
 template <typename T>
 NRI_INLINE void Push(PushBuffer& pushBuffer, const T& data) {
     const size_t bytes = sizeof(T);
-    const size_t newElements = GetElementNum(bytes);
-    const size_t curr = pushBuffer.size();
+    size_t newElements = GetElementNum(bytes);
+    size_t curr = pushBuffer.size();
 
     pushBuffer.resize(curr + newElements);
 
@@ -61,9 +61,9 @@ NRI_INLINE void Push(PushBuffer& pushBuffer, const T& data) {
 
 template <typename T>
 NRI_INLINE void Push(PushBuffer& pushBuffer, const T* data, uint32_t num) {
-    const size_t bytes = sizeof(T) * num;
-    const size_t newElements = GetElementNum(sizeof(uint32_t) + bytes);
-    const size_t curr = pushBuffer.size();
+    size_t bytes = sizeof(T) * num;
+    size_t newElements = GetElementNum(sizeof(uint32_t) + bytes);
+    size_t curr = pushBuffer.size();
 
     pushBuffer.resize(curr + newElements);
 
@@ -85,22 +85,13 @@ NRI_INLINE void Read(PushBuffer& pushBuffer, size_t& i, T*& data, uint32_t& num)
     i += GetElementNum(sizeof(T) * num);
 }
 
-//================================================================================================================
 // CommandBufferBase
-//================================================================================================================
-
-Result CommandBufferEmuD3D11::Create(ID3D11DeviceContext*) {
-    m_PushBuffer.reserve(256);
-
-    return Result::SUCCESS;
-}
 
 void CommandBufferEmuD3D11::Submit() {
     CommandBufferD3D11 commandBuffer(m_Device);
 
     OpCode opCode = UNKNOWN;
     size_t i = 0;
-
     while (i < m_PushBuffer.size()) {
         Read(m_PushBuffer, i, opCode);
 
@@ -112,10 +103,10 @@ void CommandBufferEmuD3D11::Submit() {
                 if (descriptorPool)
                     commandBuffer.SetDescriptorPool(*descriptorPool);
             } break;
-            case END:
-                // we should return default state in emulation mode!
+            case END: {
+                // Match the default state restored by native command lists
                 commandBuffer.SetDepthBounds(0.0f, 1.0f);
-                break;
+            } break;
             case SET_VIEWPORTS: {
                 uint32_t viewportNum;
                 Viewport* viewports;
@@ -480,16 +471,8 @@ void CommandBufferEmuD3D11::Submit() {
     }
 }
 
-NRI_INLINE Result CommandBufferEmuD3D11::Begin(const DescriptorPool* descriptorPool) {
-    m_PushBuffer.clear();
-    Push(m_PushBuffer, BEGIN);
-    Push(m_PushBuffer, descriptorPool);
-
-    return Result::SUCCESS;
-}
-
-NRI_INLINE Result CommandBufferEmuD3D11::End() {
-    Push(m_PushBuffer, END);
+Result CommandBufferEmuD3D11::Create(ID3D11DeviceContext*) {
+    m_PushBuffer.reserve(256);
 
     return Result::SUCCESS;
 }
@@ -739,4 +722,18 @@ NRI_INLINE void CommandBufferEmuD3D11::Annotation(const char* name, uint32_t bgr
     Push(m_PushBuffer, ANNOTATION);
     Push(m_PushBuffer, name, len);
     Push(m_PushBuffer, bgra);
+}
+
+NRI_INLINE Result CommandBufferEmuD3D11::Begin(const DescriptorPool* descriptorPool) {
+    m_PushBuffer.clear();
+    Push(m_PushBuffer, BEGIN);
+    Push(m_PushBuffer, descriptorPool);
+
+    return Result::SUCCESS;
+}
+
+NRI_INLINE Result CommandBufferEmuD3D11::End() {
+    Push(m_PushBuffer, END);
+
+    return Result::SUCCESS;
 }

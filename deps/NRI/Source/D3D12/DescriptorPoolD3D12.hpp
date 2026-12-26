@@ -1,8 +1,12 @@
 // © 2021 NVIDIA Corporation
 
+void DescriptorPoolD3D12::Bind(ID3D12GraphicsCommandList* graphicsCommandList) const {
+    graphicsCommandList->SetDescriptorHeaps(m_DescriptorHeapNum, m_DescriptorHeaps.data());
+}
+
 Result DescriptorPoolD3D12::Create(const DescriptorPoolDesc& descriptorPoolDesc) {
     std::array<uint32_t, DescriptorHeapType::MAX_NUM> descriptorHeapSize = {};
-    const D3D12_DESCRIPTOR_HEAP_FLAGS heapFlags = (descriptorPoolDesc.flags & DescriptorPoolBits::COPY_SOURCE) ? D3D12_DESCRIPTOR_HEAP_FLAG_NONE : D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    D3D12_DESCRIPTOR_HEAP_FLAGS heapFlags = (descriptorPoolDesc.flags & DescriptorPoolBits::COPY_SOURCE) ? D3D12_DESCRIPTOR_HEAP_FLAG_NONE : D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
 
     descriptorHeapSize[DescriptorHeapType::SAMPLER] += descriptorPoolDesc.samplerMaxNum;
 
@@ -60,7 +64,8 @@ Result DescriptorPoolD3D12::Create(const DescriptorPoolD3D12Desc& descriptorPool
             D3D12_DESCRIPTOR_HEAP_DESC desc = descriptorHeaps[i]->GetDesc();
             descriptorHeapDesc.heap = descriptorHeaps[i];
             descriptorHeapDesc.baseHandleCPU = descriptorHeaps[i]->GetCPUDescriptorHandleForHeapStart().ptr;
-            descriptorHeapDesc.baseHandleGPU = descriptorHeaps[i]->GetGPUDescriptorHandleForHeapStart().ptr;
+            if (desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)
+                descriptorHeapDesc.baseHandleGPU = descriptorHeaps[i]->GetGPUDescriptorHandleForHeapStart().ptr;
             descriptorHeapDesc.descriptorSize = m_Device->GetDescriptorHandleIncrementSize(desc.Type);
 
             m_DescriptorHeaps[m_DescriptorHeapNum++] = descriptorHeaps[i];
@@ -70,10 +75,6 @@ Result DescriptorPoolD3D12::Create(const DescriptorPoolD3D12Desc& descriptorPool
     m_DescriptorSets.resize(descriptorPoolD3D12Desc.descriptorSetMaxNum);
 
     return Result::SUCCESS;
-}
-
-void DescriptorPoolD3D12::Bind(ID3D12GraphicsCommandList* graphicsCommandList) const {
-    graphicsCommandList->SetDescriptorHeaps(m_DescriptorHeapNum, m_DescriptorHeaps.data());
 }
 
 DescriptorHandleCPU DescriptorPoolD3D12::GetDescriptorHandleCPU(DescriptorHeapType descriptorHeapType, uint32_t offset) const {
@@ -95,6 +96,15 @@ NRI_INLINE void DescriptorPoolD3D12::SetDebugName(const char* name) {
         NRI_SET_D3D_DEBUG_OBJECT_NAME(descriptorHeap, name);
 }
 
+NRI_INLINE void DescriptorPoolD3D12::Reset() {
+    ExclusiveScope lock(m_Lock);
+
+    for (DescriptorHeapDescD3D12& descriptorHeapDesc : m_DescriptorHeapDescs)
+        descriptorHeapDesc.num = 0;
+
+    m_DescriptorSetNum = 0;
+}
+
 NRI_INLINE Result DescriptorPoolD3D12::AllocateDescriptorSets(const PipelineLayout& pipelineLayout, uint32_t setIndex, DescriptorSet** descriptorSets, uint32_t instanceNum, uint32_t variableDescriptorNum) {
     ExclusiveScope lock(m_Lock);
 
@@ -110,7 +120,6 @@ NRI_INLINE Result DescriptorPoolD3D12::AllocateDescriptorSets(const PipelineLayo
         std::array<uint32_t, DescriptorHeapType::MAX_NUM> heapOffsets = {};
         for (uint32_t h = 0; h < heapOffsets.size(); h++) {
             uint32_t descriptorNum = descriptorSetMapping.descriptorNum[h];
-
             uint32_t variableDescriptorMaxNum = descriptorSetMapping.variableDescriptorMaxNum[h];
             if (variableDescriptorMaxNum) {
                 descriptorNum -= variableDescriptorMaxNum;
@@ -124,7 +133,6 @@ NRI_INLINE Result DescriptorPoolD3D12::AllocateDescriptorSets(const PipelineLayo
             }
         }
 
-        // Create descriptor set
         DescriptorSetD3D12* descriptorSet = &m_DescriptorSets[m_DescriptorSetNum++];
         descriptorSet->Create(this, &descriptorSetMapping, heapOffsets);
 
@@ -132,13 +140,4 @@ NRI_INLINE Result DescriptorPoolD3D12::AllocateDescriptorSets(const PipelineLayo
     }
 
     return Result::SUCCESS;
-}
-
-NRI_INLINE void DescriptorPoolD3D12::Reset() {
-    ExclusiveScope lock(m_Lock);
-
-    for (DescriptorHeapDescD3D12& descriptorHeapDesc : m_DescriptorHeapDescs)
-        descriptorHeapDesc.num = 0;
-
-    m_DescriptorSetNum = 0;
 }
