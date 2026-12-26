@@ -223,6 +223,18 @@
 
 ### Класс `SceneRenderer3D`
 
+- `bool SupportsRayTracing() const noexcept` проверяет DXR 1.1 и Shader Model 6.5.
+- `bool SetRenderMode(RenderMode3D mode)` выбирает `Raster` (по умолчанию), `RayTracing` или `PathTracing`. Неподдерживаемый режим возвращает `false` и сохраняет предыдущий выбор. `RenderMode3D GetRenderMode() const noexcept` показывает запрошенный режим.
+- `LastFrameStats().accumulatedSamples` равен 0 при растеризации, 1 для RT и числу накопленных выборок для PT. После изменения структуры `RenderStats3D` пересоберите приложение вместе с DLL.
+
+```cpp
+if (renderer->SetRenderMode(gck::RenderMode3D::PathTracing)) {
+    // Keep camera, transforms, lights and materials fixed across frames to accumulate.
+}
+```
+
+Для [трассировки обычных мешей](../renderer3d/core_pipeline.md#dxr) используйте штатные `RegisterMesh`, `SetStaticObjects` и `RenderOffscreenPasses`. Включение режима не меняет произвольные пользовательские шейдеры вне `SceneRenderer3D`.
+
 - `GCK_ENGINE_API static std::unique_ptr<SceneRenderer3D> Create(GpuContext& gpu, std::uint32_t initialObjectCapacity = 64)` — создаёт и инициализирует фасад и все внутренние подсистемы.
 - `GCK_ENGINE_API ~SceneRenderer3D()` — отключает `McpSceneInspector`, ждёт простоя GPU (`WaitIdle`) и освобождает `Impl` в обратном порядке зависимостей.
 - `GCK_ENGINE_API MeshHandle RegisterMesh(...)` / `RegisterMeshWithLods(...)` / `RegisterSkinnedMesh(...)` / `RegisterSkinnedMeshWithLods(...)` / `RegisterMeshesWithLods(std::span<const MeshUploadRequest3D>)` — одиночная и пакетная регистрация статических и скиннинговых мешей (с предзапечёнными уровнями LOD).

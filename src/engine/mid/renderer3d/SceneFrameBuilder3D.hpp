@@ -22,6 +22,7 @@
 #include <vector>
 
 namespace gck {
+struct Shadow;
 #ifdef GCK_ENABLE_MCP
 class McpSceneInspector;
 #endif
@@ -34,6 +35,9 @@ class ResourceStore3D;
 class SceneDebugOverlay3D;
 class SkinningPass3D;
 class StaticSceneBvh3D;
+
+GpuObjectData PackObjectData(const ResourceStore3D&, const Object3D&, const Mat4&, const Mat4&,
+    const Material*, const Shadow*) noexcept;
 
 struct InstanceBatch {
     std::uint32_t baseVertex = 0;

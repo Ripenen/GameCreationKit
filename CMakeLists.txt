@@ -11,6 +11,16 @@ add_subdirectory(deps)
 add_subdirectory(src/tools/cooker)
 add_subdirectory(src/engine)
 
+add_executable(RayTracingTest EXCLUDE_FROM_ALL tests/RayTracingTest.cpp)
+target_link_libraries(RayTracingTest PRIVATE Engine)
+set_target_properties(RayTracingTest PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+if(NRI_ENABLE_AGILITY_SDK_SUPPORT)
+    add_custom_command(TARGET RayTracingTest POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
+            "$<TARGET_FILE_DIR:NRI>/${NRI_AGILITY_SDK_DIR}"
+            "$<TARGET_FILE_DIR:RayTracingTest>/${NRI_AGILITY_SDK_DIR}" VERBATIM)
+endif()
+
 if(PROJECT_IS_TOP_LEVEL AND GCK_ENABLE_MCP)
     add_executable(McpTestHost EXCLUDE_FROM_ALL tests/McpTestHost.cpp)
     target_link_libraries(McpTestHost PRIVATE Engine)

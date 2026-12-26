@@ -1,6 +1,6 @@
 # Справочник файлов и API Engine (`src/engine/`)
 
-В `src/engine/` находятся **151 C++-файл** (`*.hpp` и `*.cpp`). Справочник сгруппирован по слоям архитектуры `Engine.dll` и описывает назначение файлов, ключевые типы, сигнатуры методов и внутренние функции.
+В `src/engine/` находятся **153 C++-файла** (`*.hpp` и `*.cpp`). Справочник сгруппирован по слоям архитектуры `Engine.dll` и описывает назначение файлов, ключевые типы, сигнатуры методов и внутренние функции.
 
 *(HLSL-шейдеры в `src/engine/shaders/` и файлы конфигурации сборки `CMakeLists.txt` в данный справочник не включены; их обзор см. в [NAVIGATION.md](../NAVIGATION.md).)*
 
@@ -13,7 +13,7 @@
 | [Слои Platform и Low](platform_low.md) | `src/engine/platform/`, `src/engine/low/` | 5 | `Window`, `Win32Window`, `NriUnique`, `GpuContext` (NRI D3D12, swapchain, deferred release, асинхронный кольцевой staging-буфер, GPU timestamps, MCP capture). |
 | [Слой Mid](mid.md) | `src/engine/mid/` | 53 | Индекс подсистем: [анимации](mid/animation.md), [аудио](mid/audio.md), [физика/навигация/террейн](mid/physics_nav.md), [загрузчики/геометрия](mid/assets_geometry.md), [сцена/свет/частицы/настройки](mid/scene_render.md), [2D-спрайты/текст/UI](mid/ui_2d.md). |
 | [Подсистема MCP-сервера](mcp.md) | `src/engine/mid/mcp/` | 27 | Модульный Debug-сервер MCP (`GCK_ENABLE_MCP`): транспорт (`McpTransport`), реестр инструментов с расширениями игры (`McpToolRegistry`), очередь главного потока, интервальный GPU/CPU-профилировщик (`McpProfiler` / `profile_frames`), контроллер симуляции (`pause`/`resume`/`step_frames`/`set_time_scale`/`set_random_seed`/`hold_key`/`wait_until`/`run_sequence`), захват кадров, видеорекордер, инспектор сцены и `tools/*.cpp`. |
-| [Подсистемы 3D-рендерера](renderer3d.md) | `src/engine/mid/renderer3d/` | 37 | Индекс проходов и компонентов `SceneRenderer3D`: [ядро пайплайна/BVH](renderer3d/core_pipeline.md), [освещение/IBL/тени](renderer3d/lighting_shadows.md), [скиннинг/частицы/постобработка](renderer3d/skinning_particles_post.md), [отладочный оверлей](renderer3d/debug_overlay.md). |
+| [Подсистемы 3D-рендерера](renderer3d.md) | `src/engine/mid/renderer3d/` | 39 | Индекс проходов и компонентов `SceneRenderer3D`: [DXR](renderer3d/core_pipeline.md#dxr), [ядро пайплайна/BVH](renderer3d/core_pipeline.md), [освещение/IBL/тени](renderer3d/lighting_shadows.md), [скиннинг/частицы/постобработка](renderer3d/skinning_particles_post.md), [отладочный оверлей](renderer3d/debug_overlay.md). |
 
 ## Правила поддержания актуальности
 

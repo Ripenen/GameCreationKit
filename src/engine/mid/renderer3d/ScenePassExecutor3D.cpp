@@ -45,6 +45,8 @@ struct BatchDrawState {
     }
 };
 
+} // namespace
+
 void SetFullViewportAndScissor(const nri::CoreInterface& core, nri::CommandBuffer& commands, WindowSize viewport) {
     const nri::Viewport vp{
         .width = static_cast<float>(viewport.width),
@@ -59,6 +61,7 @@ void SetFullViewportAndScissor(const nri::CoreInterface& core, nri::CommandBuffe
     core.CmdSetScissors(commands, &scissor, 1);
 }
 
+namespace {
 void DrawParticlesProfiled(GpuContext& gpu, ParticleRenderer3D& pass, nri::CommandBuffer& commands,
     std::uint32_t frameSlot) {
     if (pass.ActiveCount() > 0u) {

@@ -60,14 +60,9 @@ void ScenePipelines3D::CreateLayoutsAndPool() {
         {8, 5, nri::DescriptorType::TEXTURE, nri::StageBits::FRAGMENT_SHADER},
         {13, 2, nri::DescriptorType::STRUCTURED_BUFFER, nri::StageBits::FRAGMENT_SHADER},
     };
-    const nri::DescriptorRangeDesc mainSet1Range{
-        0, MaxMaterialTexturesLimit, nri::DescriptorType::TEXTURE, nri::StageBits::FRAGMENT_SHADER,
-        nri::DescriptorRangeBits::ARRAY | nri::DescriptorRangeBits::PARTIALLY_BOUND |
-            nri::DescriptorRangeBits::VARIABLE_SIZED_ARRAY,
-    };
     const nri::DescriptorSetDesc mainSetsDesc[] = {
         {0, mainSet0Ranges, 6},
-        {2, &mainSet1Range, 1},
+        {2, &MaterialTextureRange, 1},
     };
     const nri::RootConstantDesc mainRootConst{
         0, sizeof(DrawRootConstants), nri::StageBits::VERTEX_SHADER | nri::StageBits::FRAGMENT_SHADER};

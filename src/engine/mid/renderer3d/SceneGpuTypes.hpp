@@ -24,6 +24,11 @@ inline constexpr std::uint32_t BloomMipCount = 5;
 inline constexpr std::uint32_t MinMaterialTextures = 16;
 inline constexpr std::uint32_t DefaultMaxMaterialTextures = 1024;
 inline constexpr std::uint32_t MaxMaterialTexturesLimit = 4096;
+inline constexpr nri::DescriptorRangeDesc MaterialTextureRange{
+    0, MaxMaterialTexturesLimit, nri::DescriptorType::TEXTURE, nri::StageBits::FRAGMENT_SHADER,
+    nri::DescriptorRangeBits::ARRAY | nri::DescriptorRangeBits::PARTIALLY_BOUND |
+        nri::DescriptorRangeBits::VARIABLE_SIZED_ARRAY,
+};
 inline constexpr std::uint32_t MaxMaterialTextures = DefaultMaxMaterialTextures;
 inline constexpr std::uint32_t MaxLocalLights = 256;
 inline constexpr std::uint32_t MaxLocalShadowSlices = 24; // Up to 4 shadowed point lights (6 faces) or mix with spot lights.

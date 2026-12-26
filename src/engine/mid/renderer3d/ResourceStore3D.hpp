@@ -94,6 +94,7 @@ public:
 
     nri::Buffer* VertexBuffer() const noexcept { return vertexBuffer_.Get(); }
     nri::Buffer* IndexBuffer() const noexcept { return indexBuffer_.Get(); }
+    nri::Descriptor* IndexBufferSrv() const noexcept { return indexBufferSrv_.Get(); }
     nri::Descriptor* VertexBufferSrv() const noexcept { return vertexBufferSrv_.Get(); }
     nri::Descriptor* SkinWeightBufferSrv() const noexcept { return skinWeightSrv_.Get(); }
     std::uint64_t BufferRevision() const noexcept { return bufferRevision_; }
@@ -158,6 +159,7 @@ private:
     NriBuffer vertexBuffer_;
     NriDescriptor vertexBufferSrv_;
     NriBuffer indexBuffer_;
+    NriDescriptor indexBufferSrv_;
     std::uint32_t vertexCapacity_ = 0;
     std::uint32_t indexCapacity_ = 0;
     RangeAllocator vertexAllocator_;

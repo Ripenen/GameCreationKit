@@ -13,6 +13,12 @@
 namespace gck::detail3d {
 namespace {
 
+// NRI's AS stage also covers copy and post-build operations, incompatible with mesh SRVs.
+constexpr nri::AccessStage vertexAccess{nri::AccessBits::VERTEX_BUFFER | nri::AccessBits::SHADER_RESOURCE,
+    nri::StageBits::ALL};
+constexpr nri::AccessStage indexAccess{nri::AccessBits::INDEX_BUFFER | nri::AccessBits::SHADER_RESOURCE,
+    nri::StageBits::ALL};
+
 nri::Format GtexFormatToNri(GtexPixelFormat format) noexcept {
     switch (format) {
         case GtexPixelFormat::RGBA8_SRGB:     return nri::Format::RGBA8_SRGB;
@@ -171,6 +177,9 @@ void ResourceStore3D::EnsureMeshBufferCapacity(std::uint32_t requiredVertices, s
     if (!growVertices && !growIndices) {
         return;
     }
+    auto meshUsage = nri::BufferUsageBits::SHADER_RESOURCE;
+    if (core.GetDeviceDesc(gpu_.Device()).tiers.rayTracing >= 2)
+        meshUsage |= nri::BufferUsageBits::ACCELERATION_STRUCTURE_BUILD_INPUT;
 
     if (growVertices) {
         const std::uint32_t newCapacity = GrowCapacitySafe(vertexCapacity_, requiredVertices, 2048u, sizeof(Vertex3D));
@@ -180,7 +189,7 @@ void ResourceStore3D::EnsureMeshBufferCapacity(std::uint32_t requiredVertices, s
             {
                 .size = bytes,
                 .structureStride = sizeof(Vertex3D),
-                .usage = nri::BufferUsageBits::VERTEX | nri::BufferUsageBits::SHADER_RESOURCE,
+                .usage = nri::BufferUsageBits::VERTEX | meshUsage,
             }, newBuffer.Out(core)), "Create 3D vertex buffer");
 
         NriDescriptor newSrv;
@@ -196,11 +205,7 @@ void ResourceStore3D::EnsureMeshBufferCapacity(std::uint32_t requiredVertices, s
             const std::uint64_t copyCount = std::min(vertexCapacity_, vertexAllocator_.HighWaterMark());
             const std::uint64_t copyBytes = copyCount * sizeof(Vertex3D);
             if (copyBytes > 0) {
-                constexpr nri::AccessStage kVertexAccess{
-                    nri::AccessBits::VERTEX_BUFFER | nri::AccessBits::SHADER_RESOURCE,
-                    nri::StageBits::VERTEX_SHADER | nri::StageBits::COMPUTE_SHADER,
-                };
-                gpu_.CopyBufferRegion(*newBuffer, 0, *vertexBuffer_, 0, copyBytes, kVertexAccess, kVertexAccess);
+                gpu_.CopyBufferRegion(*newBuffer, 0, *vertexBuffer_, 0, copyBytes, vertexAccess, vertexAccess);
             }
         }
         if (vertexBufferSrv_) gpu_.DeferRelease(std::move(vertexBufferSrv_));
@@ -216,17 +221,21 @@ void ResourceStore3D::EnsureMeshBufferCapacity(std::uint32_t requiredVertices, s
         NriBuffer newBuffer;
         const std::uint64_t bytes = static_cast<std::uint64_t>(newCapacity) * sizeof(std::uint32_t);
         CheckNri(core.CreateCommittedBuffer(gpu_.Device(), nri::MemoryLocation::DEVICE, 0.0f,
-            {.size = bytes, .usage = nri::BufferUsageBits::INDEX}, newBuffer.Out(core)), "Create 3D index buffer");
+            {bytes, sizeof(std::uint32_t), nri::BufferUsageBits::INDEX | meshUsage},
+            newBuffer.Out(core)), "Create 3D index buffer");
+        NriDescriptor newSrv;
+        CheckNri(core.CreateBufferView({newBuffer.Get(), nri::BufferView::STRUCTURED_BUFFER, 0, bytes,
+            nri::Format::UNKNOWN, sizeof(std::uint32_t)}, newSrv.Out(core)), "Create 3D index SRV");
         if (indexBuffer_ && meshBuffersInitialized_) {
             const std::uint64_t copyCount = std::min(indexCapacity_, indexAllocator_.HighWaterMark());
             const std::uint64_t copyBytes = copyCount * sizeof(std::uint32_t);
             if (copyBytes > 0) {
-                gpu_.CopyBufferRegion(*newBuffer, 0, *indexBuffer_, 0, copyBytes,
-                    {nri::AccessBits::INDEX_BUFFER, nri::StageBits::INDEX_INPUT},
-                    {nri::AccessBits::INDEX_BUFFER, nri::StageBits::INDEX_INPUT});
+                gpu_.CopyBufferRegion(*newBuffer, 0, *indexBuffer_, 0, copyBytes, indexAccess, indexAccess);
             }
         }
+        if (indexBufferSrv_) gpu_.DeferRelease(std::move(indexBufferSrv_));
         if (indexBuffer_) gpu_.DeferRelease(std::move(indexBuffer_));
+        indexBufferSrv_ = std::move(newSrv);
         indexBuffer_ = std::move(newBuffer);
         indexCapacity_ = newCapacity;
     }
@@ -379,6 +388,10 @@ std::vector<MeshHandle> ResourceStore3D::RegisterMeshesWithLods(std::span<const 
         item.uploadIndices = item.combinedIndices.empty()
             ? std::span<const std::uint32_t>(data.indices)
             : std::span<const std::uint32_t>(item.combinedIndices);
+        if (std::any_of(item.uploadIndices.begin(), item.uploadIndices.end(),
+                [&](auto index) { return index >= item.vCount; })) {
+            throw std::invalid_argument("Mesh index exceeds vertex range");
+        }
         item.totalICount = static_cast<std::uint32_t>(item.uploadIndices.size());
     }
 
@@ -398,11 +411,10 @@ std::vector<MeshHandle> ResourceStore3D::RegisterMeshesWithLods(std::span<const 
         }
 
         const nri::AccessStage vertexBefore = meshBuffersInitialized_
-            ? nri::AccessStage{nri::AccessBits::VERTEX_BUFFER | nri::AccessBits::SHADER_RESOURCE,
-                  nri::StageBits::VERTEX_SHADER | nri::StageBits::COMPUTE_SHADER}
+            ? vertexAccess
             : nri::AccessStage{nri::AccessBits::NONE, nri::StageBits::NONE};
         const nri::AccessStage indexBefore = meshBuffersInitialized_
-            ? nri::AccessStage{nri::AccessBits::INDEX_BUFFER, nri::StageBits::INDEX_INPUT}
+            ? indexAccess
             : nri::AccessStage{nri::AccessBits::NONE, nri::StageBits::NONE};
         const nri::AccessStage skinBefore = skinWeightsInitialized_
             ? nri::AccessStage{nri::AccessBits::SHADER_RESOURCE, nri::StageBits::COMPUTE_SHADER}
@@ -417,8 +429,7 @@ std::vector<MeshHandle> ResourceStore3D::RegisterMeshesWithLods(std::span<const 
                 .data = item.vertices.data(),
                 .size = static_cast<std::uint64_t>(item.vCount) * sizeof(Vertex3D),
                 .before = vertexBefore,
-                .after = {nri::AccessBits::VERTEX_BUFFER | nri::AccessBits::SHADER_RESOURCE,
-                    nri::StageBits::VERTEX_SHADER | nri::StageBits::COMPUTE_SHADER},
+                .after = vertexAccess,
             });
             uploads.push_back({
                 .dst = indexBuffer_.Get(),
@@ -426,7 +437,7 @@ std::vector<MeshHandle> ResourceStore3D::RegisterMeshesWithLods(std::span<const 
                 .data = item.uploadIndices.data(),
                 .size = static_cast<std::uint64_t>(item.totalICount) * sizeof(std::uint32_t),
                 .before = indexBefore,
-                .after = {nri::AccessBits::INDEX_BUFFER, nri::StageBits::INDEX_INPUT},
+                .after = indexAccess,
             });
             if (item.hasSkinning) {
                 uploads.push_back({

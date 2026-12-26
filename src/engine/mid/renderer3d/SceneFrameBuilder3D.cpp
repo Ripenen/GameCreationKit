@@ -16,7 +16,6 @@
 #include <cmath>
 
 namespace gck::detail3d {
-namespace {
 
 GpuObjectData PackObjectData(const ResourceStore3D& resources, const Object3D& obj, const Mat4& world,
     const Mat4& normalMat, const Material* mat, const Shadow* shadow) noexcept {
@@ -79,6 +78,7 @@ GpuObjectData PackObjectData(const ResourceStore3D& resources, const Object3D& o
     };
 }
 
+namespace {
 bool IsTranslucent(const Object3D& obj, const Material* mat) noexcept {
     const Illumination* illum = obj.GetExtension<Illumination>();
     if (!illum && mat) {

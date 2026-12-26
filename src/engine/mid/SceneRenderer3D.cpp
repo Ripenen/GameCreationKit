@@ -9,6 +9,7 @@
 #include "mid/renderer3d/LocalShadowMap3D.hpp"
 #include "mid/renderer3d/ParticleRenderer3D.hpp"
 #include "mid/renderer3d/PostProcess3D.hpp"
+#include "mid/renderer3d/RayTracingPass3D.hpp"
 #include "mid/renderer3d/ResourceStore3D.hpp"
 #include "mid/renderer3d/SceneDebugOverlay3D.hpp"
 #include "mid/renderer3d/SceneFrameBuilder3D.hpp"
@@ -186,6 +187,8 @@ struct SceneRenderer3D::Impl final {
     std::unique_ptr<ParticleRenderer3D> viewmodelParticlePass;
     std::unique_ptr<SkinningPass3D> skinningPass;
     StaticSceneBvh3D staticBvh;
+    RenderMode3D mode = RenderMode3D::Raster;
+    std::unique_ptr<RayTracingPass3D> rays;
 
     std::vector<IHdrRenderPass3D*> customHdrPasses;
     IPresentPass3D* presentPass = nullptr;
@@ -209,6 +212,25 @@ std::unique_ptr<SceneRenderer3D> SceneRenderer3D::Create(GpuContext& gpu, std::u
 
 std::uint32_t SceneRenderer3D::MaterialTextureCapacity() const noexcept {
     return impl_->resources->MaxMaterialTextures();
+}
+
+bool SceneRenderer3D::SupportsRayTracing() const noexcept {
+    const auto& desc = impl_->gpu.Core().GetDeviceDesc(impl_->gpu.Device());
+    return desc.tiers.rayTracing >= 2 && desc.shaderModel >= NriShaderModel(6,5);
+}
+
+RenderMode3D SceneRenderer3D::GetRenderMode() const noexcept { return impl_->mode; }
+
+bool SceneRenderer3D::SetRenderMode(RenderMode3D mode) {
+    if (mode == impl_->mode) return true;
+    if (mode != RenderMode3D::Raster) {
+        if ((mode != RenderMode3D::RayTracing && mode != RenderMode3D::PathTracing) || !SupportsRayTracing())
+            return false;
+        if (!impl_->rays) impl_->rays = std::make_unique<RayTracingPass3D>(impl_->gpu);
+        impl_->rays->ResetHistory();
+    }
+    impl_->mode = mode;
+    return true;
 }
 
 SceneRenderer3D::~SceneRenderer3D() {
@@ -246,11 +268,13 @@ std::vector<MeshHandle> SceneRenderer3D::RegisterMeshesWithLods(std::span<const 
 }
 
 bool SceneRenderer3D::UnregisterMesh(MeshHandle handle) {
-    return impl_->resources->UnregisterMesh(handle);
+    return UnregisterMeshes({&handle, 1}) != 0;
 }
 
 std::uint32_t SceneRenderer3D::UnregisterMeshes(std::span<const MeshHandle> handles) {
-    return impl_->resources->UnregisterMeshes(handles);
+    const auto removed = impl_->resources->UnregisterMeshes(handles);
+    if (removed && impl_->rays) impl_->rays->InvalidateMeshes();
+    return removed;
 }
 
 TextureHandle SceneRenderer3D::LoadTexture(std::string_view assetPath, bool srgb) {
@@ -275,10 +299,11 @@ std::vector<TextureHandle> SceneRenderer3D::CreateTextures(std::span<const Textu
 }
 
 bool SceneRenderer3D::UnloadTexture(TextureHandle handle) {
-    return impl_->resources->UnloadTexture(handle);
+    return UnloadTextures({&handle, 1}) != 0;
 }
 
 std::uint32_t SceneRenderer3D::UnloadTextures(std::span<const TextureHandle> handles) {
+    if (impl_->rays) impl_->rays->ResetHistory();
     return impl_->resources->UnloadTextures(handles);
 }
 
@@ -520,6 +545,37 @@ void SceneRenderer3D::RenderOffscreenPasses(nri::CommandBuffer& commands, const 
     }
 
     impl_->gpu.Core().CmdSetDescriptorPool(commands, *impl_->pipelines.DescriptorPool());
+
+    if (impl_->mode != RenderMode3D::Raster) {
+        if (particles.empty() && viewmodelObjects.empty() &&
+#ifndef NDEBUG
+            DebugView() == DebugViewMode::Final && !DebugWireframe() &&
+#endif
+            viewmodelParticles.empty() && impl_->customHdrPasses.empty()) {
+            const ScopedGpuProfileScope scope(impl_->gpu, commands,
+                impl_->mode == RenderMode3D::PathTracing ? "Path tracing" : "Ray tracing");
+            impl_->EnsureOffscreenTargets(viewport, false);
+            auto& post = *impl_->postProcessPass;
+            if (impl_->rays->Record(commands, impl_->mode, camera, light, localLights, impl_->atmosphere, objects,
+                    impl_->staticBvh.Items(), *impl_->resources, *impl_->pipelines.MaterialTextureSet(),
+                    post, impl_->lastStats)) {
+                impl_->lastView = camera.ViewMatrix();
+                impl_->lastInvView = Mat4Inverse(impl_->lastView);
+                impl_->lastProj = camera.ProjectionMatrix(static_cast<float>(viewport.width)/viewport.height);
+                impl_->lastVmProj = impl_->lastProj;
+                impl_->lastLight = light;
+                post.EnsureDepthInShaderRead(commands);
+                if (impl_->presentPass) {
+                    post.CapturePresentDepth(commands, impl_->preparedFrameSlot, impl_->lastProj, false);
+                }
+                post.ExecuteResolveAndBloom(commands, impl_->preparedFrameSlot, impl_->postProcess,
+                    impl_->presentPass != nullptr);
+                impl_->frameRendered = true;
+                return;
+            }
+        }
+        impl_->rays->ResetHistory();
+    }
 
     if (impl_->iblDirty || !impl_->ibl->IsInitialized()) {
         const ScopedGpuProfileScope gpuScope(impl_->gpu, commands, "IBL Bake");

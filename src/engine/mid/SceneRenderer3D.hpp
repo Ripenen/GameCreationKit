@@ -48,6 +48,8 @@ enum class TextureFilter3D : std::uint8_t {
     Nearest = 1,
 };
 
+enum class RenderMode3D : std::uint8_t { Raster, RayTracing, PathTracing };
+
 struct RenderStats3D {
     std::uint32_t totalObjects = 0;
     std::uint32_t visibleObjects = 0;
@@ -59,6 +61,7 @@ struct RenderStats3D {
     std::uint32_t particleCount = 0;
     std::uint32_t skinnedDispatches = 0;
     std::uint32_t skinnedVertices = 0;
+    std::uint32_t accumulatedSamples = 0; // 0 on raster frames, including fallback
 };
 
 #ifndef NDEBUG
@@ -107,6 +110,9 @@ public:
     GCK_ENGINE_API ~SceneRenderer3D();
 
     GCK_ENGINE_API std::uint32_t MaterialTextureCapacity() const noexcept;
+    GCK_ENGINE_API bool SupportsRayTracing() const noexcept;
+    GCK_ENGINE_API bool SetRenderMode(RenderMode3D mode);
+    GCK_ENGINE_API RenderMode3D GetRenderMode() const noexcept;
 
     SceneRenderer3D(const SceneRenderer3D&) = delete;
     SceneRenderer3D& operator=(const SceneRenderer3D&) = delete;

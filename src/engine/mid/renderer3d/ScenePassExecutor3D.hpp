@@ -26,6 +26,8 @@ class ShadowMap3D;
 class SkinningPass3D;
 class TemporalShadowPass;
 
+void SetFullViewportAndScissor(const nri::CoreInterface&, nri::CommandBuffer&, WindowSize);
+
 struct ScenePassContext {
     GpuContext* gpu = nullptr;
     const ScenePipelines3D* pipelines = nullptr;

@@ -2,6 +2,24 @@
 
 GPU-структуры, кольцевые буферы, хранение мешей/текстур, NRI pipelines/PSO, подготовка кадра, SAH BVH и запись проходов 0–7.
 
+## DXR
+
+## `src/engine/mid/renderer3d/RayTracingPass3D.hpp`
+
+Класс `gck::detail3d::RayTracingPass3D` создаётся при первом выборе DXR через [SceneRenderer3D](../mid/scene_render.md). Конструктор принимает `GpuContext&`. Метод `Record` принимает командный буфер, режим, камеру, глобальный и локальный свет, атмосферу, динамические и статические объекты, хранилище мешей, набор текстур, постобработку и статистику. Возвращает `true`, если записан HDR-кадр с глубиной. `ResetHistory()` обнуляет счётчик PT. `InvalidateMeshes()` планирует проверку удалённых мешей при следующей записи.
+
+## `src/engine/mid/renderer3d/RayTracingPass3D.cpp`
+
+- `Create`, `EnsureScratch`, `GetBlas` и `BuildScene` управляют структурами ускорения NRI. BLAS строится для LOD0 и переиспользуется по индексу и поколению меша. TLAS охватывает все экземпляры, включая объекты за камерой. Перестройка нужна при изменении состава или трансформаций. Ресурсы, занятые предыдущим кадром, освобождаются при возврате к его слоту.
+- `EnsureOutput` создаёт графический конвейер с текущим MSAA и буфер истории. `RayTracing.hlsl` выполняет inline-запросы из полноэкранного пиксельного шейдера, пишет HDR и глубину. Диапазон `MaterialTextureRange` из `SceneGpuTypes.hpp` общий с растеризацией. `ResourceStore3D` проверяет границы индексов при регистрации и предоставляет `IndexBufferSrv()`.
+- RT вычисляет прямой свет, видимость и один зеркальный отскок. PT рассчитывает до пяти сегментов пути, использует выборку GGX и косинусную выборку для диффузной составляющей. Каждый вызов добавляет одну выборку на пиксель. Изменения камеры, разрешения, света, материала, экземпляров и режима сбрасывают накопление. История не переносится между ракурсами.
+- Поддерживаются непрозрачные меши без скиннинга, базовый цвет, карты albedo, normal, ORM, эмиссия, градиент неба, солнце, точечные и прожекторные источники. Текстуры читаются с уровня 0. Смешивание слоёв по уклону, облака, туман, SSAO и шумоподавление в DXR не реализованы.
+- Пустые сцены, невалидные меши, скиннинг, полупрозрачность, частицы, viewmodel, пользовательские HDR-проходы, отладочные режимы или более 256 локальных источников переключают весь кадр на растеризацию. Для собственного `IPresentPass3D` формируются цвет и линейная глубина.
+
+### Проверка
+
+Соберите цель `RayTracingTest` отдельно от основной сборки. Запуск без окна проверяет изображение и накопление, код 77 означает отсутствие поддержки DXR 1.1. С аргументом `--save` тест записывает в рабочий каталог файлы `raster.rgba`, `rt.rgba`, `textured.rgba`, `first.rgba`, `pt.rgba`, `pt256.rgba` в формате RGBA8 размером 640 × 360.
+
 *Назад: [Оглавление Renderer3D](../renderer3d.md) · [Справочник Engine](../README.md)*
 
 ---
@@ -44,7 +62,7 @@ GPU-структуры, кольцевые буферы, хранение меш
 - `TextureHandle CreateTexture(std::uint16_t width, std::uint16_t height, std::span<const std::uint8_t> rgba, bool srgb = true)` / `std::vector<TextureHandle> CreateTextures(std::span<const TextureCreateRequest> requests)` — создание одноуровневых процедурных/резервных RGBA8-текстур из CPU-памяти.
 - `bool UnloadTexture(TextureHandle handle)` / `std::uint32_t UnloadTextures(std::span<const TextureHandle> handles)` — уменьшают `refCount` и при достижении нуля сбрасывают дескриптор в `materialTextureSet_` на заглушку и откладывают уничтожение NRI-ресурса + освобождение слота.
 - `std::uint32_t ResolveTextureSlot(TextureHandle handle, std::uint32_t fallbackSlot) const noexcept` — O(1) резолв валидного `TextureHandle` в индекс дескриптора шейдера.
-- `nri::Buffer* VertexBuffer() const noexcept`, `IndexBuffer()`, `VertexBufferSrv()`, `SkinWeightBufferSrv()`, `BufferRevision()`, `DefaultWhiteLinearSrv()` — доступ к общим GPU-буферам и ревизии переаллокаций (для `SkinningPass3D`).
+- `nri::Buffer* VertexBuffer() const noexcept`, `IndexBuffer()`, `IndexBufferSrv()`, `VertexBufferSrv()`, `SkinWeightBufferSrv()`, `BufferRevision()`, `DefaultWhiteLinearSrv()` — доступ к общим GPU-буферам и ревизии переаллокаций (для `SkinningPass3D`).
 
 ---
 
@@ -95,6 +113,8 @@ GPU-структуры, кольцевые буферы, хранение меш
 
 ## `src/engine/mid/renderer3d/SceneFrameBuilder3D.hpp`
 
+`GpuObjectData PackObjectData(const ResourceStore3D&, const Object3D&, const Mat4&, const Mat4&, const Material*, const Shadow*) noexcept` подготавливает общие параметры материалов для растеризации и DXR.
+
 **Назначение:** Вся CPU-подготовка 3D-кадра (без записи GPU-команд): приоритизация и отсечение до 256 локальных огней с выделением до 24 shadow slices по визуальной важности (`priority`, охват, яркость, дистанция), иерархическое отсечение статической геометрии через `StaticSceneBvh3D`, отсечение динамических объектов/CSM/локальных теней/viewmodel, выбор LOD, постановка в `SkinningPass3D`, упаковка `GpuObjectData`, сортировка/батчинг инстансов, запись `GpuSceneConstants` (включая параметры тайловой сетки Forward+) и расчёт `RenderStats3D`.  
 **Пространство имён:** `gck::detail3d`  
 **Ключевые типы / макросы:** `InstanceBatch`, `SceneFrameBuildInput` (с `const StaticSceneBvh3D* staticBvh`), `PreparedSceneFrame` (с `tileCountX`/`tileCountY`), `SceneFrameBuilder3D`.
@@ -109,12 +129,14 @@ GPU-структуры, кольцевые буферы, хранение меш
 
 ## `src/engine/mid/renderer3d/SceneFrameBuilder3D.cpp`
 
-**Назначение:** Реализация `SceneFrameBuilder3D`: `(anon) PackObjectData` (включая `opacity` в `materialExtra.w`), `IsTranslucent`, `ClearFrameScratch`, `CullAndUploadLocalLights` (скоринг и сортировка по важности при превышении лимита источников или слоёв теней), `BuildBatchGroup`, `BuildTranslucentBatches` (back-to-front сортировка полупрозрачных объектов), `BuildWorldSceneConstants` и `BuildFrame` (иерархические запросы к `StaticSceneBvh3D` с дедупликацией по кадровому штампу, общий хелпер эмиссии объектов и MCP-переопределения `McpSceneInspector::Find`).  
+**Назначение:** Реализация `SceneFrameBuilder3D`: `PackObjectData` (включая `opacity` в `materialExtra.w`), `IsTranslucent`, `ClearFrameScratch`, `CullAndUploadLocalLights` (скоринг и сортировка по важности при превышении лимита источников или слоёв теней), `BuildBatchGroup`, `BuildTranslucentBatches` (back-to-front сортировка полупрозрачных объектов), `BuildWorldSceneConstants` и `BuildFrame` (иерархические запросы к `StaticSceneBvh3D` с дедупликацией по кадровому штампу, общий хелпер эмиссии объектов и MCP-переопределения `McpSceneInspector::Find`).
 **Пространство имён:** `gck::detail3d`
 
 ---
 
 ## `src/engine/mid/renderer3d/ScenePassExecutor3D.hpp`
+
+`void SetFullViewportAndScissor(const nri::CoreInterface&, nri::CommandBuffer&, WindowSize)` задаёт область вывода в обоих конвейерах.
 
 **Назначение:** Исполнитель записи NRI-команд для всех offscreen-проходов 3D-рендера (Pass 0..7) по готовому `PreparedSceneFrame` и `ScenePipelines3D`.  
 **Пространство имён:** `gck::detail3d`  
