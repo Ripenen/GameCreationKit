@@ -8,7 +8,7 @@ Result QueueWGPU::Create(QueueType queueType, uint32_t queueIndex) {
 }
 
 void QueueWGPU::BeginAnnotation(const char* name, uint32_t bgra) {
-    // TODO: WGPU exposes queue labels, but no queue debug groups/markers.
+    // WebGPU can label queues but cannot annotate queue work
     MaybeUnused(name, bgra);
 }
 
@@ -16,18 +16,18 @@ void QueueWGPU::EndAnnotation() {
 }
 
 void QueueWGPU::Annotation(const char* name, uint32_t bgra) {
-    // TODO: WGPU exposes queue labels, but no queue debug groups/markers.
+    // WebGPU can label queues but cannot annotate queue work
     MaybeUnused(name, bgra);
 }
 
 void QueueWGPU::GetCalibratedTimestamps(uint64_t& timestampGPU, uint64_t& timestampCPU) {
-    // TODO: No calibrated CPU/GPU timestamp mapping is exposed through WGPU.
+    // WebGPU exposes no calibrated CPU/GPU timestamp pairs
     timestampGPU = 0;
     timestampCPU = 0;
 }
 
 Result QueueWGPU::Submit(const QueueSubmitDesc& queueSubmitDesc) {
-    // TODO: Wait fences are CPU waits because WebGPU exposes a single queue without native inter-queue semaphore waits.
+    // WebGPU's single queue has no native semaphore waits
     for (uint32_t i = 0; i < queueSubmitDesc.waitFenceNum; i++)
         ((FenceWGPU*)queueSubmitDesc.waitFences[i].fence)->Wait(queueSubmitDesc.waitFences[i].value);
 
@@ -39,7 +39,6 @@ Result QueueWGPU::Submit(const QueueSubmitDesc& queueSubmitDesc) {
     ExclusiveScope lock(m_Device.m_QueueLock);
 
     WGPUSubmissionIndex submissionIndex = wgpuQueueSubmitForIndex(m_Device.GetQueue(), queueSubmitDesc.commandBufferNum, commandBuffers);
-
     for (uint32_t i = 0; i < queueSubmitDesc.signalFenceNum; i++)
         ((FenceWGPU*)queueSubmitDesc.signalFences[i].fence)->Signal(queueSubmitDesc.signalFences[i].value, submissionIndex);
 

@@ -8,9 +8,8 @@
 
 /*
 Single-threaded usage:
-- stream constants, host data or dynamic-buffer data as needed
-- for destination copies, begin a batch, set it in each "StreamBufferDataDesc" or "StreamTextureDataDesc" and record "CmdCopyStreamedData" once
-- call "EndStreamerFrame" after all command recording that uses streamed data is complete
+- For destination copies, start a batch and pass it to each "StreamBufferDataDesc" or "StreamTextureDataDesc". Record "CmdCopyStreamedData" once per batch
+- Call "EndStreamerFrame" after recording all commands that use the streamed data
 
 Multi-threaded usage:
 - one "Streamer" can serve multiple threads if "NRI_STREAMER_THREAD_SAFE" is enabled; otherwise synchronize all access externally
@@ -51,6 +50,9 @@ NriStruct(StreamBufferDataDesc) {
     NriOptional uint64_t dstOffset;
 };
 
+// Multi-planar and combined depth/stencil formats require a single plane in "dstRegion.planes".
+// D3D11: multi-planar formats and depth-stencil attachments are unsupported; combined depth/stencil aspects cannot be uploaded individually.
+// WGPU: depth uploads require "D16_UNORM"
 NriStruct(StreamTextureDataDesc) {
     // Data to upload
     const void* data;
@@ -63,7 +65,7 @@ NriStruct(StreamTextureDataDesc) {
     NriOptional Nri(TextureRegionDesc) dstRegion;
 };
 
-// Threadsafe: yes by default (see NRI_STREAMER_THREAD_SAFE CMake option)
+// Threadsafe: yes by default (see "NRI_STREAMER_THREAD_SAFE" CMake option)
 // Different batches can be populated concurrently; using the same batch concurrently requires external synchronization
 NriStruct(StreamerInterface) {
     Nri(Result)             (NRI_CALL *CreateStreamer)              (NriRef(Device) device, const NriRef(StreamerDesc) streamerDesc, NriOut NriRef(Streamer*) streamer);
@@ -73,25 +75,25 @@ NriStruct(StreamerInterface) {
     NriPtr(Buffer)          (NRI_CALL *GetStreamerConstantBuffer)   (NriRef(Streamer) streamer);
 
     // (HOST) Streams data to a constant buffer. Returns "offset" in "GetStreamerConstantBuffer" for direct usage in the current frame
-    uint32_t                (NRI_CALL *StreamConstantData)          (NriRef(Streamer) streamer, const void* data, uint32_t dataSize);
+    uint64_t                (NRI_CALL *StreamConstantData)          (NriRef(Streamer) streamer, const void* data, uint32_t dataSize);
 
-    // (HOST) Streams generic CPU data. Returns a read/write pointer that remains valid until the ring buffer wraps. "placementAlignment" must be a power of 2 (0 is treated as 1)
+    // (HOST) The returned pointer stays valid until the ring wraps. "placementAlignment" must be a power of two, with 0 treated as 1
     void*                   (NRI_CALL *StreamHostData)              (NriRef(Streamer) streamer, const void* data, uint64_t dataSize, uint32_t placementAlignment);
 
     // Copy batch identifier (unconsumed batches are discarded by "EndStreamerFrame")
     Nri(StreamerCopyBatch)  (NRI_CALL *BeginStreamerCopyBatch)      (NriRef(Streamer) streamer);
 
-    // (HOST) Stream data to a dynamic buffer. Return "buffer & offset" for direct usage in the current frame
+    // (HOST) Stream data to a dynamic buffer. Return "buffer & offset" for direct usage in the current frame, or a "NULL" buffer on failure
     Nri(BufferOffset)       (NRI_CALL *StreamBufferData)            (NriRef(Streamer) streamer, const NriRef(StreamBufferDataDesc) streamBufferDataDesc);
     Nri(BufferOffset)       (NRI_CALL *StreamTextureData)           (NriRef(Streamer) streamer, const NriRef(StreamTextureDataDesc) streamTextureDataDesc);
 
     // Command buffer
     // {
-        // (DEVICE) Copies batched data to destinations, which must be in "COPY_DESTINATION" state. Consumes "copyBatch", making it invalid
+        // (DEVICE) Destinations must be in "COPY_DESTINATION" state. The call consumes "copyBatch"
         void                (NRI_CALL *CmdCopyStreamedData)         (NriRef(CommandBuffer) commandBuffer, NriRef(Streamer) streamer, Nri(StreamerCopyBatch) copyBatch);
     // }
 
-    // (HOST) Must be called once at the very end of the frame (also discards unconsumed copy batches)
+    // (HOST) Call once at the end of the frame. Unconsumed copy batches are discarded
     void                    (NRI_CALL *EndStreamerFrame)            (NriRef(Streamer) streamer);
 };
 

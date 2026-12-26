@@ -14,13 +14,14 @@ struct HelperDataUpload {
     Result UploadData(const TextureUploadDesc* textureDataDescs, uint32_t textureDataDescNum, const BufferUploadDesc* bufferDataDescs, uint32_t bufferDataDescNum);
 
 private:
+    bool CopyBufferContent(const BufferUploadDesc& bufferDataDesc, uint64_t& bufferContentOffset);
     Result Create(const TextureUploadDesc* textureUploadDescs, uint32_t textureUploadDescNum, const BufferUploadDesc* bufferUploadDescs, uint32_t bufferUploadDescNum);
     Result UploadTextures(const TextureUploadDesc* textureDataDescs, uint32_t textureDataDescNum);
     Result UploadBuffers(const BufferUploadDesc* bufferDataDescs, uint32_t bufferDataDescNum);
     Result EndCommandBuffersAndSubmit();
-    bool CopyTextureContent(const TextureUploadDesc& textureDataDesc, Dim_t& layerOffset, Dim_t& mipOffset);
-    bool CopyBufferContent(const BufferUploadDesc& bufferDataDesc, uint64_t& bufferContentOffset);
+    Result CopyTextureContent(const TextureUploadDesc& textureDataDesc, Dim_t& layerOffset, Dim_t& mipOffset, bool& isComplete);
 
+private:
     const CoreInterface& m_iCore;
     Device& m_Device;
     Queue& m_Queue;
@@ -36,9 +37,8 @@ private:
 
 struct HelperDeviceMemoryAllocator {
     HelperDeviceMemoryAllocator(const CoreInterface& NRI, Device& device);
-
-    uint32_t CalculateAllocationNumber(const ResourceGroupDesc& resourceGroupDesc);
     Result AllocateAndBindMemory(const ResourceGroupDesc& resourceGroupDesc, Memory** allocations);
+    uint32_t CalculateAllocationNumber(const ResourceGroupDesc& resourceGroupDesc);
 
 private:
     struct MemoryHeap {
@@ -46,6 +46,10 @@ private:
 
         Vector<Buffer*> buffers;
         Vector<uint64_t> bufferOffsets;
+        Vector<AccelerationStructure*> accelerationStructures;
+        Vector<uint64_t> accelerationStructureOffsets;
+        Vector<Micromap*> micromaps;
+        Vector<uint64_t> micromapOffsets;
         Vector<Texture*> textures;
         Vector<uint64_t> textureOffsets;
         uint64_t size = 0;
@@ -53,21 +57,28 @@ private:
         MemoryType type = 0;
     };
 
-    Result TryToAllocateAndBindMemory(const ResourceGroupDesc& resourceGroupDesc, Memory** allocations, size_t& allocationNum);
-    Result ProcessDedicatedResources(const ResourceGroupDesc& resourceGroupDesc, Memory** allocations, size_t& allocationNum);
-    MemoryHeap& FindOrCreateHeap(const MemoryDesc& memoryDesc, uint64_t preferredMemorySize);
     void GroupByMemoryType(MemoryLocation memoryLocation, const ResourceGroupDesc& resourceGroupDesc);
     void FillMemoryBindingDescs(Buffer* const* buffers, const uint64_t* bufferOffsets, uint32_t bufferNum, Memory& memory);
+    void FillMemoryBindingDescs(AccelerationStructure* const* accelerationStructures, const uint64_t* accelerationStructureOffsets, uint32_t accelerationStructureNum, Memory& memory);
+    void FillMemoryBindingDescs(Micromap* const* micromaps, const uint64_t* micromapOffsets, uint32_t micromapNum, Memory& memory);
     void FillMemoryBindingDescs(Texture* const* texture, const uint64_t* textureOffsets, uint32_t textureNum, Memory& memory);
+    Result AllocateMemory(const ResourceGroupDesc& resourceGroupDesc, Memory** allocations, size_t& allocationNum);
+    Result ProcessDedicatedResources(const ResourceGroupDesc& resourceGroupDesc, Memory** allocations, size_t& allocationNum);
+    MemoryHeap& FindOrCreateHeap(const MemoryDesc& memoryDesc, uint64_t preferredMemorySize);
 
-    const CoreInterface& m_iCore;
-    Device& m_Device;
-
+private:
+    LegacyInterface m_iLegacy = {};
     Vector<MemoryHeap> m_Heaps;
     Vector<Buffer*> m_DedicatedBuffers;
+    Vector<AccelerationStructure*> m_DedicatedAccelerationStructures;
+    Vector<Micromap*> m_DedicatedMicromaps;
     Vector<Texture*> m_DedicatedTextures;
     Vector<BindBufferMemoryDesc> m_BufferBindingDescs;
+    Vector<BindAccelerationStructureMemoryDesc> m_AccelerationStructureBindingDescs;
+    Vector<BindMicromapMemoryDesc> m_MicromapBindingDescs;
     Vector<BindTextureMemoryDesc> m_TextureBindingDescs;
+    const CoreInterface& m_iCore;
+    Device& m_Device;
 };
 
 } // namespace nri

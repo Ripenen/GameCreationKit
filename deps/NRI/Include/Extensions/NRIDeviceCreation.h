@@ -62,42 +62,47 @@ NriStruct(QueueFamilyDesc) {
     Nri(QueueType) queueType;
 };
 
-// D3D12: process-global settings affect all subsequently created D3D12 devices; later NRI device creation does not disable them
+// For a nonzero count, "configurationData" and "configurationSizes" must either both be NULL or both be provided
+NriStruct(D3D12ExperimentalFeaturesDesc) {
+    const void* features;                               // experimental feature native GUIDs
+    uint32_t featureNum;
+    NriOptional const void* configurationData;          // native configuration data passed unchanged, not an array of pointers
+    NriOptional const uint32_t* configurationSizes;     // "featureNum" native configuration sizes in bytes
+};
+
+// D3D12: with AgilitySDK support, creation prefers "independent devices", which affects validation, GBV, DRED, experimental features and AgilitySDK selection.
+// On failure, NRI allows singleton reuse, then falls back to global configuration; requested settings may not be honored
 NriStruct(DeviceCreationDesc) {
     Nri(GraphicsAPI) graphicsAPI;
     NriOptional Nri(Robustness) robustness;
-    NriOptional Nri(DeviceLostInfoLevel) deviceLostInfoLevel; // D3D12: process-global
+    NriOptional Nri(DeviceLostInfoLevel) deviceLostInfoLevel;
     NriOptional const NriPtr(AdapterDesc) adapterDesc;
     NriOptional Nri(CallbackInterface) callbackInterface;
     NriOptional Nri(AllocationCallbacks) allocationCallbacks;
 
     // One "GRAPHICS" queue is created by default
     NriOptional const NriPtr(QueueFamilyDesc) queueFamilies;
-    NriOptional uint32_t queueFamilyNum;        // put "GRAPHICS" queue at the beginning of the list
+    NriOptional uint32_t queueFamilyNum;                // put "GRAPHICS" queue at the beginning of the list
 
-    // D3D specific
-    NriOptional uint32_t d3dShaderExtRegister;  // vendor specific shader extensions (default is "NRI_SHADER_EXT_REGISTER", space is always "0")
-    NriOptional uint32_t d3dZeroBufferSize;     // no "memset" functionality in D3D, "CmdZeroBuffer" implemented via a bunch of copies (4 Mb by default)
-
-    // Directory holding "D3D12Core.dll" of the Agility SDK NRI was built against:
-    // - useful for hosts that cannot export "D3D12SDKVersion" / "D3D12SDKPath" (managed runtimes, plugins)
-    // - process-global: NULL keeps the current SDK selection, including a previously supplied custom path
-    // - existing global configuration is preserved; switching to a different runtime fails while incompatible devices remain alive
-    // - ignored on failure (with a warning) or if Agility support is disabled
-    NriOptional const char* d3d12AgilitySdkPath;
+    // D3D specific (independent D3D12 devices do not enable AMD shader extensions)
+    NriOptional Nri(D3D12ExperimentalFeaturesDesc) d3d12ExperimentalFeatures; // AgilitySDK only; requests cannot be silently dropped
+    NriOptional uint32_t d3dShaderExtRegister;          // vendor specific shader extensions (default is "NRI_SHADER_EXT_REGISTER", space is always "0")
+    NriOptional uint32_t d3dZeroBufferSize;             // no "memset" functionality in D3D, "CmdZeroBuffer" implemented via a bunch of copies (4 Mb by default)
+    NriOptional const char* d3d12AgilitySdkPath;        // AgilitySDK directory override; "NULL" keeps the current runtime selection
 
     // Vulkan specific
     Nri(VKBindingOffsets) vkBindingOffsets;
-    NriOptional Nri(VKExtensions) vkExtensions; // to enable
-    NriOptional const void* vkInstanceCreateInfoNext; // appended to "VkInstanceCreateInfo::pNext" after NRI's "VkDebugUtilsMessengerCreateInfoEXT" and "VkValidationFeaturesEXT" (i.e. "VkLayerSettingsCreateInfoEXT")
+    NriOptional Nri(VKExtensions) vkExtensions;         // to enable
+    NriOptional const void* vkInstanceCreateInfoNext;   // appended to "VkInstanceCreateInfo::pNext"
 
     // Switches (disabled by default)
     bool enableNRIValidation;                   // embedded validation layer, checks for NRI specifics
-    bool enableGraphicsAPIValidation;           // GAPI-provided validation layer (D3D12: process-global; METAL: ignored, set "MTL_DEBUG_LAYER=1" instead)
+    bool enableGraphicsAPIValidation;           // GAPI-provided validation layer (METAL: ignored, set "MTL_DEBUG_LAYER=1" instead)
     bool enableD3D11CommandBufferEmulation;     // enable? but why? (auto-enabled if deferred contexts are not supported)
     bool enableD3D12RayTracingValidation;       // slow but useful, can only be enabled if envvar "NV_ALLOW_RAYTRACING_VALIDATION" is set to "1"
-    bool enableD3D12GpuBasedValidation;         // D3D12: "ID3D12Debug1::SetEnableGPUBasedValidation" (slow, process-global, requires "enableGraphicsAPIValidation")
-    bool enableMemoryZeroInitialization;        // page-clears are fast, but memory is not cleared by default in VK
+    bool enableD3D12GpuBasedValidation;         // D3D12: very slow GPU-based validation (expects "enableGraphicsAPIValidation")
+    bool enableVKSynchronizationValidation;     // VK: check GPU synchronization hazards (expects "enableGraphicsAPIValidation")
+    bool enableMemoryZeroInitialization;        // VK: memory is not cleared by default; page clears are fast
 
     // Switches (enabled by default)
     bool disableVKRayTracing;                   // to save CPU memory in some implementations
@@ -105,10 +110,8 @@ NriStruct(DeviceCreationDesc) {
     bool disableD3D12BreakOnError;              // D3D12: don't "SetBreakOnSeverity" for "ERROR" and "CORRUPTION" (messages still go through "CallbackInterface", if supported)
 };
 
-// if "adapterDescs == NULL", then "adapterDescNum" is set to the number of adapters
-// else "adapterDescNum" must be set to number of elements in "adapterDescs"
-// "desiredGraphicsAPIs" selects backends to probe, not adapters to return; "ALL" probes every enabled backend
-// Adapter properties can differ depending on the probed backends
+// Pass "adapterDescs = NULL" to query the adapter count. With an array, set "adapterDescNum" to its capacity.
+// "desiredGraphicsAPIs" controls which backends contribute adapter properties. "ALL" probes every enabled backend
 NRI_API Nri(Result) NRI_CALL nriEnumerateAdapters(NriPtr(AdapterDesc) adapterDescs, NonNriRef(uint32_t) adapterDescNum, Nri(GraphicsAPI) desiredGraphicsAPIs NriDefault(GraphicsAPI::ALL));
 
 // Sets Agility process-wide before D3D12 use (including adapter enumeration) and returns setup errors. NULL keeps the current selection
@@ -117,10 +120,10 @@ NRI_API Nri(Result) NRI_CALL nriSetD3D12AgilitySdkPath(const char* d3d12AgilityS
 NRI_API Nri(Result) NRI_CALL nriCreateDevice(const NriRef(DeviceCreationDesc) deviceCreationDesc, NriOut NriRef(Device*) device);
 NRI_API void NRI_CALL nriDestroyDevice(NriPtr(Device) device);
 
-// It's global state for D3D, not needed for VK because validation is tied to the logical device
+// D3D12/D3D11: reports live DXGI objects when the debug interface is available
 NRI_API void NRI_CALL nriReportLiveObjects();
 
-// Reports backend-specific device lost diagnostics and returns a binary dump (if available), "device" must be in a lost state (see "DEVICE_LOST")
+// Call after "DEVICE_LOST" to report backend diagnostics and retrieve a binary dump, if available
 NRI_API Nri(Result) NRI_CALL nriReportDeviceLostInfo(NriRef(Device) device, NriOut NriRef(DeviceLostDump) deviceLostDump);
 
 NriNamespaceEnd

@@ -52,7 +52,7 @@ struct DeviceNONE final : public DeviceBase {
         m_Desc.memoryAlignment.bufferShaderResourceOffset = 1;
         m_Desc.memoryAlignment.constantBufferOffset = 1;
         m_Desc.memoryAlignment.scratchBufferOffset = 1;
-        m_Desc.memoryAlignment.shaderBindingTable = 1;
+        m_Desc.memoryAlignment.shaderBindingTableOffset = 1;
         m_Desc.memoryAlignment.accelerationStructureOffset = 1;
         m_Desc.memoryAlignment.micromapOffset = 1;
 
@@ -152,6 +152,8 @@ struct DeviceNONE final : public DeviceBase {
         m_Desc.shaderStage.mesh.outputComponentMaxNum = (uint32_t)(-1);
 
         m_Desc.shaderStage.rayTracing.shaderGroupIdentifierSize = 32;
+        m_Desc.memoryAlignment.shaderRecord = 32;
+        m_Desc.shaderStage.rayTracing.shaderRecordMaxSize = 4096 - 32;
         m_Desc.shaderStage.rayTracing.shaderBindingTableMaxStride = (uint32_t)(-1);
         m_Desc.shaderStage.rayTracing.shaderBindingTableMaxHitGroupRecordIndex = (uint32_t)(-1);
         m_Desc.shaderStage.rayTracing.shaderBindingTableMaxMissRecordIndex = (uint32_t)(-1);
@@ -194,12 +196,7 @@ struct DeviceNONE final : public DeviceBase {
         m_Desc.resolve.independentDepthStencilNone = true;
     }
 
-    inline ~DeviceNONE() {
-    }
-
-    //================================================================================================================
     // DeviceBase
-    //================================================================================================================
 
     inline const DeviceDesc& GetDesc() const override {
         return m_Desc;
@@ -210,10 +207,12 @@ struct DeviceNONE final : public DeviceBase {
     }
 
     Result FillFunctionTable(CoreInterface& table) const override;
+    Result FillFunctionTable(LegacyInterface& table) const override;
     Result FillFunctionTable(DescriptorHeapInterface& table) const override;
     Result FillFunctionTable(HelperInterface& table) const override;
     Result FillFunctionTable(LowLatencyInterface& table) const override;
     Result FillFunctionTable(MeshShaderInterface& table) const override;
+    Result FillFunctionTable(SparseInterface& table) const override;
     Result FillFunctionTable(RayTracingInterface& table) const override;
     Result FillFunctionTable(VideoInterface& table) const override;
     Result FillFunctionTable(StreamerInterface& table) const override;
@@ -382,34 +381,6 @@ static Result NRI_CALL AllocateMemory(Device&, const AllocateMemoryDesc&, Memory
 }
 
 static void NRI_CALL FreeMemory(Memory*) {
-}
-
-static Result NRI_CALL CreateBuffer(Device&, const BufferDesc&, Buffer*& buffer) {
-    buffer = DummyObject<Buffer>();
-
-    return Result::SUCCESS;
-}
-
-static Result NRI_CALL CreateTexture(Device&, const TextureDesc&, Texture*& texture) {
-    texture = DummyObject<Texture>();
-
-    return Result::SUCCESS;
-}
-
-static void NRI_CALL GetBufferMemoryDesc(const Buffer&, MemoryLocation, MemoryDesc& memoryDesc) {
-    memoryDesc = {1};
-}
-
-static void NRI_CALL GetTextureMemoryDesc(const Texture&, MemoryLocation, MemoryDesc& memoryDesc) {
-    memoryDesc = {1};
-}
-
-static Result NRI_CALL BindBufferMemory(const BindBufferMemoryDesc*, uint32_t) {
-    return Result::SUCCESS;
-}
-
-static Result NRI_CALL BindTextureMemory(const BindTextureMemoryDesc*, uint32_t) {
-    return Result::SUCCESS;
 }
 
 static void NRI_CALL GetBufferMemoryDesc2(const Device&, const BufferDesc&, MemoryLocation, MemoryDesc& memoryDesc) {
@@ -735,12 +706,6 @@ Result DeviceNONE::FillFunctionTable(CoreInterface& table) const {
     table.DestroyFence = ::DestroyFence;
     table.AllocateMemory = ::AllocateMemory;
     table.FreeMemory = ::FreeMemory;
-    table.CreateBuffer = ::CreateBuffer;
-    table.CreateTexture = ::CreateTexture;
-    table.GetBufferMemoryDesc = ::GetBufferMemoryDesc;
-    table.GetTextureMemoryDesc = ::GetTextureMemoryDesc;
-    table.BindBufferMemory = ::BindBufferMemory;
-    table.BindTextureMemory = ::BindTextureMemory;
     table.GetBufferMemoryDesc2 = ::GetBufferMemoryDesc2;
     table.GetTextureMemoryDesc2 = ::GetTextureMemoryDesc2;
     table.CreateCommittedBuffer = ::CreateCommittedBuffer;
@@ -861,7 +826,63 @@ Result DeviceNONE::FillFunctionTable(DescriptorHeapInterface& table) const {
 #pragma endregion
 
 //============================================================================================================================================================================================
-#pragma region[  Helper  ]
+#pragma region[  Legacy  ]
+
+static Result NRI_CALL CreateBuffer(Device&, const BufferDesc&, Buffer*& buffer) {
+    buffer = DummyObject<Buffer>();
+
+    return Result::SUCCESS;
+}
+
+static Result NRI_CALL CreateTexture(Device&, const TextureDesc&, Texture*& texture) {
+    texture = DummyObject<Texture>();
+
+    return Result::SUCCESS;
+}
+
+static Result NRI_CALL CreateAccelerationStructure(Device&, const AccelerationStructureDesc&, AccelerationStructure*& accelerationStructure) {
+    accelerationStructure = DummyObject<AccelerationStructure>();
+
+    return Result::SUCCESS;
+}
+
+static Result NRI_CALL CreateMicromap(Device&, const MicromapDesc&, Micromap*& micromap) {
+    micromap = DummyObject<Micromap>();
+
+    return Result::SUCCESS;
+}
+
+static void NRI_CALL GetBufferMemoryDesc(const Buffer&, MemoryLocation, MemoryDesc& memoryDesc) {
+    memoryDesc = {1};
+}
+
+static void NRI_CALL GetTextureMemoryDesc(const Texture&, MemoryLocation, MemoryDesc& memoryDesc) {
+    memoryDesc = {1};
+}
+
+static void NRI_CALL GetAccelerationStructureMemoryDesc(const AccelerationStructure&, MemoryLocation, MemoryDesc& memoryDesc) {
+    memoryDesc = {1};
+}
+
+static void NRI_CALL GetMicromapMemoryDesc(const Micromap&, MemoryLocation, MemoryDesc& memoryDesc) {
+    memoryDesc = {1};
+}
+
+static Result NRI_CALL BindBufferMemory(const BindBufferMemoryDesc*, uint32_t) {
+    return Result::SUCCESS;
+}
+
+static Result NRI_CALL BindTextureMemory(const BindTextureMemoryDesc*, uint32_t) {
+    return Result::SUCCESS;
+}
+
+static Result NRI_CALL BindAccelerationStructureMemory(const BindAccelerationStructureMemoryDesc*, uint32_t) {
+    return Result::SUCCESS;
+}
+
+static Result NRI_CALL BindMicromapMemory(const BindMicromapMemoryDesc*, uint32_t) {
+    return Result::SUCCESS;
+}
 
 static uint32_t NRI_CALL CalculateAllocationNumber(const Device&, const ResourceGroupDesc&) {
     return 0;
@@ -870,6 +891,30 @@ static uint32_t NRI_CALL CalculateAllocationNumber(const Device&, const Resource
 static Result NRI_CALL AllocateAndBindMemory(Device&, const ResourceGroupDesc&, Memory**) {
     return Result::SUCCESS;
 }
+
+Result DeviceNONE::FillFunctionTable(LegacyInterface& table) const {
+    table.CreateBuffer = ::CreateBuffer;
+    table.CreateTexture = ::CreateTexture;
+    table.CreateAccelerationStructure = ::CreateAccelerationStructure;
+    table.CreateMicromap = ::CreateMicromap;
+    table.GetBufferMemoryDesc = ::GetBufferMemoryDesc;
+    table.GetTextureMemoryDesc = ::GetTextureMemoryDesc;
+    table.GetAccelerationStructureMemoryDesc = ::GetAccelerationStructureMemoryDesc;
+    table.GetMicromapMemoryDesc = ::GetMicromapMemoryDesc;
+    table.BindBufferMemory = ::BindBufferMemory;
+    table.BindTextureMemory = ::BindTextureMemory;
+    table.BindAccelerationStructureMemory = ::BindAccelerationStructureMemory;
+    table.BindMicromapMemory = ::BindMicromapMemory;
+    table.CalculateAllocationNumber = ::CalculateAllocationNumber;
+    table.AllocateAndBindMemory = ::AllocateAndBindMemory;
+
+    return Result::SUCCESS;
+}
+
+#pragma endregion
+
+//============================================================================================================================================================================================
+#pragma region[  Helper  ]
 
 static Result NRI_CALL UploadData(Queue&, const TextureUploadDesc*, uint32_t, const BufferUploadDesc*, uint32_t) {
     return Result::SUCCESS;
@@ -882,8 +927,6 @@ static Result NRI_CALL QueryVideoMemoryInfo(const Device&, MemoryLocation, Video
 }
 
 Result DeviceNONE::FillFunctionTable(HelperInterface& table) const {
-    table.CalculateAllocationNumber = ::CalculateAllocationNumber;
-    table.AllocateAndBindMemory = ::AllocateAndBindMemory;
     table.UploadData = ::UploadData;
     table.QueryVideoMemoryInfo = ::QueryVideoMemoryInfo;
 
@@ -977,6 +1020,55 @@ Result DeviceNONE::FillFunctionTable(MeshShaderInterface& table) const {
 #pragma endregion
 
 //============================================================================================================================================================================================
+#pragma region[  Sparse  ]
+
+static Result NRI_CALL CreateSparseBuffer(Device& device, const BufferDesc& bufferDesc, Buffer*& buffer) {
+    BufferDesc desc = bufferDesc;
+    desc.usage |= BufferUsageBits::SPARSE;
+
+    return CreateBuffer(device, desc, buffer);
+}
+
+static Result NRI_CALL CreateSparseTexture(Device& device, const TextureDesc& textureDesc, Texture*& texture) {
+    TextureDesc desc = textureDesc;
+    desc.usage |= TextureUsageBits::SPARSE;
+
+    return CreateTexture(device, desc, texture);
+}
+
+static void NRI_CALL GetSparseBufferMemoryDesc(const Buffer& buffer, MemoryDesc& memoryDesc) {
+    GetBufferMemoryDesc(buffer, MemoryLocation::DEVICE, memoryDesc);
+}
+
+static void NRI_CALL GetSparseTextureMemoryDesc(const Texture& texture, MemoryDesc& memoryDesc) {
+    GetTextureMemoryDesc(texture, MemoryLocation::DEVICE, memoryDesc);
+}
+
+static void NRI_CALL GetTextureSparseDesc(const Texture&, TextureSparseDesc& textureSparseDesc) {
+    textureSparseDesc = {};
+    textureSparseDesc.tileWidth = 1;
+    textureSparseDesc.tileHeight = 1;
+    textureSparseDesc.tileDepth = 1;
+}
+
+static Result NRI_CALL QueueBindSparseMemory(Queue&, const BindSparseMemoryDesc&) {
+    return Result::SUCCESS;
+}
+
+Result DeviceNONE::FillFunctionTable(SparseInterface& table) const {
+    table.CreateSparseBuffer = ::CreateSparseBuffer;
+    table.CreateSparseTexture = ::CreateSparseTexture;
+    table.GetSparseBufferMemoryDesc = ::GetSparseBufferMemoryDesc;
+    table.GetSparseTextureMemoryDesc = ::GetSparseTextureMemoryDesc;
+    table.GetTextureSparseDesc = ::GetTextureSparseDesc;
+    table.QueueBindSparseMemory = ::QueueBindSparseMemory;
+
+    return Result::SUCCESS;
+}
+
+#pragma endregion
+
+//============================================================================================================================================================================================
 #pragma region[  RayTracing  ]
 
 static Result NRI_CALL CreateRayTracingPipeline(Device&, const RayTracingPipelineDesc&, Pipeline*& pipeline) {
@@ -1021,34 +1113,6 @@ static void NRI_CALL DestroyAccelerationStructure(AccelerationStructure*) {
 static void NRI_CALL DestroyMicromap(Micromap*) {
 }
 
-static Result NRI_CALL CreateAccelerationStructure(Device&, const AccelerationStructureDesc&, AccelerationStructure*& accelerationStructure) {
-    accelerationStructure = DummyObject<AccelerationStructure>();
-
-    return Result::SUCCESS;
-}
-
-static Result NRI_CALL CreateMicromap(Device&, const MicromapDesc&, Micromap*& micromap) {
-    micromap = DummyObject<Micromap>();
-
-    return Result::SUCCESS;
-}
-
-static void NRI_CALL GetAccelerationStructureMemoryDesc(const AccelerationStructure&, MemoryLocation, MemoryDesc& memoryDesc) {
-    memoryDesc = {1};
-}
-
-static void NRI_CALL GetMicromapMemoryDesc(const Micromap&, MemoryLocation, MemoryDesc& memoryDesc) {
-    memoryDesc = {1};
-}
-
-static Result NRI_CALL BindAccelerationStructureMemory(const BindAccelerationStructureMemoryDesc*, uint32_t) {
-    return Result::SUCCESS;
-}
-
-static Result NRI_CALL BindMicromapMemory(const BindMicromapMemoryDesc*, uint32_t) {
-    return Result::SUCCESS;
-}
-
 static void NRI_CALL GetAccelerationStructureMemoryDesc2(const Device&, const AccelerationStructureDesc&, MemoryLocation, MemoryDesc& memoryDesc) {
     memoryDesc = {1};
 }
@@ -1078,6 +1142,14 @@ static Result NRI_CALL CreatePlacedAccelerationStructure(Device&, Memory*, uint6
 static Result NRI_CALL CreatePlacedMicromap(Device&, Memory*, uint64_t, const MicromapDesc&, Micromap*& micromap) {
     micromap = DummyObject<Micromap>();
 
+    return Result::SUCCESS;
+}
+
+static Result NRI_CALL GetShaderBindingTableLayout(const Device&, const ShaderBindingTableDesc&, ShaderBindingTableLayout&) {
+    return Result::SUCCESS;
+}
+
+static Result NRI_CALL WriteShaderBindingTable(const Pipeline&, const ShaderBindingTableDesc&, uint64_t, void*) {
     return Result::SUCCESS;
 }
 
@@ -1131,18 +1203,14 @@ Result DeviceNONE::FillFunctionTable(RayTracingInterface& table) const {
     table.GetMicromapBuffer = ::GetMicromapBuffer;
     table.DestroyAccelerationStructure = ::DestroyAccelerationStructure;
     table.DestroyMicromap = ::DestroyMicromap;
-    table.CreateAccelerationStructure = ::CreateAccelerationStructure;
-    table.CreateMicromap = ::CreateMicromap;
-    table.GetAccelerationStructureMemoryDesc = ::GetAccelerationStructureMemoryDesc;
-    table.GetMicromapMemoryDesc = ::GetMicromapMemoryDesc;
-    table.BindAccelerationStructureMemory = ::BindAccelerationStructureMemory;
-    table.BindMicromapMemory = ::BindMicromapMemory;
     table.GetAccelerationStructureMemoryDesc2 = ::GetAccelerationStructureMemoryDesc2;
     table.GetMicromapMemoryDesc2 = ::GetMicromapMemoryDesc2;
     table.CreateCommittedAccelerationStructure = ::CreateCommittedAccelerationStructure;
     table.CreateCommittedMicromap = ::CreateCommittedMicromap;
     table.CreatePlacedAccelerationStructure = ::CreatePlacedAccelerationStructure;
     table.CreatePlacedMicromap = ::CreatePlacedMicromap;
+    table.GetShaderBindingTableLayout = ::GetShaderBindingTableLayout;
+    table.WriteShaderBindingTable = ::WriteShaderBindingTable;
     table.WriteShaderGroupIdentifiers = ::WriteShaderGroupIdentifiers;
     table.CmdBuildTopLevelAccelerationStructures = ::CmdBuildTopLevelAccelerationStructures;
     table.CmdBuildBottomLevelAccelerationStructures = ::CmdBuildBottomLevelAccelerationStructures;
@@ -1333,7 +1401,7 @@ static Buffer* NRI_CALL GetStreamerConstantBuffer(Streamer&) {
     return DummyObject<Buffer>();
 }
 
-static uint32_t NRI_CALL StreamConstantData(Streamer&, const void*, uint32_t) {
+static uint64_t NRI_CALL StreamConstantData(Streamer&, const void*, uint32_t) {
     return 0;
 }
 

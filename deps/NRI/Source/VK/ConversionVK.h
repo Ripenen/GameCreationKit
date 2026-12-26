@@ -340,9 +340,9 @@ constexpr VkFragmentShadingRateCombinerOpKHR GetShadingRateCombiner(ShadingRateC
 }
 
 constexpr std::array<TextureType, (size_t)TextureType::MAX_NUM> g_TextureTypes = {
-    TextureType::TEXTURE_1D, // VK_IMAGE_TYPE_1D
-    TextureType::TEXTURE_2D, // VK_IMAGE_TYPE_2D
-    TextureType::TEXTURE_3D, // VK_IMAGE_TYPE_3D
+    TextureType::TEXTURE_1D, // "VK_IMAGE_TYPE_1D"
+    TextureType::TEXTURE_2D, // "VK_IMAGE_TYPE_2D"
+    TextureType::TEXTURE_3D, // "VK_IMAGE_TYPE_3D"
 };
 NRI_VALIDATE_ARRAY(g_TextureTypes);
 
@@ -550,6 +550,9 @@ constexpr VkImageAspectFlags GetImageAspectFlags(PlaneBits planes, Format format
 }
 
 constexpr Result GetResultFromVkResult(VkResult vkResult) {
+    if (vkResult == VK_TIMEOUT || vkResult == VK_NOT_READY)
+        return Result::FAILURE;
+
     if (vkResult >= 0)
         return Result::SUCCESS;
 

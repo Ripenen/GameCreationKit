@@ -10,8 +10,8 @@
 
 NriNamespaceBegin
 
-NriForwardStruct(AccelerationStructure); // bottom- or top- level acceleration structure (aka BLAS or TLAS respectively)
-NriForwardStruct(Micromap);              // a micromap that encodes sub-triangle opacity (aka OMM, can be attached to a triangle BLAS)
+NriForwardStruct(AccelerationStructure); // bottom- or top- level acceleration structure (aka BLAS or TLAS respectively), requires "tiers.rayTracing >= 1"
+NriForwardStruct(Micromap);              // a micromap that encodes sub-triangle opacity (aka OMM, can be attached to a triangle BLAS), requires "tiers.rayTracing >= 3"
 
 static const NriPtr(Buffer) NriConstant(HAS_BUFFER) = (NriPtr(Buffer))1; // only to indicate buffer presence in "AccelerationStructureDesc"
 
@@ -40,6 +40,13 @@ NriStruct(ShaderGroupDesc) {
     uint32_t shaderIndices[3]; // in ShaderLibrary, starting from 1 (0 - unused)
 };
 
+// One inline constant block shared by all shader groups in the pipeline; values come from each shader binding table record
+NriStruct(ShaderRecordDesc) {
+    uint32_t registerIndex; // "b" register for DXIL; ignored for SPIRV and native Metal
+    uint32_t registerSpace; // DXIL register space; the binding must not overlap the global pipeline layout
+    uint32_t size;          // 0 disables record data; otherwise a multiple of 4, <= "shaderStage.rayTracing.shaderRecordMaxSize"
+};
+
 NriStruct(RayTracingPipelineDesc) {
     const NriPtr(PipelineLayout) pipelineLayout;
     const NriPtr(ShaderLibraryDesc) shaderLibrary;
@@ -48,9 +55,10 @@ NriStruct(RayTracingPipelineDesc) {
     uint32_t recursionMaxDepth;
     uint32_t rayPayloadMaxSize;
     uint32_t rayHitAttributeMaxSize;
+    NriOptional Nri(ShaderRecordDesc) shaderRecord; // use "NRI_SHADER_RECORD" in HLSL or "NriGetShaderRecordData<T>" in native Metal
     Nri(RayTracingPipelineBits) flags;
     Nri(Robustness) robustness;
-    NriOptional const NriPtr(PipelineCache) cache; // uses a cached blob on a hit and stores the result on a miss
+    NriOptional const NriPtr(PipelineCache) cache;  // uses a cached blob on a hit and stores the result on a miss
 };
 
 #pragma endregion
@@ -94,12 +102,6 @@ NriStruct(MicromapDesc) {
     Nri(MicromapBits) flags;
 };
 
-NriStruct(BindMicromapMemoryDesc) {
-    NriPtr(Micromap) micromap;
-    NriPtr(Memory) memory;
-    uint64_t offset;
-};
-
 NriStruct(BuildMicromapDesc) {
     NriPtr(Micromap) dst;
     const NriPtr(Buffer) dataBuffer;
@@ -111,10 +113,8 @@ NriStruct(BuildMicromapDesc) {
 };
 
 NriStruct(BottomLevelTrianglesMicromapDesc) {
-    // For each triangle in the geometry, the acceleration structure build fetches an index from "indexBuffer".
-    // If an index is the unsigned cast of one of the values from "MicromapSpecialIndex" then that triangle behaves as described for that special value.
-    // Otherwise that triangle uses the micromap information from "micromap" at that index plus "baseTriangle".
-    // If an index buffer is not provided, "1:1" mapping between geometry triangles and micromap triangles is assumed.
+    // The build reads one index per geometry triangle from "indexBuffer". An unsigned "MicromapSpecialIndex" specifies the triangle's behavior directly.
+    // Regular indices select a micromap triangle at "index + baseTriangle". Without an index buffer, triangles map one to one
 
     NriOptional NriPtr(Micromap) micromap;
     NriOptional const NriPtr(Buffer) indexBuffer;
@@ -256,12 +256,6 @@ NriStruct(AccelerationStructureDesc) {
     Nri(AccelerationStructureType) type;
 };
 
-NriStruct(BindAccelerationStructureMemoryDesc) {
-    NriPtr(AccelerationStructure) accelerationStructure;
-    NriPtr(Memory) memory;
-    uint64_t offset;
-};
-
 NriStruct(BuildTopLevelAccelerationStructureDesc) {
     NriPtr(AccelerationStructure) dst;
     NriOptional const NriPtr(AccelerationStructure) src;    // implies "update" instead of "build" if provided (requires "ALLOW_UPDATE")
@@ -291,6 +285,65 @@ NriEnum(CopyMode, uint8_t,
     CLONE,
     COMPACT
 );
+
+// Shader group:
+// - group indices are 0-based
+// - "ShaderGroupDesc::shaderIndices" are 1-based (0 means unused)
+// - each "shaderGroups[i]" is one raygen, miss or callable shader, or a hit group
+// - "WriteShaderGroupIdentifiers" writes only the "identifier" into a record
+
+// Record:
+//          +------------+-------------+---------+
+//          | identifier | record data | padding |
+//          +------------+-------------+---------+
+//          |<------------- stride ------------->|
+// - identifier size = "shaderStage.rayTracing.shaderGroupIdentifierSize"
+// - record data size = "RayTracingPipelineDesc::shaderRecord.size" (application-written)
+// - non-zero stride: aligned to "memoryAlignment.shaderRecord", from identifier size + record data size to "shaderStage.rayTracing.shaderBindingTableMaxStride"
+// - zero stride reuses one record
+// - records may share a group but have different data
+
+// Shader binding table (in a buffer):
+//     ... +----------+----------+----------+ ...
+//         | record 0 | record 1 | record 2 |
+//         +----------+----------+----------+
+//         ^          ^
+//         offset     offset + stride
+//         |<--------- table size --------->|
+// - table start: buffer GPU address + offset (aligned to "memoryAlignment.shaderBindingTableOffset")
+// - raygen selects one record; unused miss/hit/callable tables can be empty
+
+NriStruct(ShaderRecord) {
+    uint32_t shaderGroupIndex;
+    NriOptional const void* data; // "ShaderBindingTableDesc::recordDataSize" bytes
+};
+
+NriStruct(ShaderTableDesc) {
+    NriOptional const NriPtr(ShaderRecord) records;
+    uint32_t recordNum;
+};
+
+NriStruct(ShaderBindingTableDesc) {
+    uint32_t recordDataSize; // = "RayTracingPipelineDesc::shaderRecord.size"
+    Nri(ShaderRecord) raygen;
+    Nri(ShaderTableDesc) miss;
+    Nri(ShaderTableDesc) hit;
+    Nri(ShaderTableDesc) callable;
+};
+
+NriStruct(ShaderTableLayout) {
+    uint64_t offset;
+    uint64_t size;
+    uint64_t stride;
+};
+
+NriStruct(ShaderBindingTableLayout) {
+    uint64_t size;
+    Nri(ShaderTableLayout) raygen;
+    Nri(ShaderTableLayout) miss;
+    Nri(ShaderTableLayout) hit;
+    Nri(ShaderTableLayout) callable;
+};
 
 NriStruct(StridedBufferRegion) {
     const NriPtr(Buffer) buffer;
@@ -329,6 +382,7 @@ NriStruct(DispatchRaysIndirectDesc) {
 
 #pragma endregion
 
+// Requires "tiers.rayTracing != 0"
 // Threadsafe: yes
 NriStruct(RayTracingInterface) {
     // Create
@@ -349,15 +403,7 @@ NriStruct(RayTracingInterface) {
     void            (NRI_CALL *DestroyAccelerationStructure)                    (NriPtr(AccelerationStructure) accelerationStructure);
     void            (NRI_CALL *DestroyMicromap)                                 (NriPtr(Micromap) micromap);
 
-    // Resources and memory (VK style)
-    Nri(Result)     (NRI_CALL *CreateAccelerationStructure)                     (NriRef(Device) device, const NriRef(AccelerationStructureDesc) accelerationStructureDesc, NriOut NriRef(AccelerationStructure*) accelerationStructure);
-    Nri(Result)     (NRI_CALL *CreateMicromap)                                  (NriRef(Device) device, const NriRef(MicromapDesc) micromapDesc, NriOut NriRef(Micromap*) micromap);
-    void            (NRI_CALL *GetAccelerationStructureMemoryDesc)              (const NriRef(AccelerationStructure) accelerationStructure, Nri(MemoryLocation) memoryLocation, NriOut NriRef(MemoryDesc) memoryDesc);
-    void            (NRI_CALL *GetMicromapMemoryDesc)                           (const NriRef(Micromap) micromap, Nri(MemoryLocation) memoryLocation, NriOut NriRef(MemoryDesc) memoryDesc);
-    Nri(Result)     (NRI_CALL *BindAccelerationStructureMemory)                 (const NriPtr(BindAccelerationStructureMemoryDesc) bindAccelerationStructureMemoryDescs, uint32_t bindAccelerationStructureMemoryDescNum);
-    Nri(Result)     (NRI_CALL *BindMicromapMemory)                              (const NriPtr(BindMicromapMemoryDesc) bindMicromapMemoryDescs, uint32_t bindMicromapMemoryDescNum);
-
-    // Resources and memory (D3D12 style)
+    // Resources and memory (D3D12 style, see "NRILegacy.h" for VK style)
     void            (NRI_CALL *GetAccelerationStructureMemoryDesc2)             (const NriRef(Device) device, const NriRef(AccelerationStructureDesc) accelerationStructureDesc, Nri(MemoryLocation) memoryLocation, NriOut NriRef(MemoryDesc) memoryDesc); // requires "features.getMemoryDesc2"
     void            (NRI_CALL *GetMicromapMemoryDesc2)                          (const NriRef(Device) device, const NriRef(MicromapDesc) micromapDesc, Nri(MemoryLocation) memoryLocation, NriOut NriRef(MemoryDesc) memoryDesc); // requires "features.getMemoryDesc2"
     Nri(Result)     (NRI_CALL *CreateCommittedAccelerationStructure)            (NriRef(Device) device, Nri(MemoryLocation) memoryLocation, float priority, const NriRef(AccelerationStructureDesc) accelerationStructureDesc, NriOut NriRef(AccelerationStructure*) accelerationStructure);
@@ -365,10 +411,16 @@ NriStruct(RayTracingInterface) {
     Nri(Result)     (NRI_CALL *CreatePlacedAccelerationStructure)               (NriRef(Device) device, NriOptional NriPtr(Memory) memory, uint64_t offset, const NriRef(AccelerationStructureDesc) accelerationStructureDesc, NriOut NriRef(AccelerationStructure*) accelerationStructure);
     Nri(Result)     (NRI_CALL *CreatePlacedMicromap)                            (NriRef(Device) device, NriOptional NriPtr(Memory) memory, uint64_t offset, const NriRef(MicromapDesc) micromapDesc, NriOut NriRef(Micromap*) micromap);
 
-    // (HOST) Shader binding table: writes shader group identifiers to "dst" with "dstStride"
-    // "dstStride" must be >= "shaderStage.rayTracing.shaderGroupIdentifierSize"; bytes after each identifier are preserved
+    // (HOST) Writes shader group identifiers to "dst", spaced by "dstStride"; all other bytes are preserved.
+    // "dstStride" must be >= "shaderStage.rayTracing.shaderGroupIdentifierSize".
     // "dst" size must be >= "shaderGroupNum * dstStride" bytes
     Nri(Result)     (NRI_CALL *WriteShaderGroupIdentifiers)                     (const NriRef(Pipeline) pipeline, uint32_t baseShaderGroupIndex, uint32_t shaderGroupNum, uint32_t dstStride, NriOut void* dst);
+
+    // (HOST) Uses only record counts and "recordDataSize"; offsets are relative to an aligned buffer offset
+    Nri(Result)     (NRI_CALL *GetShaderBindingTableLayout)                     (const NriRef(Device) device, const NriRef(ShaderBindingTableDesc) desc, NriOut NriRef(ShaderBindingTableLayout) layout);
+
+    // (HOST) Writes identifiers and provided data; all other bytes are preserved. Inputs must not overlap "dst"
+    Nri(Result)     (NRI_CALL *WriteShaderBindingTable)                         (const NriRef(Pipeline) pipeline, const NriRef(ShaderBindingTableDesc) desc, uint64_t dstSize, NriOut void* dst);
 
     // Command buffer
     // {

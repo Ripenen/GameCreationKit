@@ -8,8 +8,7 @@
 #pragma warning(push, 0)
 #define CGLTF_IMPLEMENTATION
 #include <cgltf.h>
-#define TINYOBJLOADER_IMPLEMENTATION
-#include <tiny_obj_loader.h>
+#include <tiny_obj_c.h>
 #include <ufbx.h>
 #pragma warning(pop)
 
@@ -24,10 +23,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
-#include <map>
 #include <memory>
 #include <optional>
-#include <sstream>
+#include <span>
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
@@ -895,50 +893,27 @@ ImportedModel ImportGltfModel(const std::filesystem::path& modelPath, const std:
 // Wavefront OBJ / MTL (tinyobjloader)
 // ============================================================================
 
-class SafeObjMaterialReader final : public tinyobj::MaterialReader {
-public:
-    SafeObjMaterialReader(std::filesystem::path baseDir, std::vector<std::filesystem::path>& deps)
-        : baseDir_(std::move(baseDir)), deps_(deps) {}
+struct ObjMaterialReader {
+    const std::filesystem::path& baseDir;
+    std::vector<std::filesystem::path>& dependencies;
+    std::string text;
 
-    bool operator()(const std::string& matId, std::vector<tinyobj::material_t>* materials,
-        std::map<std::string, int>* matMap, std::string* warn, std::string* err) override {
-        if (matId.empty()) {
-            return true;
-        }
-        std::filesystem::path mtlPath;
+    static tobj_result Resolve(void* data, const char* name, tobj_mtl_source* out) noexcept {
+        auto& reader = *static_cast<ObjMaterialReader*>(data);
         try {
-            mtlPath = (baseDir_ / std::filesystem::path(Utf8ToWide(matId))).lexically_normal();
+            auto path = (reader.baseDir / Utf8ToWide(name)).lexically_normal();
+            if (!IsSubpathSafe(path, reader.baseDir) || !ReadFileToString(path, reader.text)) {
+                return TOBJ_ERR_NOT_FOUND;
+            }
+            reader.dependencies.push_back(std::move(path));
+            // tinyobjloader consumes each MTL before resolving the next one.
+            out->data = reinterpret_cast<const std::uint8_t*>(reader.text.data());
+            out->len = reader.text.size();
+            return TOBJ_OK;
         } catch (...) {
-            if (warn) {
-                *warn += "Invalid UTF-8 material library path: " + matId + "\n";
-            }
-            return false;
+            return TOBJ_ERR_IO;
         }
-
-        if (!IsSubpathSafe(mtlPath, baseDir_)) {
-            if (warn) {
-                *warn += "Blocked material library outside model directory: " + matId + "\n";
-            }
-            return false;
-        }
-
-        std::string mtlText;
-        if (!ReadFileToString(mtlPath, mtlText)) {
-            if (warn) {
-                *warn += "Material library not found: " + matId + "\n";
-            }
-            return false;
-        }
-
-        deps_.push_back(mtlPath);
-        std::istringstream mtlStream(std::move(mtlText));
-        tinyobj::LoadMtl(matMap, materials, &mtlStream, warn, err);
-        return true;
     }
-
-private:
-    std::filesystem::path baseDir_;
-    std::vector<std::filesystem::path>& deps_;
 };
 
 ImportedModel ImportObjModel(const std::filesystem::path& modelPath, const std::filesystem::path& srcRoot,
@@ -946,24 +921,29 @@ ImportedModel ImportObjModel(const std::filesystem::path& modelPath, const std::
     const std::filesystem::path baseDir = modelPath.parent_path();
     const std::string utf8ModelPath = WideToUtf8(modelPath.wstring());
 
-    std::string objText;
-    if (!ReadFileToString(modelPath, objText)) {
-        throw std::runtime_error("Could not open OBJ model: " + utf8ModelPath);
-    }
-
     ImportedModel model;
-    tinyobj::attrib_t attrib;
-    std::vector<tinyobj::shape_t> shapes;
-    std::vector<tinyobj::material_t> srcMaterials;
-    std::string warn;
-    std::string err;
-
-    std::istringstream objStream(std::move(objText));
-    SafeObjMaterialReader mtlReader(baseDir, model.dependencyFiles);
-    if (!tinyobj::LoadObj(&attrib, &shapes, &srcMaterials, &warn, &err, &objStream, &mtlReader,
-            /*triangulate=*/true, /*default_vcols_fallback=*/false)) {
-        throw std::runtime_error("Failed to parse OBJ model '" + utf8ModelPath + "': " + err);
+    struct ObjScene {
+        tobj_scene_f data{};
+        ~ObjScene() { tobj_scene_free_f(&data); }
+    } scene;
+    {
+        std::string objText;
+        if (!ReadFileToString(modelPath, objText)) {
+            throw std::runtime_error("Could not open OBJ model: " + utf8ModelPath);
+        }
+        ObjMaterialReader reader{baseDir, model.dependencyFiles, {}};
+        auto config = tobj_default_config();
+        config.store_vertex_colors = false;
+        config.mtl_resolver = ObjMaterialReader::Resolve;
+        config.mtl_resolver_user_data = &reader;
+        const auto result = tobj_load_obj_from_memory_f(&scene.data,
+            reinterpret_cast<const std::uint8_t*>(objText.data()), objText.size(), &config, nullptr);
+        if (result != TOBJ_OK) {
+            throw std::runtime_error("Failed to parse OBJ model '" + utf8ModelPath + "': " + tobj_result_string(result));
+        }
     }
+    const auto& attrib = scene.data.attrib;
+    const std::span<const tobj_material_f> srcMaterials(scene.data.materials, scene.data.num_materials);
 
     const auto resolveObjTexPath = [&](const std::string& relTexPath) -> std::optional<std::filesystem::path> {
         if (relTexPath.empty()) {
@@ -1031,9 +1011,9 @@ ImportedModel ImportObjModel(const std::filesystem::path& modelPath, const std::
 
     model.materials.reserve(srcMaterials.size() + 1);
     for (std::size_t m = 0; m < srcMaterials.size(); ++m) {
-        const tinyobj::material_t& src = srcMaterials[m];
+        const auto& src = srcMaterials[m];
         const std::int32_t albedoIdx = registerObjSingleTex(src.diffuse_texname, ImportedTextureRole::Albedo, albedoCache);
-        const std::string& normTex = !src.normal_texname.empty() ? src.normal_texname : src.bump_texname;
+        const char* normTex = *src.normal_texname ? src.normal_texname : src.bump_texname;
         const std::int32_t normalIdx = registerObjSingleTex(normTex, ImportedTextureRole::Normal, normalCache);
 
         std::int32_t ormIdx = -1;
@@ -1057,7 +1037,7 @@ ImportedModel ImportObjModel(const std::filesystem::path& modelPath, const std::
         const bool hasOrmTex = ormIdx >= 0;
 
         ImportedMaterial dst;
-        dst.name = src.name.empty() ? "OBJ_Material" : src.name;
+        dst.name = !*src.name ? "OBJ_Material" : src.name;
         dst.albedo[0] = std::clamp(static_cast<float>(src.diffuse[0]), 0.0f, 1.0f);
         dst.albedo[1] = std::clamp(static_cast<float>(src.diffuse[1]), 0.0f, 1.0f);
         dst.albedo[2] = std::clamp(static_cast<float>(src.diffuse[2]), 0.0f, 1.0f);
@@ -1114,9 +1094,9 @@ ImportedModel ImportObjModel(const std::filesystem::path& modelPath, const std::
     };
 
     bool hasBounds = false;
-    const std::size_t posCount = attrib.vertices.size() / 3u;
-    const std::size_t normCount = attrib.normals.size() / 3u;
-    const std::size_t uvCount = attrib.texcoords.size() / 2u;
+    const std::size_t posCount = attrib.vertices.count / 3u;
+    const std::size_t normCount = attrib.normals.count / 3u;
+    const std::size_t uvCount = attrib.texcoords.count / 2u;
 
     struct ObjBucket {
         int materialId = -1;
@@ -1124,50 +1104,50 @@ ImportedModel ImportObjModel(const std::filesystem::path& modelPath, const std::
         bool hasAllNormals = true;
     };
 
-    for (const tinyobj::shape_t& shape : shapes) {
+    for (const auto& shape : std::span(scene.data.shapes, scene.data.num_shapes)) {
         std::vector<ObjBucket> buckets;
         std::unordered_map<int, std::size_t> bucketLookup;
 
         std::size_t indexOffset = 0;
-        const std::size_t faceCount = shape.mesh.num_face_vertices.size();
+        const std::size_t faceCount = shape.mesh.num_faces;
         for (std::size_t f = 0; f < faceCount; ++f) {
             const std::size_t fv = shape.mesh.num_face_vertices[f];
-            if (fv < 3u || indexOffset + fv > shape.mesh.indices.size()) {
+            if (fv < 3u || indexOffset + fv > shape.mesh.num_indices) {
                 indexOffset += fv;
                 continue;
             }
 
-            const int matId = f < shape.mesh.material_ids.size() ? shape.mesh.material_ids[f] : -1;
+            const int matId = shape.mesh.material_ids[f];
             auto [it, inserted] = bucketLookup.emplace(matId, buckets.size());
             if (inserted) {
                 buckets.push_back(ObjBucket{.materialId = matId});
             }
             ObjBucket& bucket = buckets[it->second];
 
-            const auto appendVertex = [&](const tinyobj::index_t& idx) -> std::uint32_t {
+            const auto appendVertex = [&](const tobj_index& idx) -> std::uint32_t {
                 Vertex3D vert{};
                 if (idx.vertex_index >= 0 && static_cast<std::size_t>(idx.vertex_index) < posCount) {
                     const std::size_t p = static_cast<std::size_t>(idx.vertex_index) * 3u;
                     vert.position = {
-                        static_cast<float>(attrib.vertices[p + 0]),
-                        static_cast<float>(attrib.vertices[p + 1]),
-                        static_cast<float>(attrib.vertices[p + 2]),
+                        static_cast<float>(attrib.vertices.ptr[p + 0]),
+                        static_cast<float>(attrib.vertices.ptr[p + 1]),
+                        static_cast<float>(attrib.vertices.ptr[p + 2]),
                     };
                 }
                 if (idx.normal_index >= 0 && static_cast<std::size_t>(idx.normal_index) < normCount) {
                     const std::size_t n = static_cast<std::size_t>(idx.normal_index) * 3u;
                     vert.normal = Normalize({
-                        static_cast<float>(attrib.normals[n + 0]),
-                        static_cast<float>(attrib.normals[n + 1]),
-                        static_cast<float>(attrib.normals[n + 2]),
+                        static_cast<float>(attrib.normals.ptr[n + 0]),
+                        static_cast<float>(attrib.normals.ptr[n + 1]),
+                        static_cast<float>(attrib.normals.ptr[n + 2]),
                     }, {0.0f, 1.0f, 0.0f});
                 } else {
                     bucket.hasAllNormals = false;
                 }
                 if (idx.texcoord_index >= 0 && static_cast<std::size_t>(idx.texcoord_index) < uvCount) {
                     const std::size_t t = static_cast<std::size_t>(idx.texcoord_index) * 2u;
-                    vert.u = static_cast<float>(attrib.texcoords[t + 0]);
-                    vert.v = 1.0f - static_cast<float>(attrib.texcoords[t + 1]);
+                    vert.u = static_cast<float>(attrib.texcoords.ptr[t + 0]);
+                    vert.v = 1.0f - static_cast<float>(attrib.texcoords.ptr[t + 1]);
                 }
                 const auto outIndex = static_cast<std::uint32_t>(bucket.mesh.vertices.size());
                 bucket.mesh.vertices.push_back(vert);
@@ -1186,7 +1166,7 @@ ImportedModel ImportObjModel(const std::filesystem::path& modelPath, const std::
             indexOffset += fv;
         }
 
-        const std::string partName = shape.name.empty() ? "Part" : shape.name;
+        const std::string partName = !*shape.name ? "Part" : shape.name;
         for (ObjBucket& bucket : buckets) {
             if (bucket.mesh.vertices.empty() || bucket.mesh.indices.empty()) {
                 continue;

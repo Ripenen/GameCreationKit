@@ -8,6 +8,28 @@ TransferContextD3D12::~TransferContextD3D12() {
     Destroy(m_ReadbackBuffer);
 }
 
+bool TransferContextD3D12::TryRecover() {
+    if (!m_IsReusable && m_Fence->GetFenceValue() >= m_FenceValue)
+        Reset();
+
+    return m_IsReusable;
+}
+
+void TransferContextD3D12::Trim() {
+    if (!m_IsReusable)
+        return;
+
+    if (m_UploadBuffer && m_UploadBuffer->GetDesc().size > MAX_CACHED_HOST_COPY_RESOURCE_SIZE) {
+        Destroy(m_UploadBuffer);
+        m_UploadBuffer = nullptr;
+    }
+
+    if (m_ReadbackBuffer && m_ReadbackBuffer->GetDesc().size > MAX_CACHED_HOST_COPY_RESOURCE_SIZE) {
+        Destroy(m_ReadbackBuffer);
+        m_ReadbackBuffer = nullptr;
+    }
+}
+
 Result TransferContextD3D12::Create(QueueD3D12& queue) {
     m_CommandListType = queue.GetType();
 
@@ -30,68 +52,12 @@ Result TransferContextD3D12::Create(QueueD3D12& queue) {
     return Result::SUCCESS;
 }
 
-Result TransferContextD3D12::EnsureBuffer(MemoryLocation memoryLocation, uint64_t size, BufferD3D12*& buffer) {
-    uint64_t capacity = buffer ? buffer->GetDesc().size : 0;
-    if (size <= capacity)
-        return Result::SUCCESS;
-
-    uint64_t newCapacity = size;
-    if (size <= MAX_CACHED_HOST_COPY_RESOURCE_SIZE && capacity)
-        newCapacity = std::min(std::max(capacity * 2, size), MAX_CACHED_HOST_COPY_RESOURCE_SIZE);
-
-    BufferDesc bufferDesc = {};
-    bufferDesc.size = newCapacity;
-
-    BufferD3D12* newBuffer = nullptr;
-    Result result = m_Device.CreateImplementation<BufferD3D12>(newBuffer, bufferDesc);
-    if (result == Result::SUCCESS)
-        result = newBuffer->Allocate(memoryLocation, 0.0f, true);
-
-    if (result != Result::SUCCESS) {
-        Destroy(newBuffer);
-        return result;
-    }
-
-    Destroy(buffer);
-    buffer = newBuffer;
-
-    return Result::SUCCESS;
-}
-
 Result TransferContextD3D12::EnsureUploadBuffer(uint64_t size) {
     return EnsureBuffer(MemoryLocation::HOST_UPLOAD, size, m_UploadBuffer);
 }
 
 Result TransferContextD3D12::EnsureReadbackBuffer(uint64_t size) {
     return EnsureBuffer(MemoryLocation::HOST_READBACK, size, m_ReadbackBuffer);
-}
-
-void TransferContextD3D12::Reset() {
-    m_CommandAllocator->Reset();
-    m_FenceValue++;
-    m_IsReusable = true;
-}
-
-bool TransferContextD3D12::TryRecover() {
-    if (!m_IsReusable && m_Fence->GetFenceValue() >= m_FenceValue)
-        Reset();
-
-    return m_IsReusable;
-}
-
-void TransferContextD3D12::Trim() {
-    if (!m_IsReusable)
-        return;
-
-    if (m_UploadBuffer && m_UploadBuffer->GetDesc().size > MAX_CACHED_HOST_COPY_RESOURCE_SIZE) {
-        Destroy(m_UploadBuffer);
-        m_UploadBuffer = nullptr;
-    }
-
-    if (m_ReadbackBuffer && m_ReadbackBuffer->GetDesc().size > MAX_CACHED_HOST_COPY_RESOURCE_SIZE) {
-        Destroy(m_ReadbackBuffer);
-        m_ReadbackBuffer = nullptr;
-    }
 }
 
 Result TransferContextD3D12::SubmitAndWait(QueueD3D12& queue) {
@@ -116,4 +82,39 @@ Result TransferContextD3D12::SubmitAndWait(QueueD3D12& queue) {
         Reset();
 
     return result;
+}
+
+void TransferContextD3D12::Reset() {
+    m_CommandAllocator->Reset();
+    m_FenceValue++;
+    m_IsReusable = true;
+}
+
+Result TransferContextD3D12::EnsureBuffer(MemoryLocation memoryLocation, uint64_t size, BufferD3D12*& buffer) {
+    uint64_t capacity = buffer ? buffer->GetDesc().size : 0;
+    if (size <= capacity)
+        return Result::SUCCESS;
+
+    uint64_t newCapacity = size;
+    if (size <= MAX_CACHED_HOST_COPY_RESOURCE_SIZE && capacity)
+        newCapacity = std::min(std::max(capacity * 2, size), MAX_CACHED_HOST_COPY_RESOURCE_SIZE);
+
+    BufferDesc bufferDesc = {};
+    bufferDesc.size = newCapacity;
+
+    BufferD3D12* newBuffer = nullptr;
+    Result result = m_Device.CreateImplementation<BufferD3D12>(newBuffer, bufferDesc);
+    if (result == Result::SUCCESS)
+        result = newBuffer->Allocate(memoryLocation, 0.0f, true);
+
+    if (result != Result::SUCCESS) {
+        Destroy(newBuffer);
+
+        return result;
+    }
+
+    Destroy(buffer);
+    buffer = newBuffer;
+
+    return Result::SUCCESS;
 }

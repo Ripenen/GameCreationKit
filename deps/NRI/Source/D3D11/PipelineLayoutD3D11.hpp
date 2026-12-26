@@ -52,6 +52,147 @@ static inline StageBits GetShaderVisibility(StageBits shaderStages, StageBits pi
     return (StageBits)(GetEffectiveShaderStages(shaderStages, pipelineLayoutShaderStages) & pipelineLayoutShaderStages);
 }
 
+void PipelineLayoutD3D11::Bind(ID3D11DeviceContextBest* deferredContext) {
+    for (size_t i = 0; i < m_ConstantBuffers.size(); i++) {
+        const ConstantBuffer& cb = m_ConstantBuffers[i];
+
+        SET_CONSTANT_BUFFER(VS, StageBits::VERTEX_SHADER);
+        SET_CONSTANT_BUFFER(HS, StageBits::TESS_CONTROL_SHADER);
+        SET_CONSTANT_BUFFER(DS, StageBits::TESS_EVALUATION_SHADER);
+        SET_CONSTANT_BUFFER(GS, StageBits::GEOMETRY_SHADER);
+        SET_CONSTANT_BUFFER(PS, StageBits::FRAGMENT_SHADER);
+        SET_CONSTANT_BUFFER(CS, StageBits::COMPUTE_SHADER);
+    }
+
+    for (size_t i = 0; i < m_RootSamplers.size(); i++) {
+        const RootSampler& ss = m_RootSamplers[i];
+
+        SET_SAMPLER(VS, StageBits::VERTEX_SHADER);
+        SET_SAMPLER(HS, StageBits::TESS_CONTROL_SHADER);
+        SET_SAMPLER(DS, StageBits::TESS_EVALUATION_SHADER);
+        SET_SAMPLER(GS, StageBits::GEOMETRY_SHADER);
+        SET_SAMPLER(PS, StageBits::FRAGMENT_SHADER);
+        SET_SAMPLER(CS, StageBits::COMPUTE_SHADER);
+    }
+}
+
+void PipelineLayoutD3D11::SetRootConstants(ID3D11DeviceContextBest* deferredContext, const SetRootConstantsDesc& setRootConstantsDesc) const {
+    const ConstantBuffer& cb = m_ConstantBuffers[setRootConstantsDesc.rootConstantIndex];
+
+    deferredContext->UpdateSubresource(cb.buffer, 0, nullptr, setRootConstantsDesc.data, 0, 0);
+}
+
+void PipelineLayoutD3D11::SetDescriptorSet(BindPoint bindPoint, BindingState& currentBindingState, ID3D11DeviceContextBest* deferredContext, uint32_t setIndex, const DescriptorSetD3D11* descriptorSet, const DescriptorD3D11* descriptor, uint64_t bufferOffset) const {
+    bool isGraphics = bindPoint == BindPoint::GRAPHICS;
+    const BindingSet& bindingSet = m_BindingSets[setIndex];
+    bool isStorageRebindNeededInGraphics = false;
+    Scratch<uint8_t> scratch = NRI_ALLOCATE_SCRATCH(m_Device, uint8_t, bindingSet.descriptorNum * (sizeof(void*) + sizeof(uint32_t) * 2));
+    uint8_t* ptr = scratch;
+    void** descriptors = (void**)ptr;
+    ptr += bindingSet.descriptorNum * sizeof(void*);
+
+    uint32_t* constantFirst = (uint32_t*)ptr;
+    ptr += bindingSet.descriptorNum * sizeof(uint32_t);
+
+    uint32_t* rootConstantNum = (uint32_t*)ptr;
+    for (uint32_t j = bindingSet.startRange; j < bindingSet.endRange; j++) {
+        const BindingRange& bindingRange = m_BindingRanges[j];
+        uint32_t hasNonZeroOffset = 0;
+        uint32_t descriptorIndex = bindingRange.descriptorOffset;
+        for (uint32_t i = 0; i < bindingRange.descriptorNum; i++) {
+            if (descriptorSet)
+                descriptor = descriptorSet->GetDescriptor(descriptorIndex++);
+
+            if (descriptor) {
+                descriptors[i] = *descriptor;
+
+                if (bindingRange.descriptorType == DescriptorTypeDX11::CONSTANT) {
+                    const SubresourceInfo& subresourceInfo = descriptor->GetSubresourceInfo();
+                    uint32_t offset = (uint32_t)((subresourceInfo.buffer.byteOffset + bufferOffset) >> 4);
+                    hasNonZeroOffset |= offset;
+
+                    constantFirst[i] = offset;
+                    rootConstantNum[i] = subresourceInfo.buffer.byteSize >> 4;
+                } else if (bindingRange.descriptorType == DescriptorTypeDX11::STORAGE)
+                    isStorageRebindNeededInGraphics |= currentBindingState.TrackSubresource_UnbindIfNeeded_PostponeGraphicsStorageBinding(deferredContext, descriptor->GetSubresourceInfo(), descriptor->IsBufferView(), *descriptor, bindingRange.baseSlot + i, isGraphics, true);
+                else if (bindingRange.descriptorType == DescriptorTypeDX11::RESOURCE)
+                    isStorageRebindNeededInGraphics |= currentBindingState.TrackSubresource_UnbindIfNeeded_PostponeGraphicsStorageBinding(deferredContext, descriptor->GetSubresourceInfo(), descriptor->IsBufferView(), *descriptor, bindingRange.baseSlot + i, isGraphics, false);
+            } else {
+                descriptors[i] = nullptr;
+                constantFirst[i] = 0;
+                rootConstantNum[i] = 0;
+            }
+        }
+
+        if (bindingRange.descriptorType == DescriptorTypeDX11::CONSTANT) {
+            if (hasNonZeroOffset) {
+                if (m_Device.GetVersion() < 1)
+                    NRI_REPORT_ERROR(&m_Device, "Constant buffers with non-zero offsets require 11.1+ feature level");
+
+                if (isGraphics) {
+                    SET_CONSTANT_BUFFERS1(VS, StageBits::VERTEX_SHADER);
+                    SET_CONSTANT_BUFFERS1(HS, StageBits::TESS_CONTROL_SHADER);
+                    SET_CONSTANT_BUFFERS1(DS, StageBits::TESS_EVALUATION_SHADER);
+                    SET_CONSTANT_BUFFERS1(GS, StageBits::GEOMETRY_SHADER);
+                    SET_CONSTANT_BUFFERS1(PS, StageBits::FRAGMENT_SHADER);
+                } else {
+                    SET_CONSTANT_BUFFERS1(CS, StageBits::COMPUTE_SHADER);
+                }
+            } else {
+                if (isGraphics) {
+                    SET_CONSTANT_BUFFERS(VS, StageBits::VERTEX_SHADER);
+                    SET_CONSTANT_BUFFERS(HS, StageBits::TESS_CONTROL_SHADER);
+                    SET_CONSTANT_BUFFERS(DS, StageBits::TESS_EVALUATION_SHADER);
+                    SET_CONSTANT_BUFFERS(GS, StageBits::GEOMETRY_SHADER);
+                    SET_CONSTANT_BUFFERS(PS, StageBits::FRAGMENT_SHADER);
+                } else {
+                    SET_CONSTANT_BUFFERS(CS, StageBits::COMPUTE_SHADER);
+                }
+            }
+        } else if (bindingRange.descriptorType == DescriptorTypeDX11::RESOURCE) {
+            if (isGraphics) {
+                SET_SHADER_RESOURCES(VS, StageBits::VERTEX_SHADER);
+                SET_SHADER_RESOURCES(HS, StageBits::TESS_CONTROL_SHADER);
+                SET_SHADER_RESOURCES(DS, StageBits::TESS_EVALUATION_SHADER);
+                SET_SHADER_RESOURCES(GS, StageBits::GEOMETRY_SHADER);
+                SET_SHADER_RESOURCES(PS, StageBits::FRAGMENT_SHADER);
+            } else {
+                SET_SHADER_RESOURCES(CS, StageBits::COMPUTE_SHADER);
+            }
+        } else if (bindingRange.descriptorType == DescriptorTypeDX11::SAMPLER) {
+            if (isGraphics) {
+                SET_SAMPLERS(VS, StageBits::VERTEX_SHADER);
+                SET_SAMPLERS(HS, StageBits::TESS_CONTROL_SHADER);
+                SET_SAMPLERS(DS, StageBits::TESS_EVALUATION_SHADER);
+                SET_SAMPLERS(GS, StageBits::GEOMETRY_SHADER);
+                SET_SAMPLERS(PS, StageBits::FRAGMENT_SHADER);
+            } else {
+                SET_SAMPLERS(CS, StageBits::COMPUTE_SHADER);
+            }
+        } else if (bindingRange.descriptorType == DescriptorTypeDX11::STORAGE) {
+            if (isGraphics)
+                isStorageRebindNeededInGraphics = true;
+            else if (IsShaderVisible(bindingRange.shaderStages, StageBits::COMPUTE_SHADER))
+                deferredContext->CSSetUnorderedAccessViews(bindingRange.baseSlot, bindingRange.descriptorNum, (ID3D11UnorderedAccessView**)descriptors, nullptr);
+        }
+    }
+
+    // UAVs are visible from any stage on DX11.1, but can be bound only to OM or CS
+    if (isStorageRebindNeededInGraphics) {
+        // Find last "non NULL" slot
+        size_t num = 0;
+        for (size_t i = currentBindingState.graphicsStorageDescriptors.size(); i > 0; i--) {
+            if (currentBindingState.graphicsStorageDescriptors[i - 1]) {
+                num = i;
+                break;
+            }
+        }
+
+        ID3D11UnorderedAccessView** storages = num ? currentBindingState.graphicsStorageDescriptors.data() : nullptr;
+        deferredContext->OMSetRenderTargetsAndUnorderedAccessViews(D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL, nullptr, nullptr, 0, (uint32_t)num, storages, nullptr);
+    }
+}
+
 Result PipelineLayoutD3D11::Create(const PipelineLayoutDesc& pipelineLayoutDescInput) {
     PipelineLayoutDesc pipelineLayoutDesc = pipelineLayoutDescInput;
     pipelineLayoutDesc.shaderStages = GetEffectiveShaderStages(pipelineLayoutDesc.shaderStages);
@@ -147,151 +288,4 @@ Result PipelineLayoutD3D11::Create(const PipelineLayoutDesc& pipelineLayoutDescI
     }
 
     return Result::SUCCESS;
-}
-
-void PipelineLayoutD3D11::Bind(ID3D11DeviceContextBest* deferredContext) {
-    for (size_t i = 0; i < m_ConstantBuffers.size(); i++) {
-        const ConstantBuffer& cb = m_ConstantBuffers[i];
-
-        SET_CONSTANT_BUFFER(VS, StageBits::VERTEX_SHADER);
-        SET_CONSTANT_BUFFER(HS, StageBits::TESS_CONTROL_SHADER);
-        SET_CONSTANT_BUFFER(DS, StageBits::TESS_EVALUATION_SHADER);
-        SET_CONSTANT_BUFFER(GS, StageBits::GEOMETRY_SHADER);
-        SET_CONSTANT_BUFFER(PS, StageBits::FRAGMENT_SHADER);
-        SET_CONSTANT_BUFFER(CS, StageBits::COMPUTE_SHADER);
-    }
-
-    for (size_t i = 0; i < m_RootSamplers.size(); i++) {
-        const RootSampler& ss = m_RootSamplers[i];
-
-        SET_SAMPLER(VS, StageBits::VERTEX_SHADER);
-        SET_SAMPLER(HS, StageBits::TESS_CONTROL_SHADER);
-        SET_SAMPLER(DS, StageBits::TESS_EVALUATION_SHADER);
-        SET_SAMPLER(GS, StageBits::GEOMETRY_SHADER);
-        SET_SAMPLER(PS, StageBits::FRAGMENT_SHADER);
-        SET_SAMPLER(CS, StageBits::COMPUTE_SHADER);
-    }
-}
-
-void PipelineLayoutD3D11::SetRootConstants(ID3D11DeviceContextBest* deferredContext, const SetRootConstantsDesc& setRootConstantsDesc) const {
-    const ConstantBuffer& cb = m_ConstantBuffers[setRootConstantsDesc.rootConstantIndex];
-
-    deferredContext->UpdateSubresource(cb.buffer, 0, nullptr, setRootConstantsDesc.data, 0, 0);
-}
-
-void PipelineLayoutD3D11::SetDescriptorSet(BindPoint bindPoint, BindingState& currentBindingState, ID3D11DeviceContextBest* deferredContext, uint32_t setIndex, const DescriptorSetD3D11* descriptorSet, const DescriptorD3D11* descriptor, uint32_t bufferOffset) const {
-    bool isGraphics = bindPoint == BindPoint::GRAPHICS;
-    const BindingSet& bindingSet = m_BindingSets[setIndex];
-    bool isStorageRebindNeededInGraphics = false;
-
-    Scratch<uint8_t> scratch = NRI_ALLOCATE_SCRATCH(m_Device, uint8_t, bindingSet.descriptorNum * (sizeof(void*) + sizeof(uint32_t) * 2));
-    uint8_t* ptr = scratch;
-
-    void** descriptors = (void**)ptr;
-    ptr += bindingSet.descriptorNum * sizeof(void*);
-
-    uint32_t* constantFirst = (uint32_t*)ptr;
-    ptr += bindingSet.descriptorNum * sizeof(uint32_t);
-
-    uint32_t* rootConstantNum = (uint32_t*)ptr;
-
-    for (uint32_t j = bindingSet.startRange; j < bindingSet.endRange; j++) {
-        const BindingRange& bindingRange = m_BindingRanges[j];
-
-        uint32_t hasNonZeroOffset = 0;
-        uint32_t descriptorIndex = bindingRange.descriptorOffset;
-
-        for (uint32_t i = 0; i < bindingRange.descriptorNum; i++) {
-            if (descriptorSet)
-                descriptor = descriptorSet->GetDescriptor(descriptorIndex++);
-
-            if (descriptor) {
-                descriptors[i] = *descriptor;
-
-                if (bindingRange.descriptorType == DescriptorTypeDX11::CONSTANT) {
-                    const SubresourceInfo& subresourceInfo = descriptor->GetSubresourceInfo();
-
-                    uint32_t offset = (subresourceInfo.buffer.byteOffset + bufferOffset) >> 4;
-                    hasNonZeroOffset |= offset;
-
-                    constantFirst[i] = offset;
-                    rootConstantNum[i] = subresourceInfo.buffer.byteSize >> 4;
-                } else if (bindingRange.descriptorType == DescriptorTypeDX11::STORAGE)
-                    isStorageRebindNeededInGraphics |= currentBindingState.TrackSubresource_UnbindIfNeeded_PostponeGraphicsStorageBinding(deferredContext, descriptor->GetSubresourceInfo(), descriptor->IsBufferView(), *descriptor, bindingRange.baseSlot + i, isGraphics, true);
-                else if (bindingRange.descriptorType == DescriptorTypeDX11::RESOURCE)
-                    isStorageRebindNeededInGraphics |= currentBindingState.TrackSubresource_UnbindIfNeeded_PostponeGraphicsStorageBinding(deferredContext, descriptor->GetSubresourceInfo(), descriptor->IsBufferView(), *descriptor, bindingRange.baseSlot + i, isGraphics, false);
-            } else {
-                descriptors[i] = nullptr;
-                constantFirst[i] = 0;
-                rootConstantNum[i] = 0;
-            }
-        }
-
-        if (bindingRange.descriptorType == DescriptorTypeDX11::CONSTANT) {
-            if (hasNonZeroOffset) {
-                if (m_Device.GetVersion() < 1)
-                    NRI_REPORT_ERROR(&m_Device, "Constant buffers with non-zero offsets require 11.1+ feature level");
-
-                if (isGraphics) {
-                    SET_CONSTANT_BUFFERS1(VS, StageBits::VERTEX_SHADER);
-                    SET_CONSTANT_BUFFERS1(HS, StageBits::TESS_CONTROL_SHADER);
-                    SET_CONSTANT_BUFFERS1(DS, StageBits::TESS_EVALUATION_SHADER);
-                    SET_CONSTANT_BUFFERS1(GS, StageBits::GEOMETRY_SHADER);
-                    SET_CONSTANT_BUFFERS1(PS, StageBits::FRAGMENT_SHADER);
-                } else {
-                    SET_CONSTANT_BUFFERS1(CS, StageBits::COMPUTE_SHADER);
-                }
-            } else {
-                if (isGraphics) {
-                    SET_CONSTANT_BUFFERS(VS, StageBits::VERTEX_SHADER);
-                    SET_CONSTANT_BUFFERS(HS, StageBits::TESS_CONTROL_SHADER);
-                    SET_CONSTANT_BUFFERS(DS, StageBits::TESS_EVALUATION_SHADER);
-                    SET_CONSTANT_BUFFERS(GS, StageBits::GEOMETRY_SHADER);
-                    SET_CONSTANT_BUFFERS(PS, StageBits::FRAGMENT_SHADER);
-                } else {
-                    SET_CONSTANT_BUFFERS(CS, StageBits::COMPUTE_SHADER);
-                }
-            }
-        } else if (bindingRange.descriptorType == DescriptorTypeDX11::RESOURCE) {
-            if (isGraphics) {
-                SET_SHADER_RESOURCES(VS, StageBits::VERTEX_SHADER);
-                SET_SHADER_RESOURCES(HS, StageBits::TESS_CONTROL_SHADER);
-                SET_SHADER_RESOURCES(DS, StageBits::TESS_EVALUATION_SHADER);
-                SET_SHADER_RESOURCES(GS, StageBits::GEOMETRY_SHADER);
-                SET_SHADER_RESOURCES(PS, StageBits::FRAGMENT_SHADER);
-            } else {
-                SET_SHADER_RESOURCES(CS, StageBits::COMPUTE_SHADER);
-            }
-        } else if (bindingRange.descriptorType == DescriptorTypeDX11::SAMPLER) {
-            if (isGraphics) {
-                SET_SAMPLERS(VS, StageBits::VERTEX_SHADER);
-                SET_SAMPLERS(HS, StageBits::TESS_CONTROL_SHADER);
-                SET_SAMPLERS(DS, StageBits::TESS_EVALUATION_SHADER);
-                SET_SAMPLERS(GS, StageBits::GEOMETRY_SHADER);
-                SET_SAMPLERS(PS, StageBits::FRAGMENT_SHADER);
-            } else {
-                SET_SAMPLERS(CS, StageBits::COMPUTE_SHADER);
-            }
-        } else if (bindingRange.descriptorType == DescriptorTypeDX11::STORAGE) {
-            if (isGraphics)
-                isStorageRebindNeededInGraphics = true;
-            else if (IsShaderVisible(bindingRange.shaderStages, StageBits::COMPUTE_SHADER))
-                deferredContext->CSSetUnorderedAccessViews(bindingRange.baseSlot, bindingRange.descriptorNum, (ID3D11UnorderedAccessView**)descriptors, nullptr);
-        }
-    }
-
-    // UAVs are visible from any stage on DX11.1, but can be bound only to OM or CS
-    if (isStorageRebindNeededInGraphics) {
-        // Find last "non NULL" slot
-        size_t num = 0;
-        for (size_t i = currentBindingState.graphicsStorageDescriptors.size(); i > 0; i--) {
-            if (currentBindingState.graphicsStorageDescriptors[i - 1]) {
-                num = i;
-                break;
-            }
-        }
-
-        ID3D11UnorderedAccessView** storages = num ? currentBindingState.graphicsStorageDescriptors.data() : nullptr;
-        deferredContext->OMSetRenderTargetsAndUnorderedAccessViews(D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL, nullptr, nullptr, 0, (uint32_t)num, storages, nullptr);
-    }
 }

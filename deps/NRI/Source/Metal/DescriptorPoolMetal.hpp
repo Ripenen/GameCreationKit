@@ -55,6 +55,34 @@ Result DescriptorPoolMetal::Create(const DescriptorHeapDesc& desc) {
     return Create(pool);
 }
 
+uint64_t DescriptorPoolMetal::GetResourceHeapAddress() const {
+    return m_ResourceHeapAddress;
+}
+
+uint64_t DescriptorPoolMetal::GetSamplerHeapAddress() const {
+    return m_SamplerHeapAddress;
+}
+
+uint8_t* DescriptorPoolMetal::GetEntry(bool sampler, uint32_t index) const {
+    return (sampler ? m_SamplerEntries : m_ResourceEntries) + index * DESCRIPTOR_ENTRY_SIZE;
+}
+
+DeviceMetal& DescriptorPoolMetal::GetDevice() const {
+    return m_Device;
+}
+
+NRI_INLINE void DescriptorPoolMetal::SetDebugName(const char* name) {
+    NS::String* label = NS::String::alloc()->init(name, NS::UTF8StringEncoding);
+
+    if (m_ResourceHeap)
+        m_ResourceHeap->setLabel(label);
+
+    if (m_SamplerHeap)
+        m_SamplerHeap->setLabel(label);
+
+    label->release();
+}
+
 NRI_INLINE Result DescriptorPoolMetal::WriteResourceDescriptors(const WriteResourceDescriptorsDesc* descs, uint32_t num) {
     for (uint32_t i = 0; i < num; i++)
         ((const DescriptorMetal*)descs[i].resource)->WriteEntry(GetEntry(false, descs[i].descriptorIndex));
@@ -69,6 +97,14 @@ NRI_INLINE Result DescriptorPoolMetal::WriteSamplerDescriptors(const WriteSample
     return Result::SUCCESS;
 }
 
+NRI_INLINE void DescriptorPoolMetal::Reset() {
+    ExclusiveScope lock(m_Lock);
+
+    m_ResourceUsed = 0;
+    m_SamplerUsed = 0;
+    m_SetNum = 0;
+}
+
 NRI_INLINE Result DescriptorPoolMetal::AllocateDescriptorSets(const PipelineLayout& layout, uint32_t setIndex, DescriptorSet** sets, uint32_t instanceNum, uint32_t variableNum) {
     ExclusiveScope lock(m_Lock);
 
@@ -80,14 +116,15 @@ NRI_INLINE Result DescriptorPoolMetal::AllocateDescriptorSets(const PipelineLayo
 
     if (mapping.variableRange != UINT32_MAX) {
         const DescriptorRangeMappingMetal& variable = mapping.ranges[mapping.variableRange];
-
         if (variable.sampler)
             samplerNum = samplerNum - variable.descriptorNum + variableNum;
         else
             resourceNum = resourceNum - variable.descriptorNum + variableNum;
     }
 
-    if ((m_SetNum + instanceNum) > m_Sets.size() || (m_ResourceUsed + resourceNum * instanceNum) > m_ResourceCapacity || (m_SamplerUsed + samplerNum * instanceNum) > m_SamplerCapacity)
+    if ((m_SetNum + instanceNum) > m_Sets.size()
+        || (m_ResourceUsed + resourceNum * instanceNum) > m_ResourceCapacity
+        || (m_SamplerUsed + samplerNum * instanceNum) > m_SamplerCapacity)
         return Result::OUT_OF_MEMORY;
 
     // Since there is no "free" functionality allocation strategy is "linear grow"
@@ -101,40 +138,4 @@ NRI_INLINE Result DescriptorPoolMetal::AllocateDescriptorSets(const PipelineLayo
     }
 
     return Result::SUCCESS;
-}
-
-NRI_INLINE void DescriptorPoolMetal::Reset() {
-    ExclusiveScope lock(m_Lock);
-
-    m_ResourceUsed = 0;
-    m_SamplerUsed = 0;
-    m_SetNum = 0;
-}
-
-DeviceMetal& DescriptorPoolMetal::GetDevice() const {
-    return m_Device;
-}
-
-uint64_t DescriptorPoolMetal::GetResourceHeapAddress() const {
-    return m_ResourceHeapAddress;
-}
-
-uint64_t DescriptorPoolMetal::GetSamplerHeapAddress() const {
-    return m_SamplerHeapAddress;
-}
-
-uint8_t* DescriptorPoolMetal::GetEntry(bool sampler, uint32_t index) const {
-    return (sampler ? m_SamplerEntries : m_ResourceEntries) + index * DESCRIPTOR_ENTRY_SIZE;
-}
-
-NRI_INLINE void DescriptorPoolMetal::SetDebugName(const char* name) {
-    NS::String* label = NS::String::alloc()->init(name, NS::UTF8StringEncoding);
-
-    if (m_ResourceHeap)
-        m_ResourceHeap->setLabel(label);
-
-    if (m_SamplerHeap)
-        m_SamplerHeap->setLabel(label);
-
-    label->release();
 }

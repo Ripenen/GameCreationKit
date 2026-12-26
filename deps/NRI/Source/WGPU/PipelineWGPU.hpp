@@ -10,7 +10,7 @@ static bool IsSpirvBytecode(const ShaderDesc& shaderDesc) {
 }
 
 static uint32_t AddNonReadableDecorationsForWriteOnlyStorageImages(DeviceWGPU& device, const ShaderDesc& shaderDesc, uint32_t* patchedSpirv, uint32_t patchedSpirvMaxWordNum) {
-    // TODO: This patches SPIR-V to satisfy WGPU write-only storage texture rules. Prefer generating correct decorations in shaders.
+    // TODO: generate write-only storage texture decorations in the shader toolchain
     constexpr uint16_t OP_TYPE_IMAGE = 25;
     constexpr uint16_t OP_TYPE_POINTER = 32;
     constexpr uint16_t OP_VARIABLE = 59;
@@ -46,7 +46,7 @@ static uint32_t AddNonReadableDecorationsForWriteOnlyStorageImages(DeviceWGPU& d
         uint32_t instruction = spirv[word];
         uint16_t op = (uint16_t)(instruction & 0xFFFF);
         uint16_t wordCount = (uint16_t)(instruction >> 16);
-        if (!wordCount || word + wordCount > wordNum)
+        if (!wordCount || (word + wordCount) > wordNum)
             return 0;
 
         if (op == OP_DECORATE || op == OP_MEMBER_DECORATE || op == OP_DECORATE_ID)
@@ -100,6 +100,7 @@ static uint32_t AddNonReadableDecorationsForWriteOnlyStorageImages(DeviceWGPU& d
         return 0;
 
     memcpy(patchedSpirv, spirv, insertionWord * sizeof(uint32_t));
+
     uint32_t dstWord = insertionWord;
 
     for (uint32_t i = 0; i < storageImageVariableNum; i++) {
@@ -117,7 +118,7 @@ static uint32_t AddNonReadableDecorationsForWriteOnlyStorageImages(DeviceWGPU& d
 }
 
 static uint64_t GetVertexStreamStride(const VertexInputDesc& vertexInput, uint32_t streamIndex) {
-    // TODO: Compatibility fallback for older samples. Prefer explicit "VertexStreamDesc::stride" in sample code.
+    // Older samples omit the vertex stride
     uint64_t stride = 0;
 
     for (uint32_t i = 0; i < vertexInput.attributeNum; i++) {
@@ -154,42 +155,6 @@ PipelineWGPU::~PipelineWGPU() {
 
 bool PipelineWGPU::HasBindGroup(uint32_t bindGroupIndex) const {
     return GetDescriptorSetMapping(bindGroupIndex) != nullptr;
-}
-
-const DescriptorSetMappingWGPU* PipelineWGPU::GetDescriptorSetMapping(uint32_t bindGroupIndex) const {
-    for (const DescriptorSetMappingWGPU& mapping : m_SetMappings) {
-        if (mapping.bindGroupIndex == bindGroupIndex && mapping.layout)
-            return &mapping;
-    }
-
-    return nullptr;
-}
-
-WGPUShaderModule PipelineWGPU::CreateShaderModule(const ShaderDesc& shaderDesc) {
-    WGPUShaderModuleDescriptor desc = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
-
-    // TODO: Shader bytecode type is inferred from the SPIR-V magic header; everything else is treated as WGSL text.
-    if (!IsSpirvBytecode(shaderDesc)) {
-        WGPUShaderSourceWGSL wgsl = WGPU_SHADER_SOURCE_WGSL_INIT;
-        wgsl.code = {(const char*)shaderDesc.bytecode, (size_t)shaderDesc.size};
-        desc.nextInChain = &wgsl.chain;
-
-        return wgpuDeviceCreateShaderModule(m_Device, &desc);
-    }
-
-    const uint32_t* code = (const uint32_t*)shaderDesc.bytecode;
-    uint32_t wordNum = (uint32_t)(shaderDesc.size / sizeof(uint32_t));
-    uint32_t idBound = code[3];
-    Scratch<uint32_t> patchedSpirv = NRI_ALLOCATE_SCRATCH(m_Device, uint32_t, wordNum + idBound * 3);
-    uint32_t patchedWordNum = AddNonReadableDecorationsForWriteOnlyStorageImages(m_Device, shaderDesc, patchedSpirv, wordNum + idBound * 3);
-
-    WGPUShaderSourceSPIRV spirv = WGPU_SHADER_SOURCE_SPIRV_INIT;
-    spirv.codeSize = patchedWordNum ? patchedWordNum : wordNum;
-    spirv.code = patchedWordNum ? patchedSpirv : code;
-
-    desc.nextInChain = &spirv.chain;
-
-    return wgpuDeviceCreateShaderModule(m_Device, &desc);
 }
 
 Result PipelineWGPU::Create(const GraphicsPipelineDesc& graphicsPipelineDesc) {
@@ -233,8 +198,8 @@ Result PipelineWGPU::Create(const GraphicsPipelineDesc& graphicsPipelineDesc) {
     // Compact native layouts because wgpu-native does not support unused buffer slots
     if (vertexInput) {
         m_VertexBindingSlots.reserve(vertexInput->streamNum);
-        uint32_t attributeOffset = 0;
 
+        uint32_t attributeOffset = 0;
         for (uint32_t i = 0; i < vertexInput->streamNum; i++) {
             const VertexStreamDesc& in = vertexInput->streams[i];
             WGPUVertexBufferLayout& out = streams[m_VertexBindingSlots.size()];
@@ -301,6 +266,17 @@ Result PipelineWGPU::Create(const GraphicsPipelineDesc& graphicsPipelineDesc) {
     primitive.frontFace = GetFrontFace(graphicsPipelineDesc.rasterization.frontCounterClockwise);
     primitive.cullMode = GetCullMode(graphicsPipelineDesc.rasterization.cullMode);
 
+    bool isStrip = primitive.topology == WGPUPrimitiveTopology_LineStrip || primitive.topology == WGPUPrimitiveTopology_TriangleStrip;
+    if (isStrip) {
+        PrimitiveRestart primitiveRestart = graphicsPipelineDesc.inputAssembly.primitiveRestart;
+
+        if (primitiveRestart != PrimitiveRestart::DISABLED)
+            primitive.stripIndexFormat = primitiveRestart == PrimitiveRestart::INDICES_UINT32 ? WGPUIndexFormat_Uint32 : WGPUIndexFormat_Uint16;
+
+        // WebGPU always enables primitive restart for indexed strip draws
+        m_IsIndexedDrawSupported = primitiveRestart != PrimitiveRestart::DISABLED;
+    }
+
     WGPUDepthStencilState depthStencil = WGPU_DEPTH_STENCIL_STATE_INIT;
     if (graphicsPipelineDesc.outputMerger.depthStencilFormat != Format::UNKNOWN) {
         const OutputMergerDesc& outputMerger = graphicsPipelineDesc.outputMerger;
@@ -334,6 +310,7 @@ Result PipelineWGPU::Create(const GraphicsPipelineDesc& graphicsPipelineDesc) {
     m_RenderPipeline = wgpuDeviceCreateRenderPipeline(m_Device, &desc);
 
     wgpuShaderModuleRelease(vertexShader);
+
     if (fragmentShader)
         wgpuShaderModuleRelease(fragmentShader);
 
@@ -364,4 +341,39 @@ Result PipelineWGPU::Create(const ComputePipelineDesc& computePipelineDesc) {
     wgpuShaderModuleRelease(shader);
 
     return m_ComputePipeline ? Result::SUCCESS : Result::FAILURE;
+}
+
+const DescriptorSetMappingWGPU* PipelineWGPU::GetDescriptorSetMapping(uint32_t bindGroupIndex) const {
+    for (const DescriptorSetMappingWGPU& mapping : m_SetMappings) {
+        if (mapping.bindGroupIndex == bindGroupIndex && mapping.layout)
+            return &mapping;
+    }
+
+    return nullptr;
+}
+
+WGPUShaderModule PipelineWGPU::CreateShaderModule(const ShaderDesc& shaderDesc) {
+    WGPUShaderModuleDescriptor desc = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+
+    if (!IsSpirvBytecode(shaderDesc)) {
+        WGPUShaderSourceWGSL wgsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+        wgsl.code = {(const char*)shaderDesc.bytecode, (size_t)shaderDesc.size};
+        desc.nextInChain = &wgsl.chain;
+
+        return wgpuDeviceCreateShaderModule(m_Device, &desc);
+    }
+
+    const uint32_t* code = (const uint32_t*)shaderDesc.bytecode;
+    uint32_t wordNum = (uint32_t)(shaderDesc.size / sizeof(uint32_t));
+    uint32_t idBound = code[3];
+    Scratch<uint32_t> patchedSpirv = NRI_ALLOCATE_SCRATCH(m_Device, uint32_t, wordNum + idBound * 3);
+    uint32_t patchedWordNum = AddNonReadableDecorationsForWriteOnlyStorageImages(m_Device, shaderDesc, patchedSpirv, wordNum + idBound * 3);
+
+    WGPUShaderSourceSPIRV spirv = WGPU_SHADER_SOURCE_SPIRV_INIT;
+    spirv.codeSize = patchedWordNum ? patchedWordNum : wordNum;
+    spirv.code = patchedWordNum ? patchedSpirv : code;
+
+    desc.nextInChain = &spirv.chain;
+
+    return wgpuDeviceCreateShaderModule(m_Device, &desc);
 }

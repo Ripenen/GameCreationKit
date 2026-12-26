@@ -39,9 +39,11 @@ typedef uint32_t DXGI_FORMAT;
 #include "Extensions/NRIDeviceCreation.h"
 #include "Extensions/NRIHelper.h"
 #include "Extensions/NRIImgui.h"
+#include "Extensions/NRILegacy.h"
 #include "Extensions/NRILowLatency.h"
 #include "Extensions/NRIMeshShader.h"
 #include "Extensions/NRIRayTracing.h"
+#include "Extensions/NRISparse.h"
 #include "Extensions/NRIStreamer.h"
 #include "Extensions/NRISwapChain.h"
 #include "Extensions/NRIUpscaler.h"
@@ -171,28 +173,6 @@ struct IUnknown;
 
 template <typename T>
 struct ComPtr {
-    inline ComPtr(T* lComPtr = nullptr)
-        : m_ComPtr(lComPtr) {
-        static_assert(std::is_base_of<IUnknown, T>::value, "T needs to be IUnknown based");
-
-        if (m_ComPtr)
-            m_ComPtr->AddRef();
-    }
-
-    inline ComPtr(const ComPtr<T>& lComPtrObj) {
-        static_assert(std::is_base_of<IUnknown, T>::value, "T needs to be IUnknown based");
-
-        m_ComPtr = lComPtrObj.m_ComPtr;
-
-        if (m_ComPtr)
-            m_ComPtr->AddRef();
-    }
-
-    inline ComPtr(ComPtr<T>&& lComPtrObj) {
-        m_ComPtr = lComPtrObj.m_ComPtr;
-        lComPtrObj.m_ComPtr = nullptr;
-    }
-
     inline T* operator=(T* lComPtr) {
         if (m_ComPtr)
             m_ComPtr->Release();
@@ -217,25 +197,14 @@ struct ComPtr {
         return m_ComPtr;
     }
 
-    inline ~ComPtr() {
-        if (m_ComPtr) {
-            m_ComPtr->Release();
-            m_ComPtr = nullptr;
-        }
-    }
-
     inline T** operator&() {
-        // The assert on operator& usually indicates a bug. Could be a potential memory leak.
-        // If this really what is needed, however, use GetInterface() explicitly.
+        // Overwriting a live pointer would leak its reference. Use "GetInterface()" for direct access
         assert(m_ComPtr == nullptr);
+
         return &m_ComPtr;
     }
 
     inline operator T*() const {
-        return m_ComPtr;
-    }
-
-    inline T* GetInterface() const {
         return m_ComPtr;
     }
 
@@ -261,6 +230,39 @@ struct ComPtr {
 
     inline bool operator==(T* lComPtr) const {
         return m_ComPtr == lComPtr;
+    }
+
+    inline T* GetInterface() const {
+        return m_ComPtr;
+    }
+
+    inline ComPtr(T* lComPtr = nullptr)
+        : m_ComPtr(lComPtr) {
+        static_assert(std::is_base_of<IUnknown, T>::value, "T needs to be IUnknown based");
+
+        if (m_ComPtr)
+            m_ComPtr->AddRef();
+    }
+
+    inline ComPtr(const ComPtr<T>& lComPtrObj) {
+        static_assert(std::is_base_of<IUnknown, T>::value, "T needs to be IUnknown based");
+
+        m_ComPtr = lComPtrObj.m_ComPtr;
+
+        if (m_ComPtr)
+            m_ComPtr->AddRef();
+    }
+
+    inline ComPtr(ComPtr<T>&& lComPtrObj) {
+        m_ComPtr = lComPtrObj.m_ComPtr;
+        lComPtrObj.m_ComPtr = nullptr;
+    }
+
+    inline ~ComPtr() {
+        if (m_ComPtr) {
+            m_ComPtr->Release();
+            m_ComPtr = nullptr;
+        }
     }
 
 protected:
@@ -299,14 +301,14 @@ protected:
     }
 
 #define NRI_RETURN_ON_BAD_VKRESULT(deviceBase, vkResult, funcName) \
-    if (vkResult < 0) { \
+    if (vkResult < 0 || vkResult == VK_TIMEOUT || vkResult == VK_NOT_READY) { \
         Result _result = GetResultFromVkResult(vkResult); \
         (deviceBase)->ReportMessage(Message::ERROR, _result, __FILE__, __LINE__, funcName "(): failed, result = 0x%08X (%d)!", vkResult, vkResult); \
         return _result; \
     }
 
 #define NRI_RETURN_VOID_ON_BAD_VKRESULT(deviceBase, vkResult, funcName) \
-    if (vkResult < 0) { \
+    if (vkResult < 0 || vkResult == VK_TIMEOUT || vkResult == VK_NOT_READY) { \
         Result _result = GetResultFromVkResult(vkResult); \
         (deviceBase)->ReportMessage(Message::ERROR, _result, __FILE__, __LINE__, funcName "(): failed, result = 0x%08X (%d)!", vkResult, vkResult); \
         return; \
@@ -370,25 +372,26 @@ constexpr uint64_t MAX_CACHED_HOST_COPY_RESOURCE_SIZE = 64 * 1024 * 1024;
 template <typename T>
 class Scratch {
 public:
-    Scratch(const AllocationCallbacks& allocator, T* mem, size_t num)
-        : m_Allocator(allocator)
-        , m_Mem(mem)
-        , m_Num(num) {
-        m_IsHeap = (num * sizeof(T) + alignof(T)) > NRI_MAX_STACK_ALLOC_SIZE;
-    }
-
-    ~Scratch() {
-        if (m_IsHeap)
-            m_Allocator.Free(m_Allocator.userArg, m_Mem);
-    }
-
     inline operator T*() const {
         return m_Mem;
     }
 
     inline T& operator[](size_t i) const {
         assert(i < m_Num);
+
         return m_Mem[i];
+    }
+
+    inline Scratch(const AllocationCallbacks& allocator, T* mem, size_t num)
+        : m_Allocator(allocator)
+        , m_Mem(mem)
+        , m_Num(num) {
+        m_IsHeap = (num * sizeof(T) + alignof(T)) > NRI_MAX_STACK_ALLOC_SIZE;
+    }
+
+    inline ~Scratch() {
+        if (m_IsHeap)
+            m_Allocator.Free(m_Allocator.userArg, m_Mem);
     }
 
 private:
@@ -420,10 +423,12 @@ static inline void NRI_CALL DestroySharedHandle(SharedHandle& sharedHandle) {
         case SharedHandleType::D3D12_RESOURCE:
         case SharedHandleType::D3D12_FENCE:
             CloseHandle((HANDLE)sharedHandle.handle);
+
             break;
 #else
         case SharedHandleType::OPAQUE_FD:
             close((int)(intptr_t)sharedHandle.handle);
+
             break;
 #endif
         default:
@@ -438,13 +443,17 @@ static inline T Align(T x, size_t alignment) {
     return (T)((size_t(x) + alignment - 1) & ~(alignment - 1));
 }
 
+template <typename T>
+static inline T AlignDown(T x, uint64_t alignment) {
+    return (T)(uint64_t(x) & ~(alignment - 1));
+}
+
 // FNV-1a
 constexpr uint64_t FNV_INIT = 0xCBF29CE484222325ull;
 constexpr uint64_t FNV_PRIME = 0x100000001B3ull;
 
 static inline uint64_t Fnv1a64(uint64_t hash, const void* data, size_t size) {
     const uint8_t* bytes = (const uint8_t*)data;
-
     for (size_t i = 0; i < size; i++) {
         hash ^= bytes[i];
         hash *= FNV_PRIME;
@@ -457,10 +466,10 @@ static inline void CopyTextureData(void* dstData, uint64_t dstRowPitch, uint64_t
     uint8_t* dst = (uint8_t*)dstData;
     const uint8_t* src = (const uint8_t*)srcData;
     uint64_t sliceSize = rowSize * rowNum;
-
     if (dstRowPitch == rowSize && srcRowPitch == rowSize) {
         if (dstSlicePitch == sliceSize && srcSlicePitch == sliceSize) {
             memcpy(dst, src, (size_t)(sliceSize * sliceNum));
+
             return;
         }
 
@@ -508,8 +517,8 @@ static inline T* Allocate(const AllocationCallbacks& allocationCallbacks, Args&&
 template <typename T>
 static inline void Destroy(const AllocationCallbacks& allocationCallbacks, T* object) {
     if (object) {
-        // FIXED BY AI: Preserve callbacks before destruction invalidates object-backed references.
-        const AllocationCallbacks allocationCallbacksCopy = allocationCallbacks;
+        // Preserve callbacks before destruction invalidates object-backed references
+        AllocationCallbacks allocationCallbacksCopy = allocationCallbacks;
         object->~T();
         allocationCallbacksCopy.Free(allocationCallbacksCopy.userArg, object);
     }
@@ -530,7 +539,7 @@ template <typename Implementation, typename Interface, typename... Args>
     return result;
 }
 
-constexpr uint64_t MsToUs(uint32_t x) {
+constexpr uint64_t MsToNs(uint32_t x) {
     return x * 1000000ull;
 }
 
@@ -550,34 +559,34 @@ struct StdAllocator {
     typedef std::true_type propagate_on_container_move_assignment;
     typedef std::false_type is_always_equal;
 
-    StdAllocator(const AllocationCallbacks& allocationCallbacks)
-        : m_Interface(allocationCallbacks) {
-    }
-
-    StdAllocator(const StdAllocator<T>& allocator)
-        : m_Interface(allocator.GetInterface()) {
-    }
-
-    template <class U>
-    StdAllocator(const StdAllocator<U>& allocator)
-        : m_Interface(allocator.GetInterface()) {
-    }
-
-    StdAllocator<T>& operator=(const StdAllocator<T>& allocator) {
+    inline StdAllocator<T>& operator=(const StdAllocator<T>& allocator) {
         m_Interface = allocator.GetInterface();
         return *this;
     }
 
-    T* allocate(size_t n) noexcept {
+    inline T* allocate(size_t n) noexcept {
         return (T*)m_Interface.Allocate(m_Interface.userArg, n * sizeof(T), alignof(T));
     }
 
-    void deallocate(T* memory, size_t) noexcept {
+    inline void deallocate(T* memory, size_t) noexcept {
         m_Interface.Free(m_Interface.userArg, memory);
     }
 
-    const AllocationCallbacks& GetInterface() const {
+    inline const AllocationCallbacks& GetInterface() const {
         return m_Interface;
+    }
+
+    inline StdAllocator(const AllocationCallbacks& allocationCallbacks)
+        : m_Interface(allocationCallbacks) {
+    }
+
+    inline StdAllocator(const StdAllocator<T>& allocator)
+        : m_Interface(allocator.GetInterface()) {
+    }
+
+    template <class U>
+    inline StdAllocator(const StdAllocator<U>& allocator)
+        : m_Interface(allocator.GetInterface()) {
     }
 
     template <typename U>
@@ -665,6 +674,44 @@ static inline Dim_t GetDimension(GraphicsAPI api, const TextureDesc& textureDesc
     return dim;
 }
 
+static inline void GetPlaneLayout(Format format, PlaneBits planes, uint32_t& stride, uint32_t& blockWidth, uint32_t& blockHeight) {
+    stride = GetFormatProps(format).stride;
+    blockWidth = GetFormatProps(format).blockWidth;
+    blockHeight = GetFormatProps(format).blockHeight;
+
+    if (format == Format::NV12_UNORM) {
+        stride = (planes & PlaneBits::PLANE_1) ? 2 : 1;
+        blockWidth = 1;
+        blockHeight = 1;
+    } else if (format == Format::P010_UNORM || format == Format::P016_UNORM) {
+        stride = (planes & PlaneBits::PLANE_1) ? 4 : 2;
+        blockWidth = 1;
+        blockHeight = 1;
+    } else if (planes == PlaneBits::STENCIL && GetFormatProps(format).isStencil)
+        stride = 1; // buffer texels of the stencil aspect are 8-bit
+    else if (planes == PlaneBits::DEPTH && GetFormatProps(format).isStencil)
+        stride = 4; // buffer texels of the depth aspect of a depth-stencil format don't include stencil
+}
+
+static inline uint32_t GetPlaneDivisor(Format format, PlaneBits planes) {
+    return ((planes & PlaneBits::PLANE_1) && (format == Format::NV12_UNORM || format == Format::P010_UNORM || format == Format::P016_UNORM)) ? 2u : 1u;
+}
+
+static inline void GetTextureRegionRowLayout(GraphicsAPI api, const TextureDesc& textureDesc, const TextureRegionDesc& region, uint64_t& rowPitch, uint32_t& rowNum) {
+    uint32_t stride = 0;
+    uint32_t blockWidth = 0;
+    uint32_t blockHeight = 0;
+    GetPlaneLayout(textureDesc.format, region.planes, stride, blockWidth, blockHeight);
+
+    uint32_t planeDivisor = GetPlaneDivisor(textureDesc.format, region.planes);
+
+    // Buffer transfers use full-image coordinates, while each row stores only the selected plane
+    uint32_t width = (region.width == WHOLE_SIZE ? GetDimension(api, textureDesc, 0, region.mipOffset) : region.width) / planeDivisor;
+    uint32_t height = (region.height == WHOLE_SIZE ? GetDimension(api, textureDesc, 1, region.mipOffset) : region.height) / planeDivisor;
+    rowPitch = uint64_t((width + blockWidth - 1) / blockWidth) * stride;
+    rowNum = (height + blockHeight - 1) / blockHeight;
+}
+
 static inline bool IsDepthBiasEnabled(const DepthBiasDesc& depthBiasDesc) {
     return depthBiasDesc.constant != 0.0f || depthBiasDesc.slope != 0.0f;
 }
@@ -675,6 +722,19 @@ static inline bool IsDepthReadOnly(Layout layout) {
 
 static inline bool IsStencilReadOnly(Layout layout) {
     return layout == Layout::DEPTH_STENCIL_READONLY || layout == Layout::DEPTH_ATTACHMENT_STENCIL_READONLY;
+}
+
+// D3D render target clears take numeric floats even for integer formats
+static inline Color32f GetRenderTargetClearColorD3D(Format format, const Color& color) {
+    const FormatProps& formatProps = GetFormatProps(format);
+
+    if (!formatProps.isInteger)
+        return color.f;
+
+    if (formatProps.isSigned)
+        return {(float)color.i.x, (float)color.i.y, (float)color.i.z, (float)color.i.w};
+
+    return {(float)color.ui.x, (float)color.ui.y, (float)color.ui.z, (float)color.ui.w};
 }
 
 constexpr std::array<Layout, (size_t)TextureView::MAX_NUM> g_TextureViewLayouts = {
@@ -694,6 +754,9 @@ NRI_VALIDATE_ARRAY(g_TextureViewLayouts);
 static inline TextureViewDesc FixTextureViewDesc(const TextureViewDesc& textureViewDesc, const TextureDesc& textureDesc) {
     TextureViewDesc desc = textureViewDesc;
     desc.format = desc.format == Format::UNKNOWN ? textureDesc.format : desc.format;
+
+    if (desc.type > TextureView::TEXTURE_CUBE_ARRAY)
+        desc.mipNum = 1;
 
     return desc;
 }
@@ -717,9 +780,8 @@ static inline Layout GetTextureViewLayout(const TextureViewDesc& desc) {
 
     const FormatProps& formatProps = GetFormatProps(desc.format);
     if (formatProps.isDepth || formatProps.isStencil) {
-        const bool depthReadOnly = desc.planes != PlaneBits::ALL && !(desc.planes & PlaneBits::DEPTH);
-        const bool stencilReadOnly = desc.planes != PlaneBits::ALL && !(desc.planes & PlaneBits::STENCIL);
-
+        bool depthReadOnly = desc.planes != PlaneBits::ALL && !(desc.planes & PlaneBits::DEPTH);
+        bool stencilReadOnly = desc.planes != PlaneBits::ALL && !(desc.planes & PlaneBits::STENCIL);
         if (depthReadOnly && stencilReadOnly)
             layout = Layout::DEPTH_STENCIL_READONLY;
         else if (depthReadOnly)
@@ -753,7 +815,11 @@ void ConvertWcharToChar(const wchar_t* in, char* out, size_t outLen);
 struct DeviceBase;
 
 static inline Result GetDisplayRefreshInfoResult(const DisplayRefreshInfo& info) {
-    if (info.nominalRefreshRate || info.minRefreshRate || info.maxRefreshRate || info.refreshMode != DisplayRefreshMode::UNKNOWN || info.variableRefreshSupport != VariableRefreshSupport::UNKNOWN)
+    if (info.nominalRefreshRate
+        || info.minRefreshRate
+        || info.maxRefreshRate
+        || info.refreshMode != DisplayRefreshMode::UNKNOWN
+        || info.variableRefreshSupport != VariableRefreshSupport::UNKNOWN)
         return Result::SUCCESS;
 
     return Result::UNSUPPORTED;
@@ -814,10 +880,10 @@ static inline QueueType TrySelectPreferredQueueType(const QueueFamilyProps& prop
     constexpr uint32_t MAX_MINOR_SCORE = 11;
     constexpr uint32_t PREFERENCE_SCORE = ((QUEUE_COUNT_CAP * QUEUE_COUNT_WEIGHT + MAX_MINOR_SCORE) / 1000 + 1) * 1000;
     constexpr uint32_t MAJOR_SCORE = PREFERENCE_SCORE * 2;
-    const uint32_t queueCountScore = QUEUE_COUNT_WEIGHT * std::min(props.queueCount, QUEUE_COUNT_CAP);
+    uint32_t queueCountScore = QUEUE_COUNT_WEIGHT * std::min(props.queueCount, QUEUE_COUNT_CAP);
 
     { // Prefer graphics+compute, then more queues, then other features
-        // VK permits transfer commands on graphics queues without "VK_QUEUE_TRANSFER_BIT". Scoring "props.copy" would reward an optional reported bit, not additional copy capability
+        // Graphics queues support transfers even if Vulkan omits "VK_QUEUE_TRANSFER_BIT"
         size_t index = (size_t)QueueType::GRAPHICS;
         uint32_t score = ((props.graphics ? MAJOR_SCORE : 0)
             + (props.compute ? PREFERENCE_SCORE : 0)
@@ -923,6 +989,97 @@ static inline Uid_t ConstructUid(uint8_t luid[8], uint8_t uuid[16], bool isLuidV
 }
 
 #endif
+
+static inline Result CalculateShaderBindingTableLayout(const DeviceDesc& deviceDesc, const ShaderBindingTableDesc& desc, ShaderBindingTableLayout& layout) {
+    if (!deviceDesc.tiers.rayTracing)
+        return Result::UNSUPPORTED;
+
+    if (desc.recordDataSize % 4 || desc.recordDataSize > deviceDesc.shaderStage.rayTracing.shaderRecordMaxSize)
+        return Result::INVALID_ARGUMENT;
+
+    auto align = [](uint64_t size, uint64_t alignment) {
+        return (size + alignment - 1) & ~(alignment - 1);
+    };
+
+    uint64_t stride = align(uint64_t(deviceDesc.shaderStage.rayTracing.shaderGroupIdentifierSize) + desc.recordDataSize, deviceDesc.memoryAlignment.shaderRecord);
+    uint64_t alignment = deviceDesc.memoryAlignment.shaderBindingTableOffset;
+    if (stride > deviceDesc.shaderStage.rayTracing.shaderBindingTableMaxStride)
+        return Result::INVALID_ARGUMENT;
+
+    ShaderBindingTableLayout result = {};
+    ShaderTableLayout* tables[] = {&result.raygen, &result.miss, &result.hit, &result.callable};
+    uint32_t counts[] = {1, desc.miss.recordNum, desc.hit.recordNum, desc.callable.recordNum};
+
+    for (uint32_t i = 0; i < GetCountOf(tables); i++) {
+        if (!counts[i])
+            continue;
+
+        if (result.size > UINT64_MAX - (alignment - 1))
+            return Result::INVALID_ARGUMENT;
+
+        uint64_t offset = align(result.size, alignment);
+        uint64_t size = counts[i] * stride;
+        if (size > UINT64_MAX - offset)
+            return Result::INVALID_ARGUMENT;
+
+        *tables[i] = {offset, size, stride};
+        result.size = offset + size;
+    }
+
+    if (result.size > UINT64_MAX - (alignment - 1))
+        return Result::INVALID_ARGUMENT;
+
+    result.size = align(result.size, alignment);
+    layout = result;
+
+    return Result::SUCCESS;
+}
+
+template <typename T>
+static inline Result WriteShaderBindingTableData(const T& pipeline, const ShaderBindingTableDesc& desc, uint64_t dstSize, void* dst) {
+    const DeviceDesc& deviceDesc = pipeline.GetDevice().GetDesc();
+    ShaderBindingTableLayout layout = {};
+    Result result = CalculateShaderBindingTableLayout(deviceDesc, desc, layout);
+    if (result != Result::SUCCESS)
+        return result;
+
+    if (!dst || dstSize < layout.size || layout.size > SIZE_MAX)
+        return Result::INVALID_ARGUMENT;
+
+    const ShaderTableDesc tables[] = {{&desc.raygen, 1}, desc.miss, desc.hit, desc.callable};
+    const ShaderTableLayout regions[] = {layout.raygen, layout.miss, layout.hit, layout.callable};
+
+    for (const ShaderTableDesc& table : tables) {
+        if (table.recordNum && !table.records)
+            return Result::INVALID_ARGUMENT;
+    }
+
+    uint32_t identifierSize = deviceDesc.shaderStage.rayTracing.shaderGroupIdentifierSize;
+    uint32_t previousShaderGroupIndex = 0;
+    const uint8_t* previousIdentifier = nullptr;
+
+    for (uint32_t i = 0; i < GetCountOf(tables); i++) {
+        for (uint32_t j = 0; j < tables[i].recordNum; j++) {
+            const ShaderRecord& record = tables[i].records[j];
+            uint8_t* data = (uint8_t*)dst + regions[i].offset + j * regions[i].stride;
+            if (previousIdentifier && record.shaderGroupIndex == previousShaderGroupIndex)
+                memcpy(data, previousIdentifier, identifierSize);
+            else {
+                result = pipeline.WriteShaderGroupIdentifiers(record.shaderGroupIndex, 1, identifierSize, data);
+                if (result != Result::SUCCESS)
+                    return result;
+
+                previousShaderGroupIndex = record.shaderGroupIndex;
+                previousIdentifier = data;
+            }
+
+            if (desc.recordDataSize && record.data)
+                memcpy(data + identifierSize, record.data, desc.recordDataSize);
+        }
+    }
+
+    return Result::SUCCESS;
+}
 
 } // namespace nri
 

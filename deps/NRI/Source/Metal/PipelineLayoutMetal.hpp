@@ -103,6 +103,34 @@ PipelineLayoutMetal::~PipelineLayoutMetal() {
         Destroy(sampler);
 }
 
+bool PipelineLayoutMetal::IsDrawParametersEmulationEnabled() const {
+    return m_DrawParametersOffset != UINT32_MAX;
+}
+
+bool PipelineLayoutMetal::IsDrawIndexEmulationEnabled() const {
+    return m_DrawIndexOffset != UINT32_MAX;
+}
+
+void PipelineLayoutMetal::InitRootData(void* data) const {
+    if (m_RootDataSize)
+        memset(data, 0, m_RootDataSize);
+
+    if (m_RootSamplerBuffer) {
+        uint64_t address = m_RootSamplerBuffer->gpuAddress();
+        memcpy((uint8_t*)data + m_RootSamplerOffset, &address, sizeof(address));
+    }
+}
+
+void PipelineLayoutMetal::WriteSetPointers(void* data, uint32_t index, const DescriptorSetMetal& set) const {
+    uint64_t addresses[] = {set.GetResourceAddress(), set.GetSamplerAddress()};
+
+    for (uint32_t i = 0; i < 2; i++) {
+        uint32_t offset = m_SetOffsets[index * 2 + i];
+        if (offset != UINT32_MAX)
+            memcpy((uint8_t*)data + offset, &addresses[i], sizeof(uint64_t));
+    }
+}
+
 Result PipelineLayoutMetal::Create(const PipelineLayoutDesc& pipelineLayoutDesc) {
     PipelineLayoutDesc desc = pipelineLayoutDesc;
     desc.shaderStages = GetEffectiveShaderStages(desc.shaderStages);
@@ -128,7 +156,7 @@ Result PipelineLayoutMetal::Create(const PipelineLayoutDesc& pipelineLayoutDesc)
 
     // Draw emulation constants precede application root constants in both native and converted layouts.
     // They exist only if the corresponding "PipelineLayoutBits" are requested, regardless of the build configuration
-    const bool vertexStage = (desc.shaderStages & StageBits::VERTEX_SHADER) != 0;
+    bool vertexStage = (desc.shaderStages & StageBits::VERTEX_SHADER) != 0;
 
     if ((desc.flags & PipelineLayoutBits::ENABLE_DRAW_PARAMETERS_EMULATION) && vertexStage) {
         m_DrawParametersOffset = offset;
@@ -183,6 +211,7 @@ Result PipelineLayoutMetal::Create(const PipelineLayoutDesc& pipelineLayoutDesc)
 
     for (uint32_t i = 0; i < desc.descriptorSetNum; i++) {
         m_Sets.emplace_back(m_Device.GetStdAllocator());
+
         DescriptorSetMappingMetal& mapping = m_Sets.back();
         const DescriptorSetDesc& set = desc.descriptorSets[i];
 
@@ -222,7 +251,7 @@ Result PipelineLayoutMetal::Create(const PipelineLayoutDesc& pipelineLayoutDesc)
             bool present = false;
 
 #if NRI_ENABLE_METAL_SHADER_CONVERTER
-            const size_t first = ranges.size();
+            size_t first = ranges.size();
 #endif
 
             for (uint32_t j = 0; j < set.rangeNum; j++) {
@@ -275,13 +304,12 @@ Result PipelineLayoutMetal::Create(const PipelineLayoutDesc& pipelineLayoutDesc)
         m_Device.AddResidency(m_RootSamplerBuffer);
 
 #if NRI_ENABLE_METAL_SHADER_CONVERTER
-        const size_t first = ranges.size();
+        size_t first = ranges.size();
 #endif
 
         for (uint32_t i = 0; i < desc.rootSamplerNum; i++) {
             DescriptorMetal* sampler = nullptr;
             Result result = m_Device.CreateImplementation<DescriptorMetal>(sampler, desc.rootSamplers[i].desc);
-
             if (result != Result::SUCCESS)
                 return result;
 
@@ -315,8 +343,7 @@ Result PipelineLayoutMetal::Create(const PipelineLayoutDesc& pipelineLayoutDesc)
 
     m_RootSignatureFlags = (IRRootSignatureFlags)flags;
 
-    const IRVersionedRootSignatureDescriptor root = GetRootSignatureDesc();
-
+    IRVersionedRootSignatureDescriptor root = GetRootSignatureDesc();
     IRError* error = nullptr;
     m_RootSignature = IRRootSignatureCreateFromDescriptor(&root, &error);
 
@@ -332,16 +359,8 @@ Result PipelineLayoutMetal::Create(const PipelineLayoutDesc& pipelineLayoutDesc)
     return Result::SUCCESS;
 }
 
-DeviceMetal& PipelineLayoutMetal::GetDevice() const {
-    return m_Device;
-}
-
 uint64_t PipelineLayoutMetal::GetRootSignatureHash() const {
     return m_RootSignatureHash;
-}
-
-const Vector<RootArgumentMetal>& PipelineLayoutMetal::GetRootArguments() const {
-    return m_RootArguments;
 }
 
 uint32_t PipelineLayoutMetal::GetRootDataSize() const {
@@ -364,65 +383,19 @@ uint32_t PipelineLayoutMetal::GetDrawIndexOffset() const {
     return m_DrawIndexOffset;
 }
 
-bool PipelineLayoutMetal::IsDrawParametersEmulationEnabled() const {
-    return m_DrawParametersOffset != UINT32_MAX;
+DeviceMetal& PipelineLayoutMetal::GetDevice() const {
+    return m_Device;
 }
-
-bool PipelineLayoutMetal::IsDrawIndexEmulationEnabled() const {
-    return m_DrawIndexOffset != UINT32_MAX;
-}
-
-const DescriptorSetMappingMetal& PipelineLayoutMetal::GetDescriptorSetMapping(uint32_t index) const {
-    return m_Sets[index];
-}
-
-void PipelineLayoutMetal::InitRootData(void* data) const {
-    if (m_RootDataSize)
-        memset(data, 0, m_RootDataSize);
-
-    if (m_RootSamplerBuffer) {
-        uint64_t address = m_RootSamplerBuffer->gpuAddress();
-        memcpy((uint8_t*)data + m_RootSamplerOffset, &address, sizeof(address));
-    }
-}
-
-void PipelineLayoutMetal::WriteSetPointers(void* data, uint32_t index, const DescriptorSetMetal& set) const {
-    const uint64_t addresses[] = {set.GetResourceAddress(), set.GetSamplerAddress()};
-
-    for (uint32_t i = 0; i < 2; i++) {
-        uint32_t offset = m_SetOffsets[index * 2 + i];
-
-        if (offset != UINT32_MAX)
-            memcpy((uint8_t*)data + offset, &addresses[i], sizeof(uint64_t));
-    }
-}
-
-#if NRI_ENABLE_METAL_SHADER_CONVERTER
-IRVersionedRootSignatureDescriptor PipelineLayoutMetal::GetRootSignatureDesc() const {
-    IRVersionedRootSignatureDescriptor root = {};
-    root.version = IRRootSignatureVersion_1_1;
-    root.desc_1_1.NumParameters = (uint32_t)m_RootParameters.size();
-    root.desc_1_1.pParameters = const_cast<IRRootParameter1*>(m_RootParameters.data()); // not modified
-    root.desc_1_1.Flags = m_RootSignatureFlags;
-
-    return root;
-}
-
-NRI_INLINE IRRootSignature* PipelineLayoutMetal::GetRootSignature() const {
-    return m_RootSignature;
-}
-
-#endif
 
 NRI_INLINE Result PipelineLayoutMetal::GetRootSignature(char* json, uint64_t& size) const {
 #if NRI_ENABLE_METAL_SHADER_CONVERTER
-    const IRVersionedRootSignatureDescriptor root = GetRootSignatureDesc();
+    IRVersionedRootSignatureDescriptor root = GetRootSignatureDesc();
     const char* string = IRVersionedRootSignatureDescriptorCopyJSONString(&root);
 
     if (!string)
         return Result::FAILURE;
 
-    const uint64_t length = strlen(string) + 1;
+    uint64_t length = strlen(string) + 1;
     Result result = Result::SUCCESS;
 
     if (json) {
@@ -447,3 +420,29 @@ NRI_INLINE Result PipelineLayoutMetal::GetRootSignature(char* json, uint64_t& si
     return Result::SUCCESS;
 #endif
 }
+
+#if NRI_ENABLE_METAL_SHADER_CONVERTER
+NRI_INLINE IRRootSignature* PipelineLayoutMetal::GetRootSignature() const {
+    return m_RootSignature;
+}
+#endif
+
+const Vector<RootArgumentMetal>& PipelineLayoutMetal::GetRootArguments() const {
+    return m_RootArguments;
+}
+
+const DescriptorSetMappingMetal& PipelineLayoutMetal::GetDescriptorSetMapping(uint32_t index) const {
+    return m_Sets[index];
+}
+
+#if NRI_ENABLE_METAL_SHADER_CONVERTER
+IRVersionedRootSignatureDescriptor PipelineLayoutMetal::GetRootSignatureDesc() const {
+    IRVersionedRootSignatureDescriptor root = {};
+    root.version = IRRootSignatureVersion_1_1;
+    root.desc_1_1.NumParameters = (uint32_t)m_RootParameters.size();
+    root.desc_1_1.pParameters = const_cast<IRRootParameter1*>(m_RootParameters.data()); // not modified
+    root.desc_1_1.Flags = m_RootSignatureFlags;
+
+    return root;
+}
+#endif

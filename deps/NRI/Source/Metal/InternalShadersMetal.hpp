@@ -50,7 +50,6 @@ InternalShadersMetal::InternalShadersMetal(DeviceMetal& device)
 InternalShadersMetal::~InternalShadersMetal() {
     for (std::atomic<MTL::ComputePipelineState*>& kernel : m_Kernels) {
         MTL::ComputePipelineState* pipeline = kernel.load(std::memory_order_relaxed);
-
         if (pipeline)
             pipeline->release();
     }
@@ -92,71 +91,16 @@ Result InternalShadersMetal::Create() {
     return Result::SUCCESS;
 }
 
-// Internal pipelines are built by the device's Metal 4 compiler, an unknown name is reported by pipeline creation
-MTL4::FunctionDescriptor* InternalShadersMetal::NewFunction(const char* name) const {
-    return NewFunctionDescriptor(m_Library, name);
-}
-
-MTL::ComputePipelineState* InternalShadersMetal::GetKernel(InternalKernelMetal kernel) {
-    std::atomic<MTL::ComputePipelineState*>& slot = m_Kernels[(size_t)kernel];
-
-    MTL::ComputePipelineState* pipeline = slot.load(std::memory_order_acquire);
-
-    if (pipeline)
-        return pipeline;
-
-    std::lock_guard<std::mutex> lock(m_KernelLock);
-
-    pipeline = slot.load(std::memory_order_relaxed);
-
-    if (pipeline)
-        return pipeline;
-
-    const char* name = g_InternalKernelNames[(size_t)kernel];
-
-    AutoreleasePoolMetal autoreleasePool; // "NS::Error" is autoreleased
-
-    MTL4::ComputePipelineDescriptor* pipelineDesc = MTL4::ComputePipelineDescriptor::alloc()->init();
-    MTL4::FunctionDescriptor* function = NewFunction(name);
-    pipelineDesc->setComputeFunctionDescriptor(function);
-    function->release();
-
-    NS::Error* error = nullptr;
-    pipeline = m_Device.GetCompiler()->newComputePipelineState(pipelineDesc, nullptr, &error);
-    pipelineDesc->release();
-
-    if (!pipeline) {
-        NRI_REPORT_ERROR(&m_Device, "Internal Metal kernel '%s' creation failed: %s", name, error ? error->localizedDescription()->utf8String() : "unknown error");
-
-        return nullptr;
-    }
-
-    slot.store(pipeline, std::memory_order_release);
-
-    return pipeline;
-}
-
-const ClearPipelineMetal* InternalShadersMetal::FindClearPipeline(const ClearPipelineKeyMetal& key) const {
-    for (const ClearPipelineMetal& clear : m_ClearPipelines) {
-        if (IsEqual(clear.key, key))
-            return &clear;
-    }
-
-    return nullptr;
-}
-
 ClearPipelineMetal InternalShadersMetal::GetClearPipeline(const ClearPipelineKeyMetal& key) {
     {
         std::shared_lock<std::shared_mutex> lock(m_RenderPipelineLock);
         const ClearPipelineMetal* clear = FindClearPipeline(key);
-
         if (clear)
             return *clear;
     }
 
     std::unique_lock<std::shared_mutex> lock(m_RenderPipelineLock);
     const ClearPipelineMetal* existing = FindClearPipeline(key);
-
     if (existing)
         return *existing;
 
@@ -167,7 +111,6 @@ ClearPipelineMetal InternalShadersMetal::GetClearPipeline(const ClearPipelineKey
 
     MTL4::FunctionDescriptor* vertex = NewFunction("nri_clear_vs");
     MTL4::FunctionDescriptor* fragment = (key.planes & PlaneBits::COLOR) ? NewFunction(name) : nullptr;
-
     MTL4::RenderPipelineDescriptor* pipelineDesc = MTL4::RenderPipelineDescriptor::alloc()->init();
     pipelineDesc->setVertexFunctionDescriptor(vertex);
     pipelineDesc->setFragmentFunctionDescriptor(fragment);
@@ -224,27 +167,16 @@ ClearPipelineMetal InternalShadersMetal::GetClearPipeline(const ClearPipelineKey
     return clear;
 }
 
-MTL::RenderPipelineState* InternalShadersMetal::FindResolvePipeline(MTL::PixelFormat format, ColorTypeMetal colorType, bool isArray) const {
-    for (const ResolvePipelineMetal& resolve : m_ResolvePipelines) {
-        if (resolve.format == format && resolve.colorType == colorType && resolve.isArray == isArray)
-            return resolve.pipeline;
-    }
-
-    return nullptr;
-}
-
 MTL::RenderPipelineState* InternalShadersMetal::GetResolvePipeline(MTL::PixelFormat format, ColorTypeMetal colorType, bool isArray) {
     {
         std::shared_lock<std::shared_mutex> lock(m_RenderPipelineLock);
         MTL::RenderPipelineState* pipeline = FindResolvePipeline(format, colorType, isArray);
-
         if (pipeline)
             return pipeline;
     }
 
     std::unique_lock<std::shared_mutex> lock(m_RenderPipelineLock);
     MTL::RenderPipelineState* existing = FindResolvePipeline(format, colorType, isArray);
-
     if (existing)
         return existing;
 
@@ -255,7 +187,6 @@ MTL::RenderPipelineState* InternalShadersMetal::GetResolvePipeline(MTL::PixelFor
 
     MTL4::FunctionDescriptor* vertex = NewFunction("nri_resolve_vs");
     MTL4::FunctionDescriptor* fragment = NewFunction(name);
-
     MTL4::RenderPipelineDescriptor* pipelineDesc = MTL4::RenderPipelineDescriptor::alloc()->init();
     pipelineDesc->setVertexFunctionDescriptor(vertex);
     pipelineDesc->setFragmentFunctionDescriptor(fragment);
@@ -282,4 +213,65 @@ MTL::RenderPipelineState* InternalShadersMetal::GetResolvePipeline(MTL::PixelFor
     m_ResolvePipelines.push_back({pipeline, format, colorType, isArray});
 
     return pipeline;
+}
+
+MTL::ComputePipelineState* InternalShadersMetal::GetKernel(InternalKernelMetal kernel) {
+    std::atomic<MTL::ComputePipelineState*>& slot = m_Kernels[(size_t)kernel];
+    MTL::ComputePipelineState* pipeline = slot.load(std::memory_order_acquire);
+
+    if (pipeline)
+        return pipeline;
+
+    std::lock_guard<std::mutex> lock(m_KernelLock);
+
+    pipeline = slot.load(std::memory_order_relaxed);
+
+    if (pipeline)
+        return pipeline;
+
+    const char* name = g_InternalKernelNames[(size_t)kernel];
+
+    AutoreleasePoolMetal autoreleasePool; // "NS::Error" is autoreleased
+
+    MTL4::ComputePipelineDescriptor* pipelineDesc = MTL4::ComputePipelineDescriptor::alloc()->init();
+    MTL4::FunctionDescriptor* function = NewFunction(name);
+    pipelineDesc->setComputeFunctionDescriptor(function);
+    function->release();
+
+    NS::Error* error = nullptr;
+    pipeline = m_Device.GetCompiler()->newComputePipelineState(pipelineDesc, nullptr, &error);
+    pipelineDesc->release();
+
+    if (!pipeline) {
+        NRI_REPORT_ERROR(&m_Device, "Internal Metal kernel '%s' creation failed: %s", name, error ? error->localizedDescription()->utf8String() : "unknown error");
+
+        return nullptr;
+    }
+
+    slot.store(pipeline, std::memory_order_release);
+
+    return pipeline;
+}
+
+// Internal pipelines are built by the device's Metal 4 compiler, an unknown name is reported by pipeline creation
+MTL4::FunctionDescriptor* InternalShadersMetal::NewFunction(const char* name) const {
+    return NewFunctionDescriptor(m_Library, name);
+}
+
+const ClearPipelineMetal* InternalShadersMetal::FindClearPipeline(const ClearPipelineKeyMetal& key) const {
+    for (const ClearPipelineMetal& clear : m_ClearPipelines) {
+        if (IsEqual(clear.key, key))
+            return &clear;
+    }
+
+    return nullptr;
+}
+
+MTL::RenderPipelineState* InternalShadersMetal::FindResolvePipeline(MTL::PixelFormat format, ColorTypeMetal colorType, bool isArray) const {
+    for (const ResolvePipelineMetal& resolve : m_ResolvePipelines) {
+        if (resolve.format == format && resolve.colorType == colorType && resolve.isArray == isArray)
+            return resolve.pipeline;
+    }
+
+    return nullptr;
 }

@@ -193,13 +193,10 @@ foreach(opt IN ITEMS
     endif()
 endforeach()
 
-# Construct list of dependencies # TODO: update to latest releases from time to time
+# Dependency downloads
 set(DEPS)
 
-# Dependencies:
-# - URL - good (no fat ".git" folder)
-# - GIT_REPOSITORY - worse (because of ".git" folder)
-# - GIT_SHALLOW = 0 - worse ^ 2 (needed to workaround Cmake's inability to shalow-clone a commit hash, which is a non-ToT PR, so even more fat useless ".git" folder)
+# Use archives to avoid Git history. CMake cannot shallow-clone an arbitrary commit by hash
 if(NRI_ENABLE_AGILITY_SDK_SUPPORT)
     # Agility SDK
     fetchcontent_declare(
@@ -243,7 +240,7 @@ if(NRI_ENABLE_VK_SUPPORT)
         DOWNLOAD_EXTRACT_TIMESTAMP 1
         DOWNLOAD_NO_PROGRESS 1
         SOURCE_SUBDIR "ignore CMakeLists.txt"
-        URL "https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.369.zip" # 370+ removes "VK_KHR_portability_subset", which MoltenVK needs
+        URL "https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.371.zip"
     )
     list(APPEND DEPS vulkan_headers)
 
@@ -310,7 +307,7 @@ if(NRI_ENABLE_D3D12_SUPPORT)
         DOWNLOAD_EXTRACT_TIMESTAMP 1
         DOWNLOAD_NO_PROGRESS 1
         SOURCE_SUBDIR "ignore CMakeLists.txt"
-        URL "https://github.com/GPUOpen-LibrariesAndSDKs/D3D12MemoryAllocator/archive/600949266be004553f74c9ef809384380a9d44cf.zip"
+        URL "https://github.com/GPUOpen-LibrariesAndSDKs/D3D12MemoryAllocator/archive/effc7adce42a12b4fec956826baaff19d7e26b19.zip"
     )
     list(APPEND DEPS d3d12ma)
 endif()
@@ -613,6 +610,7 @@ if(NRI_ENABLE_D3D11_SUPPORT)
         "Source/D3D11/FenceD3D11.hpp"
         "Source/D3D11/ImplD3D11.cpp"
         "Source/D3D11/MemoryD3D11.h"
+        "Source/D3D11/MemoryD3D11.hpp"
         "Source/D3D11/PipelineCacheD3D11.h"
         "Source/D3D11/PipelineCacheD3D11.hpp"
         "Source/D3D11/PipelineD3D11.h"
@@ -1242,9 +1240,11 @@ set(NRI_EXTENSIONS
     "Include/Extensions/NRIDeviceCreation.h"
     "Include/Extensions/NRIHelper.h"
     "Include/Extensions/NRIImgui.h"
+    "Include/Extensions/NRILegacy.h"
     "Include/Extensions/NRILowLatency.h"
     "Include/Extensions/NRIMeshShader.h"
     "Include/Extensions/NRIRayTracing.h"
+    "Include/Extensions/NRISparse.h"
     "Include/Extensions/NRIStreamer.h"
     "Include/Extensions/NRISwapChain.h"
     "Include/Extensions/NRIUpscaler.h"

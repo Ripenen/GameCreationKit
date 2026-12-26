@@ -20,28 +20,19 @@ NriStruct(TextureSubresourceUploadDesc) {
     uint32_t slicePitch;
 };
 
+// D3D11: data uploads cannot target multi-planar formats, combined depth/stencil formats or depth-stencil attachments.
+// WGPU: depth data uploads require "D16_UNORM"
 NriStruct(TextureUploadDesc) {
     NriOptional const NriPtr(TextureSubresourceUploadDesc) subresources; // if provided, must include ALL subresources = layerNum * mipNum
     NriPtr(Texture) texture;
     Nri(AccessLayoutStage) after;
-    Nri(PlaneBits) planes;
+    Nri(PlaneBits) planes;                                         // planes to upload and transition (data uploads require one plane for multi-planar or combined depth/stencil formats)
 };
 
 NriStruct(BufferUploadDesc) {
     NriOptional const void* data; // if provided, must be data for the whole buffer
     NriPtr(Buffer) buffer;
     Nri(AccessStage) after;
-};
-
-NriStruct(ResourceGroupDesc) {
-    Nri(MemoryLocation) memoryLocation;
-    NriPtr(Texture) const* textures;
-    uint32_t textureNum;
-    NriPtr(Buffer) const* buffers;
-    uint32_t bufferNum;
-    NriOptional uint64_t preferredMemorySize; // desired chunk size (but can be greater if a resource doesn't fit), 256 Mb if 0
-    NriOptional float residencyPriority;      // [-1; 1]: low < 0, normal = 0, high > 0
-    NriOptional bool vma;                     // memory allocation goes through "AMD Virtual Memory Allocator"
 };
 
 NriStruct(FormatProps) {
@@ -69,15 +60,11 @@ NriStruct(FormatProps) {
 
 // Threadsafe: yes
 NriStruct(HelperInterface) {
-    // Optimized memory allocation for a group of resources
-    uint32_t    (NRI_CALL *CalculateAllocationNumber)   (const NriRef(Device) device, const NriRef(ResourceGroupDesc) resourceGroupDesc);
-    Nri(Result) (NRI_CALL *AllocateAndBindMemory)       (NriRef(Device) device, const NriRef(ResourceGroupDesc) resourceGroupDesc, NriOut NriPtr(Memory)* allocations); // "allocations" must have entries >= returned by "CalculateAllocationNumber"
-
-    // Populate resources with data (not for streaming!)
-    Nri(Result) (NRI_CALL *UploadData)                  (NriRef(Queue) queue, const NriPtr(TextureUploadDesc) textureUploadDescs, uint32_t textureUploadDescNum, const NriPtr(BufferUploadDesc) bufferUploadDescs, uint32_t bufferUploadDescNum);
+    // One-off uploads. Use "NRIStreamer" for streaming
+    Nri(Result) (NRI_CALL *UploadData)              (NriRef(Queue) queue, const NriPtr(TextureUploadDesc) textureUploadDescs, uint32_t textureUploadDescNum, const NriPtr(BufferUploadDesc) bufferUploadDescs, uint32_t bufferUploadDescNum);
 
     // Information about video memory
-    Nri(Result) (NRI_CALL *QueryVideoMemoryInfo)        (const NriRef(Device) device, Nri(MemoryLocation) memoryLocation, NriOut NriRef(VideoMemoryInfo) videoMemoryInfo);
+    Nri(Result) (NRI_CALL *QueryVideoMemoryInfo)    (const NriRef(Device) device, Nri(MemoryLocation) memoryLocation, NriOut NriRef(VideoMemoryInfo) videoMemoryInfo);
 };
 
 // Format utilities
@@ -90,31 +77,14 @@ NRI_API const NriPtr(FormatProps) NRI_CALL nriGetFormatProps(Nri(Format) format)
 // Strings
 NRI_API const char* NRI_CALL nriGetGraphicsAPIString(Nri(GraphicsAPI) graphicsAPI);
 
-// A friendly way to get a supported depth format
-static inline Nri(Format) NriFunc(GetSupportedDepthFormat)(const NriRef(CoreInterface) coreInterface, const NriRef(Device) device, uint32_t minBits, bool stencil) {
-    if (minBits <= 16 && !stencil) {
-        if (NriDeref(coreInterface)->GetFormatSupport(device, NriScopedMember(Format, D16_UNORM)) & NriScopedMember(FormatSupportBits, DEPTH_STENCIL_ATTACHMENT))
-            return NriScopedMember(Format, D16_UNORM);
-    }
+// Choose a supported depth format for the requested precision and stencil usage
+NRI_API Nri(Format) NRI_CALL nriGetSupportedDepthFormat(const NriRef(CoreInterface) coreInterface, const NriRef(Device) device, uint32_t minBits, bool stencil);
 
-    if (minBits <= 24) {
-        if (NriDeref(coreInterface)->GetFormatSupport(device, NriScopedMember(Format, D24_UNORM_S8_UINT)) & NriScopedMember(FormatSupportBits, DEPTH_STENCIL_ATTACHMENT))
-            return NriScopedMember(Format, D24_UNORM_S8_UINT);
-    }
+// Add the budget for one "AllocateDescriptorSets" call, preserving existing counts and flags.
+// Returns "INVALID_ARGUMENT" on invalid counts or overflow, leaving "descriptorPoolDesc" unchanged
+NRI_API Nri(Result) NRI_CALL nriAccumulateDescriptorPoolDesc(NriRef(DescriptorPoolDesc) descriptorPoolDesc, const NriRef(DescriptorSetDesc) descriptorSetDesc, uint32_t instanceNum, uint32_t variableDescriptorNum);
 
-    if (minBits <= 32 && !stencil) {
-        if (NriDeref(coreInterface)->GetFormatSupport(device, NriScopedMember(Format, D32_SFLOAT)) & NriScopedMember(FormatSupportBits, DEPTH_STENCIL_ATTACHMENT))
-            return NriScopedMember(Format, D32_SFLOAT);
-    }
-
-    if (NriDeref(coreInterface)->GetFormatSupport(device, NriScopedMember(Format, D32_SFLOAT_S8_UINT)) & NriScopedMember(FormatSupportBits, DEPTH_STENCIL_ATTACHMENT))
-        return NriScopedMember(Format, D32_SFLOAT_S8_UINT);
-
-    // Should be unreachable
-    return NriScopedMember(Format, UNKNOWN);
-}
-
-// A convenient way to fit pipeline layout settings into the device limits, respecting various restrictions
+// Fit a pipeline layout to the device limits
 NriStruct(PipelineLayoutSettingsDesc) {
     uint32_t descriptorSetNum;
     uint32_t descriptorRangeNum;
@@ -124,7 +94,7 @@ NriStruct(PipelineLayoutSettingsDesc) {
     bool preferRootDescriptorsOverConstants;
     bool useDescriptorHeap; // uses "DeviceDesc::descriptorHeap" limits and fits descriptor sets and ranges to 0
 
-    // D3D12 only (see "NRI.hlsl" for more details)
+    // D3D12: see "NRI.hlsl"
     bool enableD3D12DrawParametersEmulation;
     bool enableD3D12DrawIndexEmulation;
 };

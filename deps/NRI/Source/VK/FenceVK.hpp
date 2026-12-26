@@ -49,15 +49,6 @@ NRI_INLINE void FenceVK::SetDebugName(const char* name) {
     m_Device.SetDebugNameToTrivialObject(VK_OBJECT_TYPE_SEMAPHORE, (uint64_t)m_Handle, name);
 }
 
-NRI_INLINE uint64_t FenceVK::GetFenceValue() const {
-    uint64_t value = 0;
-
-    const auto& vk = m_Device.GetDispatchTable();
-    vk.GetSemaphoreCounterValue((VkDevice)m_Device, m_Handle, &value);
-
-    return value;
-}
-
 NRI_INLINE Result FenceVK::Wait(uint64_t value) {
     VkSemaphoreWaitInfo semaphoreWaitInfo = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
     semaphoreWaitInfo.semaphoreCount = 1;
@@ -65,9 +56,17 @@ NRI_INLINE Result FenceVK::Wait(uint64_t value) {
     semaphoreWaitInfo.pValues = &value;
 
     const auto& vk = m_Device.GetDispatchTable();
-    VkResult vkResult = vk.WaitSemaphores((VkDevice)m_Device, &semaphoreWaitInfo, MsToUs(NRI_TIMEOUT_FENCE));
+    VkResult vkResult = vk.WaitSemaphores((VkDevice)m_Device, &semaphoreWaitInfo, MsToNs(NRI_TIMEOUT_FENCE));
     NRI_RETURN_ON_BAD_VKRESULT(&m_Device, vkResult, "WaitSemaphores");
-    NRI_RETURN_ON_FAILURE(&m_Device, vkResult == VK_SUCCESS, Result::FAILURE, "WaitSemaphores() timed out!");
 
     return Result::SUCCESS;
+}
+
+NRI_INLINE uint64_t FenceVK::GetFenceValue() const {
+    uint64_t value = 0;
+
+    const auto& vk = m_Device.GetDispatchTable();
+    vk.GetSemaphoreCounterValue((VkDevice)m_Device, m_Handle, &value);
+
+    return value;
 }

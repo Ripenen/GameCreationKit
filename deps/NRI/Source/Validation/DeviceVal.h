@@ -7,6 +7,7 @@ namespace nri {
 struct IsExtSupported {
     uint32_t lowLatency     : 1;
     uint32_t meshShader     : 1;
+    uint32_t sparse         : 1;
     uint32_t rayTracing     : 1;
     uint32_t video          : 1;
     uint32_t swapChain      : 1;
@@ -18,9 +19,6 @@ struct IsExtSupported {
 };
 
 struct DeviceVal final : public DeviceBase {
-    DeviceVal(const CallbackInterface& callbacks, const AllocationCallbacks& allocationCallbacks, DeviceBase& device);
-    ~DeviceVal();
-
     inline Device& GetImpl() const {
         return m_Impl;
     }
@@ -31,6 +29,10 @@ struct DeviceVal final : public DeviceBase {
 
     inline const CoreInterface& GetCoreInterfaceImpl() const {
         return m_iCoreImpl;
+    }
+
+    inline const LegacyInterface& GetLegacyInterfaceImpl() const {
+        return m_iLegacyImpl;
     }
 
     inline const HelperInterface& GetHelperInterfaceImpl() const {
@@ -47,6 +49,10 @@ struct DeviceVal final : public DeviceBase {
 
     inline const MeshShaderInterface& GetMeshShaderInterfaceImpl() const {
         return m_iMeshShaderImpl;
+    }
+
+    inline const SparseInterface& GetSparseInterfaceImpl() const {
+        return m_iSparseImpl;
     }
 
     inline const RayTracingInterface& GetRayTracingInterfaceImpl() const {
@@ -81,41 +87,41 @@ struct DeviceVal final : public DeviceBase {
         return m_Lock;
     }
 
+    DeviceVal(const CallbackInterface& callbacks, const AllocationCallbacks& allocationCallbacks, DeviceBase& device);
+    ~DeviceVal();
+
+    void RegisterMemoryType(MemoryType memoryType, MemoryLocation memoryLocation);
     template <typename Implementation, typename Interface, typename Backend, typename Deleter, typename... Args>
     [[nodiscard]] Result WrapImplementation(Interface*& entity, Backend* impl, Deleter destroy, Args&&... args);
-
     Result Create();
-    void RegisterMemoryType(MemoryType memoryType, MemoryLocation memoryLocation);
 
-    //================================================================================================================
     // DebugNameBase
-    //================================================================================================================
 
-    void SetDebugName(const char* name) override {
+    inline void SetDebugName(const char* name) override {
         if (!UpdateDebugName(GetAllocationCallbacks(), m_Name, name))
             return;
 
         GetCoreInterfaceImpl().SetDebugName(&m_Impl, name);
     }
 
-    //================================================================================================================
     // DeviceBase
-    //================================================================================================================
 
-    const DeviceDesc& GetDesc() const override {
+    inline const DeviceDesc& GetDesc() const override {
         return ((DeviceBase&)m_Impl).GetDesc();
     }
 
-    Result ReportDeviceLostInfo(DeviceLostDump& deviceLostDump) override {
+    inline Result ReportDeviceLostInfo(DeviceLostDump& deviceLostDump) override {
         return ((DeviceBase&)m_Impl).ReportDeviceLostInfo(deviceLostDump);
     }
 
     void Destruct() override;
     Result FillFunctionTable(CoreInterface& table) const override;
+    Result FillFunctionTable(LegacyInterface& table) const override;
     Result FillFunctionTable(DescriptorHeapInterface& table) const override;
     Result FillFunctionTable(HelperInterface& table) const override;
     Result FillFunctionTable(LowLatencyInterface& table) const override;
     Result FillFunctionTable(MeshShaderInterface& table) const override;
+    Result FillFunctionTable(SparseInterface& table) const override;
     Result FillFunctionTable(RayTracingInterface& table) const override;
     Result FillFunctionTable(VideoInterface& table) const override;
     Result FillFunctionTable(StreamerInterface& table) const override;
@@ -130,10 +136,25 @@ struct DeviceVal final : public DeviceBase {
     Result FillFunctionTable(ImguiInterface& table) const override;
 #endif
 
-    //================================================================================================================
     // NRI
-    //================================================================================================================
 
+    void FreeMemory(Memory* memory);
+    void DestroyFence(Fence* fence);
+    void DestroyBuffer(Buffer* buffer);
+    void DestroyTexture(Texture* texture);
+    void DestroyPipeline(Pipeline* pipeline);
+    void DestroyPipelineCache(PipelineCache* pipelineCache);
+    void DestroyMicromap(Micromap* micromap);
+    void DestroyQueryPool(QueryPool* queryPool);
+    void DestroySwapChain(SwapChain* swapChain);
+    void DestroyDescriptor(Descriptor* descriptor);
+    void DestroyDescriptorPool(DescriptorPool* descriptorPool);
+    void DestroyPipelineLayout(PipelineLayout* pipelineLayout);
+    void DestroyCommandBuffer(CommandBuffer* commandBuffer);
+    void DestroyCommandAllocator(CommandAllocator* commandAllocator);
+    void DestroyAccelerationStructure(AccelerationStructure* accelerationStructure);
+    void CopyDescriptorRanges(const CopyDescriptorRangeDesc* copyDescriptorRangeDescs, uint32_t copyDescriptorRangeDescNum);
+    void UpdateDescriptorRanges(const UpdateDescriptorRangeDesc* updateDescriptorRangeDescs, uint32_t updateDescriptorRangeDescNum);
     Result CreateFence(const FenceDesc& fenceDesc, Fence*& fence);
     Result CreateFence(const FenceVKDesc& fenceVKDesc, Fence*& fence);
     Result CreateFence(const FenceD3D12Desc& fenceD3D12Desc, Fence*& fence);
@@ -192,26 +213,8 @@ struct DeviceVal final : public DeviceBase {
     Result BindMicromapMemory(const BindMicromapMemoryDesc* bindMicromapMemoryDescs, uint32_t bindMicromapMemoryDescNum);
     Result BindAccelerationStructureMemory(const BindAccelerationStructureMemoryDesc* bindAccelerationStructureMemoryDescs, uint32_t bindAccelerationStructureMemoryDescNum);
     Result GetQueue(QueueType queueType, uint32_t queueIndex, Queue*& queue);
+    Result GetShaderBindingTableLayout(const ShaderBindingTableDesc& desc, ShaderBindingTableLayout& layout) const;
     Result WaitIdle();
-
-    void FreeMemory(Memory* memory);
-    void DestroyFence(Fence* fence);
-    void DestroyBuffer(Buffer* buffer);
-    void DestroyTexture(Texture* texture);
-    void DestroyPipeline(Pipeline* pipeline);
-    void DestroyPipelineCache(PipelineCache* pipelineCache);
-    void DestroyMicromap(Micromap* micromap);
-    void DestroyQueryPool(QueryPool* queryPool);
-    void DestroySwapChain(SwapChain* swapChain);
-    void DestroyDescriptor(Descriptor* descriptor);
-    void DestroyDescriptorPool(DescriptorPool* descriptorPool);
-    void DestroyPipelineLayout(PipelineLayout* pipelineLayout);
-    void DestroyCommandBuffer(CommandBuffer* commandBuffer);
-    void DestroyCommandAllocator(CommandAllocator* commandAllocator);
-    void DestroyAccelerationStructure(AccelerationStructure* accelerationStructure);
-    void CopyDescriptorRanges(const CopyDescriptorRangeDesc* copyDescriptorRangeDescs, uint32_t copyDescriptorRangeDescNum);
-    void UpdateDescriptorRanges(const UpdateDescriptorRangeDesc* updateDescriptorRangeDescs, uint32_t updateDescriptorRangeDescNum);
-
     FormatSupportBits GetFormatSupport(Format format) const;
 
 private:
@@ -226,17 +229,19 @@ private:
 
     // Implementation
     CoreInterface m_iCoreImpl = {};
+    LegacyInterface m_iLegacyImpl = {};
+    RayTracingInterface m_iRayTracingImpl = {};
+    VideoInterface m_iVideoImpl = {};
+    WrapperVKInterface m_iWrapperVKImpl = {};
+    SwapChainInterface m_iSwapChainImpl = {};
+    WrapperD3D12Interface m_iWrapperD3D12Impl = {};
     DescriptorHeapInterface m_iDescriptorHeapImpl = {};
     HelperInterface m_iHelperImpl = {};
     LowLatencyInterface m_iLowLatencyImpl = {};
-    MeshShaderInterface m_iMeshShaderImpl = {};
-    RayTracingInterface m_iRayTracingImpl = {};
-    VideoInterface m_iVideoImpl = {};
-    SwapChainInterface m_iSwapChainImpl = {};
     WrapperD3D11Interface m_iWrapperD3D11Impl = {};
-    WrapperD3D12Interface m_iWrapperD3D12Impl = {};
     WrapperMetalInterface m_iWrapperMetalImpl = {};
-    WrapperVKInterface m_iWrapperVKImpl = {};
+    MeshShaderInterface m_iMeshShaderImpl = {};
+    SparseInterface m_iSparseImpl = {};
 
     union {
         uint32_t m_IsExtSupportedStorage = 0;
